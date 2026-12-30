@@ -1,0 +1,81 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797460341,
+        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "rtl8733bu-src": "rtl8733bu-src",
+        "x5-drv-camsys": "x5-drv-camsys",
+        "x5-kernel": "x5-kernel"
+      }
+    },
+    "rtl8733bu-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796818297,
+        "narHash": "sha256-E28HIDF+YeasAdF8DVjtQyG3HGmnf9UDFwx3552Lsb8=",
+        "owner": "wirenboard",
+        "repo": "rtl8733bu",
+        "rev": "37fef34a97547ecc6367e566a7ce13f742271310",
+        "type": "github"
+      },
+      "original": {
+        "owner": "wirenboard",
+        "repo": "rtl8733bu",
+        "rev": "37fef34a97547ecc6367e566a7ce13f742271310",
+        "type": "github"
+      }
+    },
+    "x5-drv-camsys": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1775650909,
+        "narHash": "sha256-/QWlbW2cEo966XbHKNwRfxsnRw8RrHBa6ODbWa7qXzM=",
+        "owner": "D-Robotics",
+        "repo": "x5-drv-camsys",
+        "rev": "22c7c2e870622fe779d832ef1753b27191772cdd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "D-Robotics",
+        "repo": "x5-drv-camsys",
+        "rev": "22c7c2e870622fe779d832ef1753b27191772cdd",
+        "type": "github"
+      }
+    },
+    "x5-kernel": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791786549,
+        "narHash": "sha256-Ic9HcY3zL1vqzJ7Dzd07IVHnW5Iy7ZExuY9ScJUsZSI=",
+        "owner": "D-Robotics",
+        "repo": "x5-kernel",
+        "rev": "b2edb450c6eaef1c7277885d49f74efb6088b634",
+        "type": "github"
+      },
+      "original": {
+        "owner": "D-Robotics",
+        "repo": "x5-kernel",
+        "rev": "b2edb450c6eaef1c7277885d49f74efb6088b634",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

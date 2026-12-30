@@ -1,0 +1,907 @@
+use crate::backend::HardwareBackend;
+use crate::camera_v4l2::{StereoCameraCalibration, DEFAULT_DEV_CAM0};
+use crate::chassis::{
+    encode_mcu_frame, ChassisCtrlCmd, ChassisState, MaintainData, WheelOdomSample,
+    CHASSIS_STATE_LEN, MAINTAIN_DATA_LEN, MSG_TYPE_CHASSIS_CTRL_CMD, MSG_TYPE_CHASSIS_STATE,
+    MSG_TYPE_MAINTAIN_DATA, MSG_TYPE_WHEEL_ODOM_DATA, WHEEL_ODOM_LEN,
+};
+use crate::imu_icm42688::{ImuCalibration, ImuReading, DEFAULT_IMU_CALIB_PATH, DEFAULT_IMU_DEVICE};
+use crate::lidar_ak1::{
+    Ak1ScanAssembler, Ak1StreamParser, DEFAULT_LIDAR_BAUD, DEFAULT_LIDAR_PORT_PRIMARY,
+    DEFAULT_LIDAR_PORT_SECONDARY,
+};
+use crate::lidar_calib::{LidarCalibration, Mat4};
+use crate::mcu_uart::{
+    build_dev_info_get_frame, build_mcu_pong_frame, open_raw_uart, parse_dev_info_response,
+    McuFrameDecoder, ModuleId, DEFAULT_MCU_BAUD, DEFAULT_MCU_DATA_UART, DEV_INFO_CHIP_UID,
+    DEV_INFO_IOT_DEVICE_NAME, DEV_INFO_IOT_DEVICE_SECRET, DEV_INFO_IOT_PRODUCT_KEY,
+    DEV_INFO_IOT_PRODUCT_SECRET, MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING,
+    MSG_TYPE_MCU_RESET_NOTICE, SUB_CMD_MCU_PING,
+};
+use crate::sim::SimulationBackend;
+use crate::types::{HardwareError, MowerCommand, MowerMode, MowerState, ParamUpdate, Pose2D};
+use libremotion_map::{CoveragePlan, GardenMap, PlanOptions, Point2};
+use libremotion_nav::{
+    AutonomousNavigator, EkfPoseEstimator, MultiResNdtMap, NavPhase, NavigatorConfig,
+    ObstacleShield, ObstacleShieldConfig, Pose3D, SafetyInputs, ScanContextDb,
+};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_LIDAR_CALIB_PATH: &str = "/usr/factory/lidar_parameters.yaml";
+pub const DEFAULT_CAM_CALIB_PATH: &str = "/usr/factory/cam_parameters.yaml";
+pub const DEFAULT_MCU_UID_CACHE_PATH: &str = "/userdata/libremotion-mcu-uid";
+pub const DEFAULT_DEVNAME_CREDS_PATH: &str = "/usr/config/systemio/devname";
+pub const DEFAULT_FALLBACK_DEVNAME_PATH: &str = "/userdata/devname";
+
+#[derive(Debug, Clone)]
+pub struct NativeHardwareConfig {
+    pub mcu_uart: PathBuf,
+    pub mcu_baud: u32,
+    pub lidar_primary: PathBuf,
+    pub lidar_secondary: PathBuf,
+    pub lidar_baud: u32,
+    pub imu_device: PathBuf,
+    pub imu_calib: PathBuf,
+    pub lidar_calib: PathBuf,
+    pub cam_calib: PathBuf,
+    pub cam0_device: PathBuf,
+    pub mcu_uid_cache_path: PathBuf,
+    pub devname_creds_path: PathBuf,
+}
+
+impl Default for NativeHardwareConfig {
+    fn default() -> Self {
+        Self {
+            mcu_uart: PathBuf::from(DEFAULT_MCU_DATA_UART),
+            mcu_baud: DEFAULT_MCU_BAUD,
+            lidar_primary: PathBuf::from(DEFAULT_LIDAR_PORT_PRIMARY),
+            lidar_secondary: PathBuf::from(DEFAULT_LIDAR_PORT_SECONDARY),
+            lidar_baud: DEFAULT_LIDAR_BAUD,
+            imu_device: PathBuf::from(DEFAULT_IMU_DEVICE),
+            imu_calib: PathBuf::from(DEFAULT_IMU_CALIB_PATH),
+            lidar_calib: PathBuf::from(DEFAULT_LIDAR_CALIB_PATH),
+            cam_calib: PathBuf::from(DEFAULT_CAM_CALIB_PATH),
+            cam0_device: PathBuf::from(DEFAULT_DEV_CAM0),
+            mcu_uid_cache_path: PathBuf::from(DEFAULT_MCU_UID_CACHE_PATH),
+            devname_creds_path: PathBuf::from(DEFAULT_DEVNAME_CREDS_PATH),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecoveredDevCreds {
+    product_key: Option<String>,
+    product_secret: Option<String>,
+    device_name: Option<String>,
+    device_secret: Option<String>,
+}
+
+impl RecoveredDevCreds {
+    fn is_complete(&self) -> bool {
+        self.product_key.is_some()
+            && self.product_secret.is_some()
+            && self.device_name.is_some()
+            && self.device_secret.is_some()
+    }
+
+    fn format_devname(&self) -> Option<String> {
+        Some(format!(
+            "product_key={}\nproduct_secret={}\ndev_name={}\ndev_secret={}\n",
+            self.product_key.as_deref()?,
+            self.product_secret.as_deref()?,
+            self.device_name.as_deref()?,
+            self.device_secret.as_deref()?,
+        ))
+    }
+}
+
+/// Pure-source hardware backend speaking directly to STM32H5 UART (`/dev/ttyS2`),
+/// RoboSense AiryLite AK1 (`/dev/ttyS1`, `/dev/ttyS7`), ICM-42688 (`/dev/imu_icm42688`),
+/// and Horizon X5 V4L2 (`/dev/vin0_cap`) with zero reliance on vendor binaries.
+pub struct NativeHardwareBackend {
+    shadow: SimulationBackend,
+    mcu_port: Option<File>,
+    lidar_ports: Vec<File>,
+    imu_present: bool,
+    imu_rx: Option<Receiver<ImuReading>>,
+    imu_samples_rx: u64,
+    last_imu_stamp_s: Option<f64>,
+    camera_ready: bool,
+    imu_calib: Option<ImuCalibration>,
+    lidar_calib: Option<LidarCalibration>,
+    cam_calib: Option<StereoCameraCalibration>,
+    body_t_lidar: Option<Mat4>,
+    mcu_decoder: McuFrameDecoder,
+    lidar_parser: Ak1StreamParser,
+    scan_assembler: Ak1ScanAssembler,
+    last_chassis_state: ChassisState,
+    last_wheel_odom: Option<WheelOdomSample>,
+    last_maintain: Option<MaintainData>,
+    ekf: EkfPoseEstimator,
+    shield: ObstacleShield,
+    navigator: AutonomousNavigator,
+    ndt_map: Option<MultiResNdtMap>,
+    sc_db: Option<ScanContextDb>,
+    last_body_scan: Vec<[f32; 3]>,
+    last_nearest_obstacle_m: f32,
+    last_cte_m: f32,
+    last_nav_phase: NavPhase,
+    mcu_frames_rx: u64,
+    mcu_frames_tx: u64,
+    chassis_states_rx: u64,
+    mcu_pongs_tx: u64,
+    last_rx_msg_type: u8,
+    mcu_seq: u16,
+    mcu_uid: Option<String>,
+    mcu_uid_cache_path: PathBuf,
+    recovered_creds: RecoveredDevCreds,
+    creds_heal_needed: bool,
+    dev_info_attempts: u8,
+    last_dev_info_probe: Option<Instant>,
+    mcu_reset_requested: bool,
+    boot_instant: Instant,
+    diagnostic: String,
+}
+
+impl NativeHardwareBackend {
+    pub fn new(garden: GardenMap, cfg: NativeHardwareConfig) -> Self {
+        let mut missing = Vec::new();
+
+        let mcu_port = if cfg.mcu_uart.exists() {
+            match open_raw_uart(&cfg.mcu_uart, cfg.mcu_baud) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    missing.push(format!("MCU UART {}: {}", cfg.mcu_uart.display(), e));
+                    None
+                }
+            }
+        } else {
+            missing.push(format!("MCU UART {} absent", cfg.mcu_uart.display()));
+            None
+        };
+
+        let mut lidar_ports = Vec::new();
+        for p in [&cfg.lidar_primary, &cfg.lidar_secondary] {
+            if p.exists() {
+                match open_raw_uart(p, cfg.lidar_baud) {
+                    Ok(f) => lidar_ports.push(f),
+                    Err(e) => missing.push(format!("LiDAR {}: {}", p.display(), e)),
+                }
+            } else {
+                missing.push(format!("LiDAR {} absent", p.display()));
+            }
+        }
+
+        let imu_calib = ImuCalibration::load_yaml(&cfg.imu_calib).ok();
+        let imu_present = cfg.imu_device.exists();
+        let imu_rx = if imu_present {
+            spawn_imu_reader(&cfg.imu_device, imu_calib.clone())
+        } else {
+            missing.push(format!("IMU {} absent", cfg.imu_device.display()));
+            None
+        };
+        let camera_ready = cfg.cam0_device.exists();
+
+        let lidar_calib = LidarCalibration::from_file(&cfg.lidar_calib).ok();
+        let cam_calib = StereoCameraCalibration::from_file(&cfg.cam_calib).ok();
+        let body_t_lidar = match (&cam_calib, &lidar_calib) {
+            (Some(c), Some(l)) => Some(l.body_t_lidar(&c.body_t_cam0)),
+            _ => None,
+        };
+
+        let mcu_uid = read_cached_mcu_uid(&cfg.mcu_uid_cache_path);
+        let creds_heal_needed =
+            !cfg.devname_creds_path.exists() && !Path::new(DEFAULT_FALLBACK_DEVNAME_PATH).exists();
+
+        let ch = &garden.charger_pose.charge_pos_0;
+        let init_pose = Pose3D::from_xyz_rpy(ch.x, ch.y, 0.0, 0.0, 0.0, ch.yaw);
+
+        let diagnostic = if missing.is_empty() {
+            "native hardware attached".to_string()
+        } else {
+            format!("native standby: {}", missing.join("; "))
+        };
+        if !missing.is_empty() {
+            eprintln!("libremotion-hw: {}", diagnostic);
+        }
+
+        let mut backend = Self {
+            shadow: SimulationBackend::new(garden),
+            mcu_port,
+            lidar_ports,
+            imu_present,
+            imu_rx,
+            imu_samples_rx: 0,
+            last_imu_stamp_s: None,
+            camera_ready,
+            imu_calib,
+            lidar_calib,
+            cam_calib,
+            body_t_lidar,
+            mcu_decoder: McuFrameDecoder::default(),
+            lidar_parser: Ak1StreamParser::default(),
+            scan_assembler: Ak1ScanAssembler::default(),
+            last_chassis_state: ChassisState::default(),
+            last_wheel_odom: None,
+            last_maintain: None,
+            ekf: EkfPoseEstimator::new(init_pose),
+            shield: ObstacleShield::new(ObstacleShieldConfig::default()),
+            navigator: AutonomousNavigator::new(NavigatorConfig::default()),
+            ndt_map: None,
+            sc_db: None,
+            last_body_scan: Vec::new(),
+            last_nearest_obstacle_m: f32::INFINITY,
+            last_cte_m: 0.0,
+            last_nav_phase: NavPhase::Idle,
+            mcu_frames_rx: 0,
+            mcu_frames_tx: 0,
+            chassis_states_rx: 0,
+            mcu_pongs_tx: 0,
+            last_rx_msg_type: 0,
+            mcu_seq: 0,
+            mcu_uid,
+            mcu_uid_cache_path: cfg.mcu_uid_cache_path,
+            recovered_creds: RecoveredDevCreds::default(),
+            creds_heal_needed,
+            dev_info_attempts: 0,
+            last_dev_info_probe: None,
+            mcu_reset_requested: false,
+            boot_instant: Instant::now(),
+            diagnostic,
+        };
+        backend.maybe_query_mcu_dev_info();
+        backend
+    }
+
+    pub fn devices_ready(&self) -> bool {
+        self.mcu_port.is_some() && !self.lidar_ports.is_empty() && self.imu_present
+    }
+
+    fn next_seq(&mut self) -> u16 {
+        self.mcu_seq = self.mcu_seq.wrapping_add(1);
+        self.mcu_seq
+    }
+
+    fn ensure_ndt_ready(&mut self) {
+        if self.ndt_map.is_none() {
+            if let Some(cloud) = self.shadow.garden().global_map.as_ref() {
+                self.ndt_map = Some(MultiResNdtMap::from_point_cloud(cloud));
+                self.sc_db = Some(ScanContextDb::build_from_point_cloud(cloud, &[]));
+            }
+        }
+    }
+
+    fn maybe_query_mcu_dev_info(&mut self) {
+        if self.mcu_port.is_none() || self.dev_info_attempts >= 5 {
+            return;
+        }
+        if self.mcu_uid.is_some() && !self.creds_heal_needed {
+            return;
+        }
+        if let Some(last) = self.last_dev_info_probe {
+            if last.elapsed() < Duration::from_secs(2) {
+                return;
+            }
+        }
+        self.last_dev_info_probe = Some(Instant::now());
+        self.dev_info_attempts += 1;
+
+        let mut cmds = Vec::new();
+        if self.mcu_uid.is_none() {
+            cmds.push(DEV_INFO_CHIP_UID);
+        }
+        if self.creds_heal_needed {
+            cmds.extend_from_slice(&[
+                DEV_INFO_IOT_PRODUCT_KEY,
+                DEV_INFO_IOT_PRODUCT_SECRET,
+                DEV_INFO_IOT_DEVICE_NAME,
+                DEV_INFO_IOT_DEVICE_SECRET,
+            ]);
+        }
+        for sub_cmd in cmds {
+            let seq = self.next_seq();
+            if let Ok(wire) = build_dev_info_get_frame(sub_cmd, seq).encode() {
+                if let Some(ref mut port) = self.mcu_port {
+                    if port.write_all(&wire).is_ok() {
+                        self.mcu_frames_tx += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_mcu_bytes(&mut self, bytes: &[u8], dt_secs: f64) {
+        let frames = self.mcu_decoder.push(bytes);
+        self.mcu_frames_rx += frames.len() as u64;
+        for frame in frames {
+            self.last_rx_msg_type = frame.msg_type;
+            match frame.msg_type {
+                MSG_TYPE_MCU_PING
+                    if frame.sub_cmd == SUB_CMD_MCU_PING
+                        && frame.payload.first() == Some(&MCU_PING_MAGIC_BYTE) =>
+                {
+                    let seq = self.next_seq();
+                    if let Ok(wire) = build_mcu_pong_frame(seq).encode() {
+                        if let Some(ref mut port) = self.mcu_port {
+                            if port.write_all(&wire).is_ok() {
+                                self.mcu_frames_tx += 1;
+                                self.mcu_pongs_tx += 1;
+                            }
+                        }
+                    }
+                }
+                MSG_TYPE_DEV_INFO_GET => {
+                    if let Some(val) = parse_dev_info_response(frame.sub_cmd, &frame.payload) {
+                        match frame.sub_cmd {
+                            DEV_INFO_CHIP_UID => {
+                                self.mcu_uid = Some(val.clone());
+                                let _ = write_private_file(&self.mcu_uid_cache_path, &val);
+                            }
+                            DEV_INFO_IOT_PRODUCT_KEY => self.recovered_creds.product_key = Some(val),
+                            DEV_INFO_IOT_PRODUCT_SECRET => {
+                                self.recovered_creds.product_secret = Some(val)
+                            }
+                            DEV_INFO_IOT_DEVICE_NAME => self.recovered_creds.device_name = Some(val),
+                            DEV_INFO_IOT_DEVICE_SECRET => {
+                                self.recovered_creds.device_secret = Some(val)
+                            }
+                            _ => {}
+                        }
+                        if self.creds_heal_needed && self.recovered_creds.is_complete() {
+                            if let Some(body) = self.recovered_creds.format_devname() {
+                                let _ = write_private_file(
+                                    Path::new(DEFAULT_FALLBACK_DEVNAME_PATH),
+                                    &body,
+                                );
+                                self.creds_heal_needed = false;
+                            }
+                        }
+                    }
+                }
+                MSG_TYPE_MCU_RESET_NOTICE => {
+                    self.mcu_reset_requested = true;
+                }
+                MSG_TYPE_CHASSIS_STATE if frame.payload.len() >= CHASSIS_STATE_LEN => {
+                    if let Ok(st) = ChassisState::decode(&frame.payload[..CHASSIS_STATE_LEN]) {
+                        self.last_chassis_state = st;
+                        self.chassis_states_rx += 1;
+                    }
+                }
+                MSG_TYPE_WHEEL_ODOM_DATA if frame.payload.len() >= WHEEL_ODOM_LEN => {
+                    if let Ok(odom) = WheelOdomSample::decode(&frame.payload[..WHEEL_ODOM_LEN]) {
+                        self.ekf.update_wheel_odom(
+                            dt_secs,
+                            self.last_chassis_state.rc_lin,
+                            self.last_chassis_state.rc_ang,
+                        );
+                        self.last_wheel_odom = Some(odom);
+                    }
+                }
+                MSG_TYPE_MAINTAIN_DATA if frame.payload.len() >= MAINTAIN_DATA_LEN => {
+                    if let Ok(m) = MaintainData::decode(&frame.payload[..MAINTAIN_DATA_LEN]) {
+                        self.last_maintain = Some(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn drain_imu(&mut self) {
+        let Some(ref rx) = self.imu_rx else {
+            return;
+        };
+        for _ in 0..128 {
+            match rx.try_recv() {
+                Ok(r) => {
+                    let imu_dt = match self.last_imu_stamp_s {
+                        Some(prev) if r.stamp_s > prev && (r.stamp_s - prev) < 0.2 => {
+                            r.stamp_s - prev
+                        }
+                        _ => 0.005,
+                    };
+                    self.last_imu_stamp_s = Some(r.stamp_s);
+                    self.imu_samples_rx += 1;
+                    self.ekf.update_imu(imu_dt, r.accel_mps2, r.gyro_rads);
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn poll_devices(&mut self, dt_secs: f64) {
+        self.maybe_query_mcu_dev_info();
+        self.drain_imu();
+
+        let mut buf = [0u8; 2048];
+        let mut rx_chunks: Vec<Vec<u8>> = Vec::new();
+        if let Some(ref mut port) = self.mcu_port {
+            for _ in 0..8 {
+                match port.read(&mut buf) {
+                    Ok(n) if n > 0 => rx_chunks.push(buf[..n].to_vec()),
+                    _ => break,
+                }
+            }
+        }
+        for chunk in rx_chunks {
+            self.process_mcu_bytes(&chunk, dt_secs);
+        }
+
+        let mut completed_scans = Vec::new();
+        for port in &mut self.lidar_ports {
+            for _ in 0..4 {
+                match port.read(&mut buf) {
+                    Ok(n) if n > 0 => {
+                        for pkt in self.lidar_parser.push(&buf[..n]) {
+                            if let Some(scan) = self.scan_assembler.push_packet(&pkt) {
+                                completed_scans.push(scan);
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        for raw_scan in completed_scans {
+            let body_scan = if let Some(ref t) = self.body_t_lidar {
+                raw_scan.into_iter().map(|p| t.transform_point(p)).collect()
+            } else {
+                raw_scan
+            };
+            let directive = self.shield.evaluate(&body_scan);
+            self.last_nearest_obstacle_m = directive.nearest_obstacle_m;
+            if let Some(ndt) = self.ndt_map.as_ref() {
+                if body_scan.len() >= 40 {
+                    let guess = self.ekf.pose();
+                    let aligned = ndt.align_scan(&body_scan, guess);
+                    let _ = self.ekf.update_ndt(&aligned);
+                }
+            }
+            self.last_body_scan = body_scan;
+        }
+    }
+
+    fn build_chassis_ctrl_cmd(
+        &self,
+        linear: f64,
+        angular: f64,
+        want_blades: bool,
+    ) -> ChassisCtrlCmd {
+        let st = self.shadow.get_state();
+        let blades_on = st.settings.blades_armed
+            && want_blades
+            && linear >= 0.0
+            && !self.last_chassis_state.safety_interlock_active();
+        let docked_charging =
+            st.mode == MowerMode::Docked && linear == 0.0 && angular == 0.0 && !blades_on;
+        let ts_ms = self.boot_instant.elapsed().as_secs_f64() * 1000.0;
+        ChassisCtrlCmd::new_drive(ts_ms, linear, angular)
+            .with_cutter(blades_on, st.settings.cutting_height_mm, docked_charging)
+            .with_safety_interlock(&self.last_chassis_state)
+    }
+
+    fn send_chassis_cmd(&mut self, linear: f64, angular: f64, want_blades: bool) {
+        let cmd = self.build_chassis_ctrl_cmd(linear, angular, want_blades);
+        let payload = cmd.encode();
+        let seq = self.next_seq();
+        if let Ok(wire) = encode_mcu_frame(
+            ModuleId::SocProxyData,
+            ModuleId::McMcu,
+            MSG_TYPE_CHASSIS_CTRL_CMD,
+            0,
+            seq,
+            &payload,
+        ) {
+            if let Some(ref mut port) = self.mcu_port {
+                if port.write_all(&wire).is_ok() {
+                    self.mcu_frames_tx += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_imu_reader(dev_path: &Path, calib: Option<ImuCalibration>) -> Option<Receiver<ImuReading>> {
+    use std::os::unix::io::AsRawFd;
+    let file = File::open(dev_path).ok()?;
+    let (tx, rx) = mpsc::sync_channel::<ImuReading>(64);
+    let spawn_res = std::thread::Builder::new()
+        .name("lm-imu".to_string())
+        .spawn(move || {
+            let fd = file.as_raw_fd();
+            loop {
+                match crate::imu_icm42688::read_sample_ioctl(fd) {
+                    Ok(sample) => {
+                        let reading = sample.to_reading(calib.as_ref());
+                        match tx.try_send(reading) {
+                            Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                            Err(mpsc::TrySendError::Disconnected(_)) => break,
+                        }
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        });
+    if spawn_res.is_ok() {
+        Some(rx)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_imu_reader(
+    _dev_path: &Path,
+    _calib: Option<ImuCalibration>,
+) -> Option<Receiver<ImuReading>> {
+    None
+}
+
+fn read_cached_mcu_uid(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.len() == 24 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+impl HardwareBackend for NativeHardwareBackend {
+    fn get_state(&self) -> MowerState {
+        let mut st = self.shadow.get_state();
+        st.backend_name = if self.devices_ready() {
+            format!(
+                "native (mcu_rx={}, mcu_tx={}, lidar_rx={}, imu_rx={})",
+                self.mcu_frames_rx,
+                self.mcu_frames_tx,
+                self.lidar_parser.packets_ok,
+                self.imu_samples_rx
+            )
+        } else {
+            "native (standby)".to_string()
+        };
+        st.camera_ready = self.camera_ready;
+        st.bumper_active = self.last_chassis_state.bumper_flags.any_triggered();
+        st.lifted = self.last_chassis_state.lock_state.lifted();
+        if self.devices_ready() {
+            if self.chassis_states_rx > 0 {
+                if self.last_chassis_state.battery_val > 0 {
+                    st.battery_pct = self.last_chassis_state.battery_val as f32;
+                }
+                st.charging = self.last_chassis_state.charge_state != 0;
+                st.blade_rpm = if self.last_chassis_state.blade_motor_state != 0 {
+                    2800.0
+                } else {
+                    0.0
+                };
+                st.ground_speed_mps = self.last_chassis_state.rc_lin.abs() as f32;
+            }
+            st.localization_confidence = (self.ekf.confidence() * 1000.0).round() / 1000.0;
+            st.cross_track_error_m = (self.last_cte_m * 1000.0).round() / 1000.0;
+            if self.last_nearest_obstacle_m.is_finite() {
+                st.nearest_obstacle_m = (self.last_nearest_obstacle_m * 100.0).round() / 100.0;
+            }
+            st.nav_phase = format!("{:?}", self.last_nav_phase);
+        } else if st.error_code == 0 {
+            st.error_message = self.diagnostic.clone();
+        }
+        st
+    }
+
+    fn send_command(&mut self, cmd: MowerCommand) -> Result<(), HardwareError> {
+        self.shadow.send_command(cmd.clone())?;
+        if self.devices_ready() {
+            match cmd {
+                MowerCommand::StartMowing | MowerCommand::MowZone { .. } => {
+                    let settings = self.shadow.get_state().settings;
+                    let mut nav_cfg = self.navigator.config().clone();
+                    nav_cfg.mowing_speed_mps = settings.mowing_speed_mps;
+                    nav_cfg.cutting_height_mm = settings.cutting_height_mm;
+                    self.navigator = AutonomousNavigator::new(nav_cfg);
+                    if let Some(plan) = self.shadow.active_plan().cloned() {
+                        let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
+                        let roads = self.shadow.garden().connect_road.roads.clone();
+                        self.navigator.start_plan(&plan, &roads, Some(&charger));
+                        self.last_nav_phase = self.navigator.phase();
+                    }
+                }
+                MowerCommand::Pause => {
+                    self.navigator.pause();
+                    self.last_nav_phase = self.navigator.phase();
+                    self.send_chassis_cmd(0.0, 0.0, false);
+                }
+                MowerCommand::Stop => {
+                    self.navigator.stop();
+                    self.navigator.clear_emergency();
+                    self.last_nav_phase = self.navigator.phase();
+                    self.send_chassis_cmd(0.0, 0.0, false);
+                }
+                MowerCommand::ReturnToDock => {
+                    let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
+                    let roads = self.shadow.garden().connect_road.roads.clone();
+                    self.navigator
+                        .start_return_to_dock(self.ekf.pose(), &charger, &roads);
+                    self.last_nav_phase = self.navigator.phase();
+                }
+                MowerCommand::ResumeInterrupted => {
+                    if self.navigator.phase() == NavPhase::Idle {
+                        if let Some(plan) = self.shadow.active_plan().cloned() {
+                            let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
+                            let roads = self.shadow.garden().connect_road.roads.clone();
+                            self.navigator.start_plan(&plan, &roads, Some(&charger));
+                        }
+                    } else {
+                        self.navigator.resume();
+                    }
+                    self.last_nav_phase = self.navigator.phase();
+                }
+                MowerCommand::ManualDrive {
+                    linear,
+                    angular,
+                    blades,
+                } => {
+                    self.navigator.pause();
+                    self.last_nav_phase = self.navigator.phase();
+                    self.send_chassis_cmd(linear, angular, blades);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_param(&mut self, update: ParamUpdate) -> Result<(), HardwareError> {
+        self.shadow.set_param(update)
+    }
+
+    fn tick(&mut self, dt_secs: f64) {
+        if self.devices_ready() {
+            self.ensure_ndt_ready();
+        }
+        self.poll_devices(dt_secs);
+
+        if self.devices_ready() {
+            let obstacle = self.shield.evaluate(&self.last_body_scan);
+            self.last_nearest_obstacle_m = obstacle.nearest_obstacle_m;
+            let safety = SafetyInputs {
+                bumper_active: self.last_chassis_state.bumper_flags.any_triggered(),
+                lifted: self.last_chassis_state.lock_state.lifted(),
+                tilt_exceeded: self.last_chassis_state.lock_state.tilted()
+                    || self.last_chassis_state.lock_state.rollover(),
+                estop_active: self.last_chassis_state.lock_state.e_stop(),
+                obstacle,
+            };
+            let mode = self.shadow.get_state().mode;
+            if matches!(mode, MowerMode::Mowing | MowerMode::Returning) {
+                let out = self.navigator.step(dt_secs, self.ekf.pose(), safety);
+                self.last_cte_m = out.cross_track_error_m as f32;
+                self.last_nav_phase = out.phase;
+                let want_blades = mode == MowerMode::Mowing && out.blade_rpm_cmd > 0;
+                self.send_chassis_cmd(out.linear_vel_mps, out.angular_vel_radps, want_blades);
+                if self.navigator.is_finished() {
+                    if mode == MowerMode::Mowing {
+                        let _ = self.shadow.send_command(MowerCommand::ReturnToDock);
+                        let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
+                        let roads = self.shadow.garden().connect_road.roads.clone();
+                        self.navigator
+                            .start_return_to_dock(self.ekf.pose(), &charger, &roads);
+                        self.last_nav_phase = self.navigator.phase();
+                    } else {
+                        let _ = self.shadow.send_command(MowerCommand::Stop);
+                        self.last_nav_phase = NavPhase::Idle;
+                    }
+                }
+            }
+        }
+
+        if !self.devices_ready() || self.shadow.get_state().mode == MowerMode::Docked {
+            self.shadow.tick(dt_secs);
+        }
+    }
+
+    fn snapshot_pose(&self) -> Pose2D {
+        if self.devices_ready() {
+            let p = self.ekf.pose();
+            Pose2D {
+                x: p.x,
+                y: p.y,
+                yaw: p.yaw,
+            }
+        } else {
+            self.shadow.snapshot_pose()
+        }
+    }
+
+    fn garden(&self) -> &GardenMap {
+        self.shadow.garden()
+    }
+
+    fn garden_mut(&mut self) -> &mut GardenMap {
+        self.shadow.garden_mut()
+    }
+
+    fn active_plan(&self) -> Option<&CoveragePlan> {
+        self.shadow.active_plan()
+    }
+
+    fn completed_trail(&self) -> &[Point2] {
+        self.shadow.completed_trail()
+    }
+
+    fn compute_plan(&self, zone_id: Option<i64>, options: &PlanOptions) -> CoveragePlan {
+        self.shadow.compute_plan(zone_id, options)
+    }
+
+    fn on_garden_mutated(&mut self) {
+        self.ndt_map = None;
+        self.sc_db = None;
+        self.shadow.on_garden_mutated();
+    }
+
+    fn localization_summary(&self) -> serde_json::Value {
+        let mut base = self.shadow.localization_summary();
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert("camera_ready".to_string(), serde_json::json!(self.camera_ready));
+            obj.insert(
+                "calibration".to_string(),
+                serde_json::json!({
+                    "imu_loaded": self.imu_calib.is_some(),
+                    "lidar_loaded": self.lidar_calib.is_some(),
+                    "stereo_cam_loaded": self.cam_calib.is_some(),
+                    "stereo_baseline_m": self.cam_calib.as_ref().map(|c| c.stereo_baseline_m()),
+                    "lidar_imu_timelag_s": self.lidar_calib.as_ref().map(|l| l.lidar_t_imu_timelag),
+                }),
+            );
+            obj.insert(
+                "hardware".to_string(),
+                serde_json::json!({
+                    "devices_ready": self.devices_ready(),
+                    "mcu_frames_rx": self.mcu_frames_rx,
+                    "mcu_frames_tx": self.mcu_frames_tx,
+                    "chassis_states_rx": self.chassis_states_rx,
+                    "mcu_pongs_tx": self.mcu_pongs_tx,
+                    "last_rx_msg_type": self.last_rx_msg_type,
+                    "mcu_uid_ready": self.mcu_uid.is_some(),
+                    "imu_samples_rx": self.imu_samples_rx,
+                    "lidar_packets_ok": self.lidar_parser.packets_ok,
+                    "bumper_active": self.last_chassis_state.bumper_flags.any_triggered(),
+                    "lock_state_raw": self.last_chassis_state.lock_state.0,
+                    "has_wheel_odom": self.last_wheel_odom.is_some(),
+                    "has_maintain": self.last_maintain.is_some(),
+                }),
+            );
+        }
+        base
+    }
+
+    fn relocalize(&mut self) -> Result<serde_json::Value, HardwareError> {
+        if self.devices_ready() && self.last_body_scan.len() >= 40 {
+            self.ensure_ndt_ready();
+            let ndt = self
+                .ndt_map
+                .as_ref()
+                .ok_or_else(|| HardwareError("global_map.pcd missing".to_string()))?;
+            let sc = self.sc_db.as_ref().unwrap();
+            let res = sc
+                .relocalize_global(ndt, &self.last_body_scan)
+                .ok_or_else(|| HardwareError("ScanContext relocalization failed".to_string()))?;
+            let accepted = self.ekf.update_ndt(&res);
+            return Ok(serde_json::json!({
+                "ok": true,
+                "mode": "live_ak1_scan_context_plus_ndt",
+                "converged": res.converged,
+                "ekf_accepted": accepted,
+                "score": res.score,
+                "correspondence_ratio": res.correspondence_ratio,
+                "iterations": res.iterations,
+                "confidence": self.ekf.confidence(),
+            }));
+        }
+        self.shadow.relocalize()
+    }
+
+    fn take_hardware_reset_request(&mut self) -> bool {
+        std::mem::take(&mut self.mcu_reset_requested)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcu_uart::McuFrame;
+
+    #[test]
+    fn blades_armed_safety_gate_and_dev_info_cache() {
+        let dir = std::env::temp_dir().join(format!("lm-native-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let uid_cache = dir.join("mcu-uid");
+
+        let garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
+        let cfg = NativeHardwareConfig {
+            mcu_uart: dir.join("missing_mcu"),
+            lidar_primary: dir.join("missing_l1"),
+            lidar_secondary: dir.join("missing_l2"),
+            imu_device: dir.join("missing_imu"),
+            mcu_uid_cache_path: uid_cache.clone(),
+            devname_creds_path: dir.join("devname"),
+            ..NativeHardwareConfig::default()
+        };
+        let mut be = NativeHardwareBackend::new(garden, cfg);
+        assert!(!be.get_state().settings.blades_armed);
+
+        // Default disarmed forces cutter_work_cmd = 0 while carrying knife_height_mm.
+        let disarmed = be.build_chassis_ctrl_cmd(0.4, 0.0, true);
+        assert_eq!(disarmed.cutter_work_cmd(), 0);
+        assert_eq!(disarmed.knife_height_mm(), 55);
+
+        // Arming allows forward blades, but reversing still closes blades.
+        be.set_param(ParamUpdate::BladesArmed(true)).unwrap();
+        let armed_fwd = be.build_chassis_ctrl_cmd(0.4, 0.0, true);
+        assert_eq!(armed_fwd.cutter_work_cmd(), 1);
+        assert_eq!(armed_fwd.knife_height_mm(), 55);
+        let armed_rev = be.build_chassis_ctrl_cmd(-0.2, 0.0, true);
+        assert_eq!(armed_rev.cutter_work_cmd(), 0);
+
+        // Simulated STM32H5 DEV_INFO_CHIP_UID response populates cache file.
+        let uid_frame = McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::SocEmbedSys as u8,
+            msg_type: MSG_TYPE_DEV_INFO_GET,
+            sub_cmd: DEV_INFO_CHIP_UID,
+            seq: 1,
+            payload: b"AABBCCDDEEFF001122334455".to_vec(),
+        };
+        let wire = uid_frame.encode().unwrap();
+        be.process_mcu_bytes(&wire, 0.1);
+        assert_eq!(be.mcu_uid.as_deref(), Some("aabbccddeeff001122334455"));
+        assert_eq!(
+            fs::read_to_string(&uid_cache).unwrap(),
+            "aabbccddeeff001122334455"
+        );
+
+        // Simulated STM32H5 reset notice raises flag once.
+        let rst = McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::SocEmbedSys as u8,
+            msg_type: MSG_TYPE_MCU_RESET_NOTICE,
+            sub_cmd: 0,
+            seq: 2,
+            payload: vec![],
+        };
+        be.process_mcu_bytes(&rst.encode().unwrap(), 0.1);
+        assert!(be.take_hardware_reset_request());
+        assert!(!be.take_hardware_reset_request());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

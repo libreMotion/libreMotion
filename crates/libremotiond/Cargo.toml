@@ -1,0 +1,23 @@
+[package]
+name = "libremotiond"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "libremotiond"
+path = "src/lib.rs"
+
+[[bin]]
+name = "libremotiond"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+libremotion-map.workspace = true
+libremotion-nav.workspace = true
+libremotion-hw.workspace = true
+libremotion-esphome.workspace = true
+libremotion-mammotion.workspace = true

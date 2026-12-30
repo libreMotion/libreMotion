@@ -1,0 +1,518 @@
+use crate::math::{invert_matrix, normalize_angle, Pose3D};
+use crate::ndt::NdtAlignmentResult;
+use serde::{Deserialize, Serialize};
+
+const GRAVITY_MPS2: f64 = 9.80665;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EkfConfig {
+    pub pos_process_std_per_sqrt_s: f64,
+    pub vel_slip_std_ratio: f64,
+    pub gyro_std_radps: f64,
+    pub gyro_bias_rw_std: f64,
+    pub accel_tilt_std_rad: f64,
+    pub mahalanobis_gate_sq: f64,
+    pub min_ndt_correspondence: f32,
+    pub ndt_pos_std_floor_m: f64,
+    pub ndt_ang_std_floor_rad: f64,
+    pub ndt_pos_std_ceil_m: f64,
+    pub ndt_ang_std_ceil_rad: f64,
+}
+
+impl Default for EkfConfig {
+    fn default() -> Self {
+        Self {
+            pos_process_std_per_sqrt_s: 0.02,
+            vel_slip_std_ratio: 0.12,
+            gyro_std_radps: 0.015,
+            gyro_bias_rw_std: 0.002,
+            accel_tilt_std_rad: 0.08,
+            // 99% chi-square threshold for 6 DOF.
+            mahalanobis_gate_sq: 16.81,
+            min_ndt_correspondence: 0.25,
+            ndt_pos_std_floor_m: 0.025,
+            ndt_ang_std_floor_rad: 0.010,
+            ndt_pos_std_ceil_m: 0.50,
+            ndt_ang_std_ceil_rad: 0.25,
+        }
+    }
+}
+
+/// 7-state Extended Kalman Filter tracking `[x, y, z, roll, pitch, yaw, gyro_z_bias]`.
+#[derive(Debug, Clone)]
+pub struct EkfPoseEstimator {
+    /// State vector: `[x, y, z, roll, pitch, yaw, gyro_z_bias]`.
+    state: [f64; 7],
+    cov: [[f64; 7]; 7],
+    config: EkfConfig,
+    /// Counts down after each IMU sample so wheel odometry does not double-integrate yaw.
+    imu_fresh_timer_s: f64,
+}
+
+impl EkfPoseEstimator {
+    pub fn new(initial_pose: Pose3D) -> Self {
+        Self::with_config(initial_pose, EkfConfig::default())
+    }
+
+    pub fn with_config(initial_pose: Pose3D, config: EkfConfig) -> Self {
+        let mut cov = [[0.0; 7]; 7];
+        cov[0][0] = 0.04;
+        cov[1][1] = 0.04;
+        cov[2][2] = 0.04;
+        cov[3][3] = 0.01;
+        cov[4][4] = 0.01;
+        cov[5][5] = 0.02;
+        cov[6][6] = 0.0025;
+        Self {
+            state: [
+                initial_pose.x,
+                initial_pose.y,
+                initial_pose.z,
+                normalize_angle(initial_pose.roll),
+                normalize_angle(initial_pose.pitch),
+                normalize_angle(initial_pose.yaw),
+                0.0,
+            ],
+            cov,
+            config,
+            imu_fresh_timer_s: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self, pose: Pose3D) {
+        *self = Self::with_config(pose, self.config.clone());
+    }
+
+    pub fn pose(&self) -> Pose3D {
+        Pose3D::from_xyz_rpy(
+            self.state[0],
+            self.state[1],
+            self.state[2],
+            self.state[3],
+            self.state[4],
+            self.state[5],
+        )
+    }
+
+    #[inline]
+    pub fn gyro_z_bias(&self) -> f64 {
+        self.state[6]
+    }
+
+    #[inline]
+    pub fn covariance(&self) -> &[[f64; 7]; 7] {
+        &self.cov
+    }
+
+    /// Normalized localization confidence in `[0.0, 1.0]`.
+    pub fn confidence(&self) -> f32 {
+        let pos_var = (self.cov[0][0] + self.cov[1][1]).max(0.0);
+        let yaw_var = self.cov[5][5].max(0.0);
+        // High confidence when XY std < 0.05m and yaw std < 1.5deg; decays smoothly under drift.
+        let metric = pos_var / 0.05 + yaw_var / 0.02;
+        let conf = (-metric).exp().clamp(0.0, 1.0);
+        conf as f32
+    }
+
+    /// 200 Hz IMU attitude propagation (with gyro-Z bias removal) and gravity tilt aiding.
+    pub fn update_imu(&mut self, dt: f64, accel_mps2: [f64; 3], gyro_radps: [f64; 3]) {
+        if !dt.is_finite() || dt <= 0.0 || dt > 1.0 {
+            return;
+        }
+        let [gx, gy, gz] = gyro_radps;
+        let [ax, ay, az] = accel_mps2;
+        if !gx.is_finite() || !gy.is_finite() || !gz.is_finite() {
+            return;
+        }
+
+        let roll = self.state[3];
+        let pitch = self.state[4];
+        let wz = gz - self.state[6];
+
+        let (sr, cr) = roll.sin_cos();
+        let cp = pitch.cos().max(0.15);
+        let tp = pitch.sin() / cp;
+
+        // ZYX Euler rate kinematics.
+        let d_roll = gx + sr * tp * gy + cr * tp * wz;
+        let d_pitch = cr * gy - sr * wz;
+        let d_yaw = (sr / cp) * gy + (cr / cp) * wz;
+
+        self.state[3] = normalize_angle(roll + d_roll * dt);
+        self.state[4] = normalize_angle(pitch + d_pitch * dt);
+        self.state[5] = normalize_angle(self.state[5] + d_yaw * dt);
+
+        // Linearized transition Jacobian F = I + d(f)/dx * dt.
+        let mut f = eye7();
+        f[3][6] = -(cr * tp) * dt;
+        f[4][6] = sr * dt;
+        f[5][6] = -(cr / cp) * dt;
+
+        // Process noise Q.
+        let gyro_var = self.config.gyro_std_radps * self.config.gyro_std_radps * dt;
+        let bias_var = self.config.gyro_bias_rw_std * self.config.gyro_bias_rw_std * dt;
+        let mut q = [0.0f64; 7];
+        q[3] = gyro_var;
+        q[4] = gyro_var;
+        q[5] = gyro_var;
+        q[6] = bias_var;
+
+        self.propagate_cov(&f, &q);
+        self.imu_fresh_timer_s = 0.05;
+
+        // Accelerometer gravity aiding for roll and pitch when near static 1g.
+        if ax.is_finite() && ay.is_finite() && az.is_finite() {
+            let a_norm = (ax * ax + ay * ay + az * az).sqrt();
+            if (a_norm - GRAVITY_MPS2).abs() < 1.5 && a_norm > 1e-3 {
+                let roll_acc = ay.atan2(az);
+                let pitch_acc = (-ax).atan2((ay * ay + az * az).sqrt());
+                let r_tilt = self.config.accel_tilt_std_rad * self.config.accel_tilt_std_rad;
+                self.scalar_angle_update(3, roll_acc, r_tilt);
+                self.scalar_angle_update(4, pitch_acc, r_tilt);
+            }
+        }
+    }
+
+    /// 50 Hz wheel odometry prediction. When IMU samples are arriving, only translation
+    /// is integrated here to avoid double-counting yaw.
+    pub fn update_wheel_odom(&mut self, dt: f64, linear_vel_mps: f64, angular_vel_radps: f64) {
+        if !dt.is_finite()
+            || dt <= 0.0
+            || dt > 1.0
+            || !linear_vel_mps.is_finite()
+            || !angular_vel_radps.is_finite()
+        {
+            return;
+        }
+
+        let use_odom_yaw = self.imu_fresh_timer_s <= 0.0;
+        self.imu_fresh_timer_s = (self.imu_fresh_timer_s - dt).max(0.0);
+
+        let pitch = self.state[4];
+        let yaw = self.state[5];
+        let d_yaw = if use_odom_yaw {
+            angular_vel_radps * dt
+        } else {
+            0.0
+        };
+        let yaw_mid = yaw + 0.5 * d_yaw;
+        let (sy, cy) = yaw_mid.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+
+        let ds = linear_vel_mps * dt;
+        self.state[0] += ds * cp * cy;
+        self.state[1] += ds * cp * sy;
+        self.state[2] -= ds * sp;
+        if use_odom_yaw {
+            self.state[5] = normalize_angle(yaw + d_yaw);
+        }
+
+        let mut f = eye7();
+        f[0][4] = -ds * sp * cy;
+        f[0][5] = -ds * cp * sy;
+        f[1][4] = -ds * sp * sy;
+        f[1][5] = ds * cp * cy;
+        f[2][4] = -ds * cp;
+
+        let pos_q = (self.config.pos_process_std_per_sqrt_s.powi(2)) * dt
+            + (self.config.vel_slip_std_ratio * ds).powi(2);
+        let mut q = [0.0f64; 7];
+        q[0] = pos_q;
+        q[1] = pos_q;
+        q[2] = pos_q * 0.25;
+        if use_odom_yaw {
+            let yaw_q = (0.04 * dt) + (0.08 * angular_vel_radps * dt).powi(2);
+            q[5] = yaw_q;
+        }
+        self.propagate_cov(&f, &q);
+    }
+
+    /// 10 Hz NDT pose measurement update with 6-DOF Mahalanobis innovation gating.
+    /// Returns `true` if the measurement passed gating and updated the filter.
+    pub fn update_ndt(&mut self, ndt: &NdtAlignmentResult) -> bool {
+        if !ndt.converged
+            || !ndt.pose.is_finite()
+            || ndt.correspondence_ratio < self.config.min_ndt_correspondence
+        {
+            return false;
+        }
+
+        let z = [
+            ndt.pose.x,
+            ndt.pose.y,
+            ndt.pose.z,
+            ndt.pose.roll,
+            ndt.pose.pitch,
+            ndt.pose.yaw,
+        ];
+        let mut y = [0.0f64; 6];
+        for i in 0..3 {
+            y[i] = z[i] - self.state[i];
+        }
+        for i in 3..6 {
+            y[i] = normalize_angle(z[i] - self.state[i]);
+        }
+
+        // Derive measurement variance from NDT information diagonal with safe floors/ceilings.
+        let corr_scale = (1.0 / (ndt.correspondence_ratio as f64).max(0.25)).min(3.0);
+        let mut r_diag = [0.0f64; 6];
+        for i in 0..3 {
+            let info = ndt.info_diag[i];
+            let std = if info.is_finite() && info > 1.0 {
+                (1.0 / info.sqrt()) * 1.1 * corr_scale
+            } else {
+                0.08 * corr_scale
+            }
+            .clamp(self.config.ndt_pos_std_floor_m, self.config.ndt_pos_std_ceil_m);
+            r_diag[i] = std * std;
+        }
+        for i in 3..6 {
+            let info = ndt.info_diag[i];
+            let std = if info.is_finite() && info > 1.0 {
+                (1.0 / info.sqrt()) * 1.1 * corr_scale
+            } else {
+                0.04 * corr_scale
+            }
+            .clamp(self.config.ndt_ang_std_floor_rad, self.config.ndt_ang_std_ceil_rad);
+            r_diag[i] = std * std;
+        }
+
+        // H = [I_6 | 0], so S = P[0..6, 0..6] + R.
+        let mut s = [[0.0f64; 6]; 6];
+        for r in 0..6 {
+            for c in 0..6 {
+                s[r][c] = self.cov[r][c];
+            }
+            s[r][r] += r_diag[r];
+        }
+
+        let Some(s_inv) = invert_matrix(&s) else {
+            return false;
+        };
+
+        // Mahalanobis distance squared: y^T * S^-1 * y.
+        let mut d2 = 0.0f64;
+        for r in 0..6 {
+            let mut tmp = 0.0;
+            for c in 0..6 {
+                tmp += s_inv[r][c] * y[c];
+            }
+            d2 += y[r] * tmp;
+        }
+        if !d2.is_finite() || d2 > self.config.mahalanobis_gate_sq {
+            return false;
+        }
+
+        // Kalman gain K = P * H^T * S^-1 (7x6).
+        let mut k = [[0.0f64; 6]; 7];
+        for r in 0..7 {
+            for c in 0..6 {
+                let mut sum = 0.0;
+                for m in 0..6 {
+                    sum += self.cov[r][m] * s_inv[m][c];
+                }
+                k[r][c] = sum;
+            }
+        }
+
+        // State update.
+        for r in 0..7 {
+            let mut dy = 0.0;
+            for c in 0..6 {
+                dy += k[r][c] * y[c];
+            }
+            self.state[r] += dy;
+        }
+        self.state[3] = normalize_angle(self.state[3]);
+        self.state[4] = normalize_angle(self.state[4]);
+        self.state[5] = normalize_angle(self.state[5]);
+
+        // Joseph-form covariance update: P = (I - K H) P (I - K H)^T + K R K^T.
+        let mut ikh = eye7();
+        for r in 0..7 {
+            for c in 0..6 {
+                ikh[r][c] -= k[r][c];
+            }
+        }
+        let mut tmp = [[0.0f64; 7]; 7];
+        for r in 0..7 {
+            for c in 0..7 {
+                let mut sum = 0.0;
+                for m in 0..7 {
+                    sum += ikh[r][m] * self.cov[m][c];
+                }
+                tmp[r][c] = sum;
+            }
+        }
+        let mut new_cov = [[0.0f64; 7]; 7];
+        for r in 0..7 {
+            for c in 0..7 {
+                let mut sum = 0.0;
+                for m in 0..7 {
+                    sum += tmp[r][m] * ikh[c][m];
+                }
+                for m in 0..6 {
+                    sum += k[r][m] * r_diag[m] * k[c][m];
+                }
+                new_cov[r][c] = sum;
+            }
+        }
+        symmetrize_cov(&mut new_cov);
+        self.cov = new_cov;
+        true
+    }
+
+    fn propagate_cov(&mut self, f: &[[f64; 7]; 7], q_diag: &[f64; 7]) {
+        let mut fp = [[0.0f64; 7]; 7];
+        for r in 0..7 {
+            for c in 0..7 {
+                let mut sum = 0.0;
+                for m in 0..7 {
+                    sum += f[r][m] * self.cov[m][c];
+                }
+                fp[r][c] = sum;
+            }
+        }
+        let mut next = [[0.0f64; 7]; 7];
+        for r in 0..7 {
+            for c in 0..7 {
+                let mut sum = 0.0;
+                for m in 0..7 {
+                    sum += fp[r][m] * f[c][m];
+                }
+                next[r][c] = sum;
+            }
+            next[r][r] += q_diag[r];
+        }
+        symmetrize_cov(&mut next);
+        self.cov = next;
+    }
+
+    fn scalar_angle_update(&mut self, idx: usize, meas: f64, var: f64) {
+        let innov = normalize_angle(meas - self.state[idx]);
+        let s = self.cov[idx][idx] + var;
+        if !s.is_finite() || s <= 1e-12 {
+            return;
+        }
+        let mut k = [0.0f64; 7];
+        for r in 0..7 {
+            k[r] = self.cov[r][idx] / s;
+        }
+        for r in 0..7 {
+            self.state[r] += k[r] * innov;
+        }
+        self.state[3] = normalize_angle(self.state[3]);
+        self.state[4] = normalize_angle(self.state[4]);
+        self.state[5] = normalize_angle(self.state[5]);
+
+        let old = self.cov;
+        for r in 0..7 {
+            for c in 0..7 {
+                self.cov[r][c] = old[r][c] - k[r] * old[idx][c];
+            }
+        }
+        symmetrize_cov(&mut self.cov);
+    }
+}
+
+#[inline]
+fn eye7() -> [[f64; 7]; 7] {
+    let mut m = [[0.0; 7]; 7];
+    for i in 0..7 {
+        m[i][i] = 1.0;
+    }
+    m
+}
+
+#[inline]
+fn symmetrize_cov(p: &mut [[f64; 7]; 7]) {
+    for r in 0..7 {
+        for c in (r + 1)..7 {
+            let avg = 0.5 * (p[r][c] + p[c][r]);
+            p[r][c] = avg;
+            p[c][r] = avg;
+        }
+        if !p[r][r].is_finite() || p[r][r] < 1e-9 {
+            p[r][r] = 1e-9;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ekf_corrects_odom_drift_and_gyro_bias() {
+        let true_bias = 0.035; // rad/s
+        let mut ekf = EkfPoseEstimator::new(Pose3D::identity());
+
+        let mut truth = Pose3D::identity();
+        let v_true = 0.4;
+        let w_true = 0.12;
+        let dt_imu = 0.005; // 200 Hz
+
+        // Run 12 seconds of motion with biased gyro and drifted wheel odometry.
+        for step in 0..2400 {
+            // Propagate ground truth.
+            let yaw_mid = truth.yaw + 0.5 * w_true * dt_imu;
+            truth.x += v_true * yaw_mid.cos() * dt_imu;
+            truth.y += v_true * yaw_mid.sin() * dt_imu;
+            truth.yaw = normalize_angle(truth.yaw + w_true * dt_imu);
+
+            // Biased 200 Hz IMU.
+            ekf.update_imu(dt_imu, [0.0, 0.0, GRAVITY_MPS2], [0.0, 0.0, w_true + true_bias]);
+
+            // Drifted 50 Hz wheel odometry (10% scale error).
+            if (step + 1) % 4 == 0 {
+                ekf.update_wheel_odom(0.02, v_true * 1.10, w_true * 1.05);
+            }
+
+            // 10 Hz NDT pose measurement with small noise.
+            if (step + 1) % 20 == 0 {
+                let meas = NdtAlignmentResult {
+                    pose: truth,
+                    score: 1.8,
+                    correspondence_ratio: 0.90,
+                    iterations: 4,
+                    converged: true,
+                    info_diag: [800.0, 800.0, 600.0, 400.0, 400.0, 1200.0],
+                };
+                assert!(ekf.update_ndt(&meas));
+            }
+        }
+
+        let est = ekf.pose();
+        let xy_err = ((est.x - truth.x).powi(2) + (est.y - truth.y).powi(2)).sqrt();
+        let yaw_err_deg = normalize_angle(est.yaw - truth.yaw).abs().to_degrees();
+        let bias_err = (ekf.gyro_z_bias() - true_bias).abs();
+        eprintln!(
+            "EKF: xy_err={:.4}m yaw_err={:.3}deg bias_est={:.4} (true={:.4}) conf={:.3}",
+            xy_err,
+            yaw_err_deg,
+            ekf.gyro_z_bias(),
+            true_bias,
+            ekf.confidence()
+        );
+        assert!(xy_err < 0.04, "xy_err={}", xy_err);
+        assert!(yaw_err_deg < 1.0, "yaw_err_deg={}", yaw_err_deg);
+        assert!(bias_err < 0.012, "bias_err={}", bias_err);
+        assert!(ekf.confidence() > 0.7);
+    }
+
+    #[test]
+    fn ekf_rejects_outlier_ndt_via_mahalanobis_gate() {
+        let mut ekf = EkfPoseEstimator::new(Pose3D::identity());
+        let bad = NdtAlignmentResult {
+            pose: Pose3D::from_xyz_rpy(5.0, -4.0, 0.0, 0.0, 0.0, 1.8),
+            score: 0.9,
+            correspondence_ratio: 0.8,
+            iterations: 10,
+            converged: true,
+            info_diag: [500.0; 6],
+        };
+        assert!(!ekf.update_ndt(&bad));
+        assert!(ekf.pose().x.abs() < 1e-9);
+        assert!(ekf.pose().y.abs() < 1e-9);
+    }
+}

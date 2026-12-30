@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package WorkService;
+
+import "service_enum.proto";
+
+message WorkServiceInvoke {
+  CallerEnum caller = 1;
+  string biz_id = 2;
+  int32 biz_type = 3;
+  ServiceNameEnum service_name = 4;
+  WorkServiceParam work_service_param = 5;
+}
+
+message WorkServiceParam {
+  oneof params {
+    NavReqCoverPath calculate_work_duration_area = 1;
+    NavReqCoverPath get_current_work_param = 2;
+  }
+}
+
+message NavReqCoverPath {
+  int32 pver = 1;
+  fixed64 jobId = 2;
+  int32 jobVer = 3;
+  int32 jobMode = 4;
+  int32 subCmd = 5;
+  int32 edgeMode = 6;
+  int32 knifeHeight = 7;
+  int32 channelWidth = 8;
+  int32 UltraWave = 9;
+  int32 channelMode = 10;
+  int32 toward = 11;
+  float speed = 12;
+  repeated fixed64 zoneHashs = 13;
+  fixed64 pathHash = 14;
+  string reserved = 15;
+  int32 result = 16;
+  int32 toward_mode = 17;
+  int32 toward_included_angle = 18;
+  float ride_boundary_distance = 19;
+  int32 app_display_mode = 20;
+  string reserved2 = 21;
+}
+
+message CalculateWorkDurationAreaResp {
+  int32 code = 1;
+  string biz_id = 2;
+  string msg = 3;
+  CalculateWorkDurationAreaData data = 4;
+}
+
+message CalculateWorkDurationAreaData {
+  double work_area = 1;
+  double work_duration = 2;
+}
+
+message GetCurrentWorkParamResp {
+  int32 code = 1;
+  string biz_id = 2;
+  string msg = 3;
+  NavReqCoverPath data = 4;
+}

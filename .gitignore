@@ -1,0 +1,46 @@
+# This folder will become its own public repo after the bounty side is released.
+# Keep large binary dumps and device secrets OUT of git (fetch them with scripts/fetch-dumps.sh).
+
+# Large firmware binaries (release assets / LFS later, not git)
+firmware/stock/**/parts/
+firmware/stock/**/unpacked/
+firmware/ota/
+firmware/extracted/boot-fit/
+*.img
+*.img.gz
+*.ota
+*.bin
+
+# Device secrets - never publish (wifi password, root hash, serials)
+firmware/stock/**/cfg-partitions.tar
+
+# Our private campaign material - never publish
+campaign-private/
+
+# Live key material should never be committed
+src/overlay/**/authorized_keys
+*.pem
+*.key
+
+# Local backups, unpacked binaries, and build outputs
+firmware/stock/**/garden-backup/
+firmware/stock/**/unpacked-bins/
+target/
+result
+result-*
+.direnv/
+
+# Handoff bundle for a third party - contains the held-back chain, not for the public repo
+handoff/
+
+# Local lab notes, disclosures, overlays, and vendor dumps/trees
+ACCESS.md
+security/
+src/overlay/
+scripts/fetch-dumps.sh
+firmware/stock/
+firmware/extracted/app-startup/
+firmware/extracted/rootfs-etc/
+firmware/extracted/bsp/data.json
+firmware/extracted/build_info
+*.dtb

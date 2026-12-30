@@ -1,0 +1,817 @@
+use crate::math::{normalize_angle, Pose3D};
+use crate::obstacle::SafetyDirective;
+use libremotion_map::{ChargerPose, ConnectRoad, CoveragePlan, Point2};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavPhase {
+    Idle,
+    Undocking,
+    TransitingChannel,
+    MowingStripe,
+    TurningToNextStripe,
+    ObstacleHold,
+    ReturningToDock,
+    DockingCreep,
+    EmergencyLatched,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ControlCommand {
+    pub linear_vel_mps: f64,
+    pub angular_vel_radps: f64,
+    pub blade_rpm_cmd: u16,
+    pub cutting_height_mm: u8,
+    pub phase: NavPhase,
+    pub cross_track_error_m: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct SafetyInputs {
+    pub bumper_active: bool,
+    pub lifted: bool,
+    pub tilt_exceeded: bool,
+    pub estop_active: bool,
+    pub obstacle: SafetyDirective,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NavigatorConfig {
+    pub mowing_speed_mps: f64,
+    pub transit_speed_mps: f64,
+    pub docking_speed_mps: f64,
+    pub max_angular_vel_radps: f64,
+    pub blade_rpm: u16,
+    pub cutting_height_mm: u8,
+    pub lookahead_m: f64,
+    pub stanley_gain: f64,
+    pub stanley_softening: f64,
+    pub heading_gain: f64,
+    pub stanley_rate_gain: f64,
+    pub pure_pursuit_weight: f64,
+    pub turn_in_place_deg: f64,
+    pub turn_exit_deg: f64,
+    pub waypoint_tolerance_m: f64,
+    pub dock_arrival_tolerance_m: f64,
+    pub undock_distance_m: f64,
+    pub dock_approach_distance_m: f64,
+    pub blade_on_turn: bool,
+}
+
+impl Default for NavigatorConfig {
+    fn default() -> Self {
+        Self {
+            mowing_speed_mps: 0.40,
+            transit_speed_mps: 0.55,
+            docking_speed_mps: 0.15,
+            max_angular_vel_radps: 1.20,
+            blade_rpm: 3000,
+            cutting_height_mm: 45,
+            lookahead_m: 0.30,
+            stanley_gain: 3.5,
+            stanley_softening: 0.12,
+            heading_gain: 2.6,
+            stanley_rate_gain: 2.8,
+            pure_pursuit_weight: 0.40,
+            turn_in_place_deg: 25.0,
+            turn_exit_deg: 6.0,
+            waypoint_tolerance_m: 0.04,
+            dock_arrival_tolerance_m: 0.05,
+            undock_distance_m: 0.80,
+            dock_approach_distance_m: 0.60,
+            blade_on_turn: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Leg {
+    phase: NavPhase,
+    points: Vec<Point2>,
+    cum_len: Vec<f64>,
+    total_len: f64,
+    speed_mps: f64,
+    reverse: bool,
+    seg_idx: usize,
+    progress_m: f64,
+}
+
+impl Leg {
+    fn new(phase: NavPhase, raw_points: Vec<Point2>, speed_mps: f64, reverse: bool) -> Option<Self> {
+        let mut points: Vec<Point2> = Vec::with_capacity(raw_points.len());
+        for p in raw_points {
+            if let Some(&last) = points.last() {
+                if dist2(last, p) < 1e-3 {
+                    continue;
+                }
+            }
+            points.push(p);
+        }
+        if points.len() < 2 {
+            return None;
+        }
+        let mut cum_len = Vec::with_capacity(points.len());
+        cum_len.push(0.0);
+        let mut total = 0.0;
+        for w in points.windows(2) {
+            total += dist2(w[0], w[1]);
+            cum_len.push(total);
+        }
+        if total < 1e-3 {
+            return None;
+        }
+        Some(Self {
+            phase,
+            points,
+            cum_len,
+            total_len: total,
+            speed_mps,
+            reverse,
+            seg_idx: 0,
+            progress_m: 0.0,
+        })
+    }
+
+    fn is_mowing(&self) -> bool {
+        matches!(self.phase, NavPhase::MowingStripe)
+    }
+}
+
+/// Autonomous mower path tracker combining Pure-Pursuit and Stanley cross-track control
+/// with strict safety latching and `BackwardCloseBlade` enforcement.
+#[derive(Debug, Clone)]
+pub struct AutonomousNavigator {
+    config: NavigatorConfig,
+    phase: NavPhase,
+    pre_hold_phase: NavPhase,
+    legs: Vec<Leg>,
+    leg_idx: usize,
+    turning_in_place: bool,
+    finished: bool,
+    total_mow_len_m: f64,
+    last_cte_m: f64,
+}
+
+impl Default for AutonomousNavigator {
+    fn default() -> Self {
+        Self::new(NavigatorConfig::default())
+    }
+}
+
+impl AutonomousNavigator {
+    pub fn new(config: NavigatorConfig) -> Self {
+        Self {
+            config,
+            phase: NavPhase::Idle,
+            pre_hold_phase: NavPhase::Idle,
+            legs: Vec::new(),
+            leg_idx: 0,
+            turning_in_place: false,
+            finished: false,
+            total_mow_len_m: 0.0,
+            last_cte_m: 0.0,
+        }
+    }
+
+    pub fn config(&self) -> &NavigatorConfig {
+        &self.config
+    }
+
+    pub fn phase(&self) -> NavPhase {
+        self.phase
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub fn start_plan(
+        &mut self,
+        plan: &CoveragePlan,
+        channels: &[ConnectRoad],
+        charger: Option<&ChargerPose>,
+    ) {
+        if matches!(self.phase, NavPhase::EmergencyLatched) {
+            return;
+        }
+        self.legs.clear();
+        self.leg_idx = 0;
+        self.turning_in_place = false;
+        self.finished = false;
+        self.last_cte_m = 0.0;
+
+        if let Some(ch) = charger {
+            let (sy, cy) = ch.yaw.sin_cos();
+            let start = [ch.x, ch.y];
+            let end = [
+                ch.x + cy * self.config.undock_distance_m,
+                ch.y + sy * self.config.undock_distance_m,
+            ];
+            if let Some(leg) = Leg::new(
+                NavPhase::Undocking,
+                vec![start, end],
+                self.config.docking_speed_mps,
+                false,
+            ) {
+                self.legs.push(leg);
+            }
+        }
+
+        for road in channels {
+            let pts = road.polyline();
+            if let Some(leg) = Leg::new(
+                NavPhase::TransitingChannel,
+                pts,
+                self.config.transit_speed_mps,
+                false,
+            ) {
+                self.legs.push(leg);
+            }
+        }
+
+        // If we have a preceding leg and a gap to the plan start, transit with blades off.
+        if let (Some(prev_end), Some(&plan_start)) = (
+            self.legs.last().and_then(|l| l.points.last().copied()),
+            plan.execution_path.first(),
+        ) {
+            if dist2(prev_end, plan_start) > 0.15 {
+                if let Some(leg) = Leg::new(
+                    NavPhase::TransitingChannel,
+                    vec![prev_end, plan_start],
+                    self.config.transit_speed_mps,
+                    false,
+                ) {
+                    self.legs.push(leg);
+                }
+            }
+        }
+
+        let mow_speed = plan.speed_mps.max(0.10).min(self.config.mowing_speed_mps);
+        if let Some(leg) = Leg::new(
+            NavPhase::MowingStripe,
+            plan.execution_path.clone(),
+            mow_speed,
+            false,
+        ) {
+            self.total_mow_len_m = leg.total_len;
+            self.legs.push(leg);
+        } else {
+            self.total_mow_len_m = 0.0;
+        }
+
+        if let Some(first) = self.legs.first() {
+            self.phase = first.phase;
+            self.pre_hold_phase = first.phase;
+        } else {
+            self.phase = NavPhase::Idle;
+            self.finished = true;
+        }
+    }
+
+    pub fn start_return_to_dock(
+        &mut self,
+        current_pose: Pose3D,
+        charger: &ChargerPose,
+        channels: &[ConnectRoad],
+    ) {
+        if matches!(self.phase, NavPhase::EmergencyLatched) {
+            return;
+        }
+        self.legs.clear();
+        self.leg_idx = 0;
+        self.turning_in_place = false;
+        self.finished = false;
+        self.last_cte_m = 0.0;
+
+        let (sy, cy) = charger.yaw.sin_cos();
+        let approach = [
+            charger.x + cy * self.config.dock_approach_distance_m,
+            charger.y + sy * self.config.dock_approach_distance_m,
+        ];
+        let dock = [charger.x, charger.y];
+
+        let mut transit_pts = vec![[current_pose.x, current_pose.y]];
+        for road in channels.iter().rev() {
+            let mut pts = road.polyline();
+            pts.reverse();
+            transit_pts.extend(pts);
+        }
+        transit_pts.push(approach);
+        if let Some(leg) = Leg::new(
+            NavPhase::ReturningToDock,
+            transit_pts,
+            self.config.transit_speed_mps,
+            false,
+        ) {
+            self.legs.push(leg);
+        }
+
+        if let Some(leg) = Leg::new(
+            NavPhase::DockingCreep,
+            vec![approach, dock],
+            self.config.docking_speed_mps,
+            true,
+        ) {
+            self.legs.push(leg);
+        }
+
+        if let Some(first) = self.legs.first() {
+            self.phase = first.phase;
+            self.pre_hold_phase = first.phase;
+        } else {
+            self.phase = NavPhase::Idle;
+            self.finished = true;
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if !matches!(self.phase, NavPhase::EmergencyLatched) {
+            self.pre_hold_phase = self.phase;
+            self.phase = NavPhase::Idle;
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if matches!(self.phase, NavPhase::Idle) && self.leg_idx < self.legs.len() && !self.finished {
+            self.phase = if matches!(self.pre_hold_phase, NavPhase::Idle | NavPhase::ObstacleHold) {
+                self.legs[self.leg_idx].phase
+            } else {
+                self.pre_hold_phase
+            };
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.legs.clear();
+        self.leg_idx = 0;
+        self.turning_in_place = false;
+        self.finished = false;
+        self.last_cte_m = 0.0;
+        if !matches!(self.phase, NavPhase::EmergencyLatched) {
+            self.phase = NavPhase::Idle;
+            self.pre_hold_phase = NavPhase::Idle;
+        }
+    }
+
+    pub fn clear_emergency(&mut self) {
+        if matches!(self.phase, NavPhase::EmergencyLatched) {
+            self.phase = NavPhase::Idle;
+            self.pre_hold_phase = NavPhase::Idle;
+            self.turning_in_place = false;
+        }
+    }
+
+    pub fn progress_pct(&self) -> f32 {
+        if self.finished {
+            return 100.0;
+        }
+        if self.total_mow_len_m <= 1e-6 {
+            return 0.0;
+        }
+        let mut done = 0.0;
+        for (i, leg) in self.legs.iter().enumerate() {
+            if !leg.is_mowing() {
+                continue;
+            }
+            if i < self.leg_idx {
+                done += leg.total_len;
+            } else if i == self.leg_idx {
+                done += leg.progress_m.clamp(0.0, leg.total_len);
+            }
+        }
+        ((done / self.total_mow_len_m) * 100.0).clamp(0.0, 100.0) as f32
+    }
+
+    pub fn step(&mut self, _dt: f64, pose: Pose3D, safety: SafetyInputs) -> ControlCommand {
+        // Hard safety conditions latch emergency state immediately.
+        let hard_fault = safety.bumper_active
+            || safety.lifted
+            || safety.tilt_exceeded
+            || safety.estop_active;
+        if hard_fault || matches!(self.phase, NavPhase::EmergencyLatched) {
+            self.phase = NavPhase::EmergencyLatched;
+            return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+        }
+
+        if matches!(self.phase, NavPhase::Idle) || self.finished {
+            return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
+        }
+
+        // Obstacle shield hold / auto-resume.
+        if safety.obstacle.emergency_stop {
+            if !matches!(self.phase, NavPhase::ObstacleHold) {
+                self.pre_hold_phase = self.phase;
+                self.phase = NavPhase::ObstacleHold;
+            }
+            return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+        } else if matches!(self.phase, NavPhase::ObstacleHold) {
+            self.phase = if self.leg_idx < self.legs.len() {
+                self.legs[self.leg_idx].phase
+            } else {
+                NavPhase::Idle
+            };
+        }
+
+        // Advance past completed legs.
+        let pos = [pose.x, pose.y];
+        while self.leg_idx < self.legs.len() {
+            let tol = if matches!(self.legs[self.leg_idx].phase, NavPhase::DockingCreep) {
+                self.config.dock_arrival_tolerance_m
+            } else {
+                self.config.waypoint_tolerance_m
+            };
+            let leg = &mut self.legs[self.leg_idx];
+            advance_segments(leg, pos, tol);
+            let last_pt = *leg.points.last().unwrap();
+            let at_end =
+                leg.seg_idx + 1 >= leg.points.len() - 1 && dist2(pos, last_pt) <= tol.max(0.03);
+            let passed_end = leg.seg_idx + 1 >= leg.points.len() - 1 && {
+                let a = leg.points[leg.seg_idx];
+                let b = leg.points[leg.seg_idx + 1];
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let len_sq = dx * dx + dy * dy;
+                if len_sq > 1e-8 {
+                    let t = ((pos[0] - a[0]) * dx + (pos[1] - a[1]) * dy) / len_sq;
+                    t >= 1.0 && dist2(pos, b) <= tol * 3.0
+                } else {
+                    true
+                }
+            };
+            if at_end || passed_end {
+                leg.progress_m = leg.total_len;
+                self.leg_idx += 1;
+                self.turning_in_place = false;
+            } else {
+                break;
+            }
+        }
+
+        if self.leg_idx >= self.legs.len() {
+            self.finished = true;
+            self.phase = NavPhase::Idle;
+            self.last_cte_m = 0.0;
+            return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
+        }
+
+        let leg = &self.legs[self.leg_idx];
+        let a = leg.points[leg.seg_idx];
+        let b = leg.points[leg.seg_idx + 1];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let seg_len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let tx = dx / seg_len;
+        let ty = dy / seg_len;
+        // Left normal for cross-track error (> 0 when robot is left of directed segment).
+        let nx = -ty;
+        let ny = tx;
+        let cte = (pos[0] - a[0]) * nx + (pos[1] - a[1]) * ny;
+        self.last_cte_m = cte;
+
+        let seg_heading = ty.atan2(tx);
+        let desired_heading = if leg.reverse {
+            normalize_angle(seg_heading + std::f64::consts::PI)
+        } else {
+            seg_heading
+        };
+        let heading_err = normalize_angle(desired_heading - pose.yaw);
+
+        let enter_turn = self.config.turn_in_place_deg.to_radians();
+        let exit_turn = self.config.turn_exit_deg.to_radians();
+        if self.turning_in_place {
+            if heading_err.abs() <= exit_turn {
+                self.turning_in_place = false;
+            }
+        } else if heading_err.abs() > enter_turn {
+            self.turning_in_place = true;
+        }
+
+        let (linear_vel, angular_vel, phase) = if self.turning_in_place {
+            let phase = if matches!(leg.phase, NavPhase::MowingStripe) {
+                NavPhase::TurningToNextStripe
+            } else {
+                leg.phase
+            };
+            let w = (self.config.heading_gain * heading_err)
+                .clamp(-self.config.max_angular_vel_radps, self.config.max_angular_vel_radps);
+            (0.0, w, phase)
+        } else {
+            let speed_scale = safety.obstacle.speed_scale.clamp(0.0, 1.0);
+            let v_mag = leg.speed_mps * speed_scale;
+            let linear = if leg.reverse { -v_mag } else { v_mag };
+
+            // Stanley steering law (cross-track sign flipped for reverse motion).
+            let effective_cte = if leg.reverse { -cte } else { cte };
+            let stanley_ct =
+                (self.config.stanley_gain * effective_cte).atan2(v_mag + self.config.stanley_softening);
+            let omega_stanley =
+                self.config.heading_gain * heading_err - self.config.stanley_rate_gain * stanley_ct;
+
+            // Pure-Pursuit curvature steering toward lookahead point on polyline.
+            let look_pt = sample_lookahead(leg, pos, self.config.lookahead_m);
+            let target_angle = if leg.reverse {
+                normalize_angle((look_pt[1] - pos[1]).atan2(look_pt[0] - pos[0]) + std::f64::consts::PI)
+            } else {
+                (look_pt[1] - pos[1]).atan2(look_pt[0] - pos[0])
+            };
+            let alpha = normalize_angle(target_angle - pose.yaw);
+            let ld = dist2(pos, look_pt).max(0.15);
+            let omega_pp = v_mag * (2.0 * alpha.sin() / ld);
+
+            let wp = self.config.pure_pursuit_weight.clamp(0.0, 1.0);
+            let omega = (wp * omega_pp + (1.0 - wp) * omega_stanley)
+                .clamp(-self.config.max_angular_vel_radps, self.config.max_angular_vel_radps);
+            (linear, omega, leg.phase)
+        };
+
+        self.phase = phase;
+        let blade_allowed = matches!(phase, NavPhase::MowingStripe)
+            || (matches!(phase, NavPhase::TurningToNextStripe) && self.config.blade_on_turn);
+        let blade_rpm = if blade_allowed {
+            self.config.blade_rpm
+        } else {
+            0
+        };
+        self.make_cmd(linear_vel, angular_vel, blade_rpm, cte, safety)
+    }
+
+    /// Single exit point enforcing `BackwardCloseBlade` and all safety interlocks.
+    fn make_cmd(
+        &self,
+        linear_vel_mps: f64,
+        angular_vel_radps: f64,
+        requested_blade_rpm: u16,
+        cross_track_error_m: f64,
+        safety: SafetyInputs,
+    ) -> ControlCommand {
+        let phase_allows_blade = matches!(self.phase, NavPhase::MowingStripe)
+            || (matches!(self.phase, NavPhase::TurningToNextStripe) && self.config.blade_on_turn);
+        let blade_rpm_cmd = if !phase_allows_blade
+            || linear_vel_mps < 0.0
+            || safety.bumper_active
+            || safety.lifted
+            || safety.tilt_exceeded
+            || safety.estop_active
+            || safety.obstacle.emergency_stop
+        {
+            0
+        } else {
+            requested_blade_rpm
+        };
+
+        ControlCommand {
+            linear_vel_mps,
+            angular_vel_radps,
+            blade_rpm_cmd,
+            cutting_height_mm: self.config.cutting_height_mm,
+            phase: self.phase,
+            cross_track_error_m,
+        }
+    }
+}
+
+fn advance_segments(leg: &mut Leg, pos: Point2, tol: f64) {
+    while leg.seg_idx + 1 < leg.points.len() - 1 {
+        let a = leg.points[leg.seg_idx];
+        let b = leg.points[leg.seg_idx + 1];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len_sq = dx * dx + dy * dy;
+        let t = if len_sq > 1e-8 {
+            ((pos[0] - a[0]) * dx + (pos[1] - a[1]) * dy) / len_sq
+        } else {
+            1.0
+        };
+        if t >= 1.0 || dist2(pos, b) <= tol {
+            leg.seg_idx += 1;
+        } else {
+            break;
+        }
+    }
+    let a = leg.points[leg.seg_idx];
+    let b = leg.points[leg.seg_idx + 1];
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let seg_len = (dx * dx + dy * dy).sqrt();
+    let proj = if seg_len > 1e-6 {
+        (((pos[0] - a[0]) * dx + (pos[1] - a[1]) * dy) / seg_len).clamp(0.0, seg_len)
+    } else {
+        0.0
+    };
+    leg.progress_m = leg.cum_len[leg.seg_idx] + proj;
+}
+
+fn sample_lookahead(leg: &Leg, pos: Point2, lookahead_m: f64) -> Point2 {
+    let mut idx = leg.seg_idx;
+    let a = leg.points[idx];
+    let b = leg.points[idx + 1];
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let seg_len = (dx * dx + dy * dy).sqrt();
+    let proj = if seg_len > 1e-6 {
+        (((pos[0] - a[0]) * dx + (pos[1] - a[1]) * dy) / seg_len).clamp(0.0, seg_len)
+    } else {
+        0.0
+    };
+    let target_s = (leg.cum_len[idx] + proj + lookahead_m).min(leg.total_len);
+    while idx + 1 < leg.points.len() - 1 && leg.cum_len[idx + 1] < target_s {
+        idx += 1;
+    }
+    let p0 = leg.points[idx];
+    let p1 = leg.points[idx + 1];
+    let seg_l = (leg.cum_len[idx + 1] - leg.cum_len[idx]).max(1e-6);
+    let f = ((target_s - leg.cum_len[idx]) / seg_l).clamp(0.0, 1.0);
+    [p0[0] + (p1[0] - p0[0]) * f, p0[1] + (p1[1] - p0[1]) * f]
+}
+
+#[inline]
+fn dist2(a: Point2, b: Point2) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    (dx * dx + dy * dy).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obstacle::ObstacleShield;
+    use libremotion_map::{plan_coverage, GardenMap, PlanOptions};
+    use std::path::PathBuf;
+
+    fn garden_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../firmware/stock/2.3.30.39/garden-backup")
+    }
+
+    #[test]
+    fn real_zones_coverage_tracking_and_obstacle_stop() {
+        let garden = GardenMap::load_from_data_dir(garden_dir()).expect("load garden backup");
+        let zone = garden.zones.elements.first().expect("at least one zone");
+        let outer = zone.polygon();
+        let holes = garden.zone_holes(zone.id);
+        let walls = garden.virtual_wall_polylines();
+        let plan = plan_coverage(
+            Some(zone.id),
+            &outer,
+            &holes,
+            &walls,
+            &PlanOptions {
+                angle_deg: 90.0,
+                spacing_m: 0.25,
+                border_laps: 1,
+                speed_mps: 0.40,
+            },
+        );
+        assert!(plan.execution_path.len() > 20);
+
+        let mut nav = AutonomousNavigator::default();
+        nav.start_plan(&plan, &[], None);
+
+        // Spawn aligned on the first mowing segment.
+        let p0 = plan.execution_path[0];
+        let p1 = plan.execution_path[1];
+        let mut pose = Pose3D::from_xyz_rpy(
+            p0[0],
+            p0[1],
+            0.0,
+            0.0,
+            0.0,
+            (p1[1] - p0[1]).atan2(p1[0] - p0[0]),
+        );
+
+        let dt = 0.05;
+        let shield = ObstacleShield::default();
+        let clear_safety = SafetyInputs::default();
+
+        let mut cte_sq_sum = 0.0f64;
+        let mut cte_count = 0usize;
+        let mut saw_mow_blade = false;
+
+        for _ in 0..1000 {
+            let cmd = nav.step(dt, pose, clear_safety);
+            if cmd.phase == NavPhase::MowingStripe && cmd.blade_rpm_cmd > 0 {
+                saw_mow_blade = true;
+            }
+            if cmd.phase == NavPhase::MowingStripe {
+                cte_sq_sum += cmd.cross_track_error_m * cmd.cross_track_error_m;
+                cte_count += 1;
+            }
+            // Integrate unicycle kinematics.
+            let yaw_mid = pose.yaw + 0.5 * cmd.angular_vel_radps * dt;
+            pose.x += cmd.linear_vel_mps * yaw_mid.cos() * dt;
+            pose.y += cmd.linear_vel_mps * yaw_mid.sin() * dt;
+            pose.yaw = normalize_angle(pose.yaw + cmd.angular_vel_radps * dt);
+            if nav.is_finished() {
+                break;
+            }
+        }
+
+        assert!(saw_mow_blade);
+        assert!(cte_count > 100);
+        let rms_cte = (cte_sq_sum / cte_count as f64).sqrt();
+        eprintln!(
+            "Controller real zone: samples={} rms_cte={:.4}m progress={:.2}%",
+            cte_count,
+            rms_cte,
+            nav.progress_pct()
+        );
+        assert!(
+            rms_cte < 0.03,
+            "RMS cross-track error {:.4}m exceeds 0.03m",
+            rms_cte
+        );
+
+        // Place synthetic 3D obstacle cluster 0.25 m ahead of the bumper.
+        let front_x = (shield.config.robot_length_m * 0.5 + 0.25) as f32;
+        let obstacle_scan = [
+            [front_x, -0.05, 0.25],
+            [front_x, 0.0, 0.30],
+            [front_x, 0.05, 0.35],
+        ];
+        let dir = shield.evaluate(&obstacle_scan);
+        assert!(dir.emergency_stop);
+        let stop_cmd = nav.step(
+            dt,
+            pose,
+            SafetyInputs {
+                obstacle: dir,
+                ..SafetyInputs::default()
+            },
+        );
+        assert_eq!(stop_cmd.phase, NavPhase::ObstacleHold);
+        assert_eq!(stop_cmd.linear_vel_mps, 0.0);
+        assert_eq!(stop_cmd.angular_vel_radps, 0.0);
+        assert_eq!(stop_cmd.blade_rpm_cmd, 0);
+    }
+
+    #[test]
+    fn turn_in_place_and_backward_close_blade() {
+        let plan = CoveragePlan {
+            zone_id: Some(1),
+            angle_deg: 0.0,
+            spacing_m: 0.25,
+            border_laps: 0,
+            speed_mps: 0.4,
+            border_paths: Vec::new(),
+            stripes: vec![[[0.0, 0.0], [5.0, 0.0]]],
+            execution_path: vec![[0.0, 0.0], [5.0, 0.0]],
+            total_length_m: 5.0,
+            estimated_minutes: 0.2,
+            area_m2: 1.0,
+        };
+        let mut nav = AutonomousNavigator::default();
+        nav.start_plan(&plan, &[], None);
+
+        // 40 deg heading error triggers turn-in-place with blades off.
+        let cmd = nav.step(
+            0.05,
+            Pose3D::from_xyz_rpy(0.0, 0.0, 0.0, 0.0, 0.0, 40.0_f64.to_radians()),
+            SafetyInputs::default(),
+        );
+        assert_eq!(cmd.phase, NavPhase::TurningToNextStripe);
+        assert_eq!(cmd.linear_vel_mps, 0.0);
+        assert_eq!(cmd.blade_rpm_cmd, 0);
+
+        // Reverse docking creep enforces linear_vel < 0 and blade_rpm == 0.
+        let charger = ChargerPose {
+            x: 0.0,
+            y: 0.0,
+            yaw: 0.0,
+            ..ChargerPose::default()
+        };
+        nav.start_return_to_dock(Pose3D::from_xyz_rpy(0.4, 0.0, 0.0, 0.0, 0.0, 0.0), &charger, &[]);
+        let mut saw_reverse = false;
+        let mut pose = Pose3D::from_xyz_rpy(0.4, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for _ in 0..80 {
+            let c = nav.step(0.05, pose, SafetyInputs::default());
+            assert_eq!(c.blade_rpm_cmd, 0);
+            if c.linear_vel_mps < 0.0 {
+                saw_reverse = true;
+            }
+            pose.x += c.linear_vel_mps * pose.yaw.cos() * 0.05;
+            pose.y += c.linear_vel_mps * pose.yaw.sin() * 0.05;
+            pose.yaw = normalize_angle(pose.yaw + c.angular_vel_radps * 0.05);
+            if nav.is_finished() {
+                break;
+            }
+        }
+        assert!(saw_reverse);
+
+        // Hard fault latches emergency until clear_emergency().
+        nav.start_plan(&plan, &[], None);
+        let fault_cmd = nav.step(
+            0.05,
+            Pose3D::identity(),
+            SafetyInputs {
+                lifted: true,
+                ..SafetyInputs::default()
+            },
+        );
+        assert_eq!(fault_cmd.phase, NavPhase::EmergencyLatched);
+        assert_eq!(fault_cmd.blade_rpm_cmd, 0);
+        let latched = nav.step(0.05, Pose3D::identity(), SafetyInputs::default());
+        assert_eq!(latched.phase, NavPhase::EmergencyLatched);
+        nav.clear_emergency();
+        assert_eq!(nav.phase(), NavPhase::Idle);
+    }
+}

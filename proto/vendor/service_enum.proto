@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package WorkService;
+
+enum CallerEnum {
+  CALLER_UNSPECIFIED = 0;
+  CALLER_SERVICE = 1;
+  CALLER_WEB = 2;
+  CALLER_APP = 3;
+}
+
+enum ServiceNameEnum {
+  SERVICE_NAME_UNSPECIFIED = 0;
+  SERVICE_NAME_CALCULATE_WORK_DURATION_AREA = 1;
+  SERVICE_NAME_GET_CURRENT_WORK_PARAM = 2;
+}

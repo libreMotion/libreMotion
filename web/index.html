@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LibreMotion Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 28 28" aria-hidden="true">
+          <rect x="2" y="2" width="24" height="24" rx="7" fill="#10251c" stroke="#2ecc71" stroke-width="1.8" />
+          <path d="M8 18 L12 10 L16 16 L20 9" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          <circle cx="20" cy="9" r="2.2" fill="#2ecc71" />
+        </svg>
+        <div>
+          <div class="brand-name">LibreMotion</div>
+          <div class="brand-sub" id="backend-label">YUKA mini 2 Studio</div>
+        </div>
+        <span class="state-pill state-docked" id="state-badge">DOCKED</span>
+      </div>
+
+      <div class="telemetry">
+        <div class="metric">
+          <span class="metric-label">Battery</span>
+          <div class="battery-wrap">
+            <div class="battery-bar"><div class="battery-fill" id="battery-fill"></div></div>
+            <span class="metric-val mono" id="metric-battery">--%</span>
+          </div>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Blade</span>
+          <div class="battery-wrap">
+            <span class="metric-val mono" id="metric-rpm">0 rpm</span>
+            <span class="blade-gate gate-dry" id="blade-gate">DRY-RUN</span>
+          </div>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Speed</span>
+          <span class="metric-val mono" id="metric-speed">0.00 m/s</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Progress</span>
+          <span class="metric-val mono" id="metric-progress">0.0%</span>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" id="btn-start" title="Start mowing">Start</button>
+        <button class="btn" id="btn-pause" title="Pause">Pause</button>
+        <button class="btn btn-danger" id="btn-stop" title="Stop blades and motion">Stop</button>
+        <button class="btn" id="btn-dock" title="Return to dock">Dock</button>
+        <button class="btn" id="btn-resume" title="Resume interrupted task">Resume</button>
+      </div>
+    </header>
+
+    <aside class="sidebar">
+      <div class="panel-section">
+        <div class="section-title">Viewport</div>
+        <div class="seg-toggle">
+          <button class="seg-btn active" id="view-2d">2D Map</button>
+          <button class="seg-btn" id="view-3d">3D LiDAR</button>
+        </div>
+      </div>
+
+      <div class="panel-section" id="tools-section">
+        <div class="section-title">Tools</div>
+        <div class="tool-grid">
+          <button class="tool-btn active" data-tool="pan">Pan / Select</button>
+          <button class="tool-btn" data-tool="measure">Measure</button>
+          <button class="tool-btn" data-tool="edit">Edit Vertices</button>
+          <button class="tool-btn" data-tool="draw-zone">Draw Zone</button>
+          <button class="tool-btn" data-tool="draw-nogo">Draw No-Go</button>
+          <button class="tool-btn" data-tool="draw-wall">Draw Wall</button>
+          <button class="tool-btn" data-tool="draw-road">Draw Road</button>
+        </div>
+        <div class="draw-bar hidden" id="draw-bar">
+          <span class="mono" id="draw-info">0 pts</span>
+          <button class="btn btn-sm btn-primary" id="btn-finish-draw">Finish</button>
+          <button class="btn btn-sm" id="btn-cancel-draw">Cancel</button>
+        </div>
+        <div class="edit-save-bar hidden" id="save-bar">
+          <span class="dirty-dot"></span>
+          <span>Unsaved map edits</span>
+          <button class="btn btn-sm btn-primary" id="btn-save-map">Save</button>
+          <button class="btn btn-sm" id="btn-revert-map">Revert</button>
+        </div>
+        <div class="hint" id="tool-hint">Drag to pan, scroll to zoom.</div>
+      </div>
+
+      <div class="panel-section">
+        <div class="section-title">Layers</div>
+        <div class="layer-list" id="layer-toggles">
+          <label class="layer-row"><input type="checkbox" data-layer="lidar" checked /><span class="swatch sw-lidar"></span>LiDAR PCD</label>
+          <label class="layer-row"><input type="checkbox" data-layer="mask" /><span class="swatch sw-mask"></span>Raster Mask</label>
+          <label class="layer-row"><input type="checkbox" data-layer="zones" checked /><span class="swatch sw-zone"></span>Mowing Zones</label>
+          <label class="layer-row"><input type="checkbox" data-layer="inner" checked /><span class="swatch sw-inner"></span>Inner Boundaries</label>
+          <label class="layer-row"><input type="checkbox" data-layer="nogo" checked /><span class="swatch sw-nogo"></span>No-Go Zones</label>
+          <label class="layer-row"><input type="checkbox" data-layer="walls" checked /><span class="swatch sw-wall"></span>Virtual Walls</label>
+          <label class="layer-row"><input type="checkbox" data-layer="roads" checked /><span class="swatch sw-road"></span>Connect Roads</label>
+          <label class="layer-row"><input type="checkbox" data-layer="charger" checked /><span class="swatch sw-charger"></span>Charger Dock</label>
+          <label class="layer-row"><input type="checkbox" data-layer="history" checked /><span class="swatch sw-history"></span>Work Report Path</label>
+          <label class="layer-row"><input type="checkbox" data-layer="plan" checked /><span class="swatch sw-plan"></span>Live Stripe Plan</label>
+          <label class="layer-row"><input type="checkbox" data-layer="trail" checked /><span class="swatch sw-trail"></span>Active Trail</label>
+          <label class="layer-row"><input type="checkbox" data-layer="robot" checked /><span class="swatch sw-robot"></span>Robot Pose</label>
+        </div>
+      </div>
+
+      <div class="panel-section">
+        <div class="section-title">Stats</div>
+        <div class="kv-grid mono">
+          <span>Lawn Area</span><span id="stat-area">-- m²</span>
+          <span>Zones</span><span id="stat-zones">0</span>
+          <span>Obstacles</span><span id="stat-obstacles">0</span>
+          <span>LiDAR Pts</span><span id="stat-lidar">0</span>
+          <span>Pose</span><span id="stat-pose">0.0, 0.0</span>
+          <span>Yaw</span><span id="stat-yaw">0.0°</span>
+          <span>Nav Phase</span><span id="stat-nav-phase">Idle</span>
+          <span>Confidence</span><span id="stat-conf">--%</span>
+          <span>CTE</span><span id="stat-cte">0.000 m</span>
+          <span>Obstacle</span><span id="stat-obstacle">-- m</span>
+        </div>
+      </div>
+
+      <div class="panel-section" id="mammotion-section">
+        <div class="section-title">Mammotion Bridge</div>
+        <div class="kv-grid mono">
+          <span>Device</span><span id="mm-device">--</span>
+          <span>Cloud TLS</span><span id="mm-cloud-status">OFF</span>
+          <span>Local BLE</span><span id="mm-ble-status">OFF</span>
+          <span>Blocked RCE</span><span id="mm-blocked">0</span>
+        </div>
+        <label class="switch-row">
+          <input type="checkbox" id="sw-mm-cloud" />
+          <span>Mammotion Cloud (App)</span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="sw-mm-ble" />
+          <span>Bluetooth LE (BluFi)</span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="sw-mm-pairing" />
+          <span>BLE Pairing Window (10m)</span>
+        </label>
+      </div>
+    </aside>
+
+    <main class="viewport">
+      <canvas id="canvas-2d"></canvas>
+      <canvas id="canvas-3d" class="hidden"></canvas>
+      <div class="vp-overlay-top">
+        <span class="badge mono" id="cursor-coords">X 0.00 m  Y 0.00 m</span>
+        <span class="badge mono hidden" id="measure-readout">Dist: 0.00 m</span>
+        <span class="badge mono" id="conn-badge">Connecting...</span>
+      </div>
+      <div class="vp-overlay-bottom">
+        <button class="btn btn-sm" id="btn-fit">Fit View</button>
+        <button class="btn btn-sm hidden" id="btn-reset-3d">Reset Orbit</button>
+      </div>
+    </main>
+
+    <aside class="inspector">
+      <div class="tabs">
+        <button class="tab active" data-tab="plan">Plan</button>
+        <button class="tab" data-tab="settings">Settings</button>
+        <button class="tab" data-tab="schedules">Schedule</button>
+        <button class="tab" data-tab="drive">Drive</button>
+        <button class="tab" data-tab="backup">Backup</button>
+      </div>
+
+      <div class="tab-pane active" id="pane-plan">
+        <div class="field">
+          <label for="plan-zone">Target Zone</label>
+          <select id="plan-zone"></select>
+        </div>
+        <div class="field">
+          <label for="plan-angle">Stripe Angle <span class="mono" id="plan-angle-val">90°</span></label>
+          <input type="range" id="plan-angle" min="-180" max="180" step="5" value="90" />
+        </div>
+        <div class="field">
+          <label for="plan-spacing">Path Spacing <span class="mono" id="plan-spacing-val">12 cm</span></label>
+          <input type="range" id="plan-spacing" min="8" max="25" step="1" value="12" />
+        </div>
+        <div class="field">
+          <label for="plan-laps">Border Laps <span class="mono" id="plan-laps-val">2</span></label>
+          <input type="range" id="plan-laps" min="0" max="3" step="1" value="2" />
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btn-compute-plan">Compute Plan</button>
+          <button class="btn" id="btn-mow-zone">Mow Zone</button>
+        </div>
+        <button class="btn btn-sm" id="btn-relocalize">Relocalize NDT</button>
+        <div class="card">
+          <div class="kv-grid mono">
+            <span>Stripes</span><span id="plan-stripes">--</span>
+            <span>Length</span><span id="plan-length">-- m</span>
+            <span>Net Area</span><span id="plan-area">-- m²</span>
+            <span>Est. Time</span><span id="plan-eta">-- min</span>
+          </div>
+        </div>
+        <div class="section-title">Snapshot Preview</div>
+        <img id="camera-preview" class="cam-preview" alt="Live camera map snapshot" />
+        <button class="btn btn-sm" id="btn-refresh-cam">Refresh Snapshot</button>
+      </div>
+
+      <div class="tab-pane" id="pane-settings">
+        <div class="field">
+          <label for="set-height">Cutting Height <span class="mono" id="set-height-val">55 mm</span></label>
+          <input type="range" id="set-height" min="20" max="70" step="1" value="55" />
+        </div>
+        <div class="field">
+          <label for="set-speed">Mowing Speed <span class="mono" id="set-speed-val">0.40 m/s</span></label>
+          <input type="range" id="set-speed" min="0.2" max="0.6" step="0.05" value="0.4" />
+        </div>
+        <div class="field">
+          <label for="set-spacing">Path Spacing <span class="mono" id="set-spacing-val">12 cm</span></label>
+          <input type="range" id="set-spacing" min="8" max="25" step="1" value="12" />
+        </div>
+        <div class="field">
+          <label for="set-angle">Default Angle <span class="mono" id="set-angle-val">90°</span></label>
+          <input type="range" id="set-angle" min="-180" max="180" step="5" value="90" />
+        </div>
+        <div class="field">
+          <label for="set-laps">Border Laps <span class="mono" id="set-laps-val">2</span></label>
+          <input type="range" id="set-laps" min="0" max="3" step="1" value="2" />
+        </div>
+        <div class="field">
+          <label for="set-rain-tactics">Rain Tactics</label>
+          <select id="set-rain-tactics">
+            <option value="Continue">Continue</option>
+            <option value="Return & Pause">Return &amp; Pause</option>
+            <option value="Delay">Delay</option>
+          </select>
+        </div>
+        <label class="switch-row">
+          <input type="checkbox" id="set-animal" />
+          <span>Animal-Friendly Mode</span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="set-rain" />
+          <span>Rain Protection</span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="set-lights" />
+          <span>Headlights / LED</span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="set-blades-armed" />
+          <span>Blades Armed (Live Cutter)</span>
+        </label>
+        <button class="btn btn-primary" id="btn-save-settings">Save Settings</button>
+      </div>
+
+      <div class="tab-pane" id="pane-schedules">
+        <div class="section-title">Scheduled Tasks</div>
+        <div id="schedule-list" class="schedule-list"></div>
+        <div class="card">
+          <div class="field">
+            <label for="sched-name">Task Name</label>
+            <input type="text" id="sched-name" value="Morning Mow" />
+          </div>
+          <div class="field">
+            <label for="sched-time">Trigger Time</label>
+            <input type="time" id="sched-time" value="08:00" />
+          </div>
+          <div class="field">
+            <label for="sched-height">Height (mm)</label>
+            <input type="number" id="sched-height" min="20" max="70" value="55" />
+          </div>
+          <button class="btn btn-primary" id="btn-add-schedule">Add Task</button>
+        </div>
+        <div class="section-title">Quiet Hours</div>
+        <div class="card">
+          <div class="kv-grid mono">
+            <span>Entries</span><span id="quiet-count">0</span>
+          </div>
+          <div class="field">
+            <label for="quiet-start">Start / End</label>
+            <div class="inline-pair">
+              <input type="time" id="quiet-start" value="22:00" />
+              <input type="time" id="quiet-end" value="07:00" />
+            </div>
+          </div>
+          <button class="btn" id="btn-add-quiet">Add Quiet Window</button>
+        </div>
+      </div>
+
+      <div class="tab-pane" id="pane-drive">
+        <div class="hint">Hold buttons to steer manually. Release to stop.</div>
+        <div class="dpad">
+          <div></div>
+          <button class="dpad-btn" data-lin="0.45" data-ang="0">FWD</button>
+          <div></div>
+          <button class="dpad-btn" data-lin="0.15" data-ang="1.1">LEFT</button>
+          <button class="dpad-btn dpad-stop" id="btn-dpad-stop">STOP</button>
+          <button class="dpad-btn" data-lin="0.15" data-ang="-1.1">RIGHT</button>
+          <div></div>
+          <button class="dpad-btn" data-lin="-0.3" data-ang="0">REV</button>
+          <div></div>
+        </div>
+        <label class="switch-row">
+          <input type="checkbox" id="drive-blades-armed" />
+          <span>Blades Armed (Live Cutter)</span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="drive-blades" />
+          <span>Enable Blades While Driving</span>
+        </label>
+      </div>
+
+      <div class="tab-pane" id="pane-backup">
+        <div class="card">
+          <div class="kv-grid mono">
+            <span>Zone Elements</span><span id="bk-zones">0</span>
+            <span>Inner Bounds</span><span id="bk-inner">0</span>
+            <span>Manual No-Go</span><span id="bk-nogo">0</span>
+            <span>Virtual Walls</span><span id="bk-walls">0</span>
+            <span>Connect Roads</span><span id="bk-roads">0</span>
+          </div>
+        </div>
+        <div class="btn-col">
+          <button class="btn btn-primary" id="btn-export-backup">Export JSON Bundle</button>
+          <label class="btn file-btn">
+            Import JSON Bundle
+            <input type="file" id="input-import-backup" accept="application/json,.json" hidden />
+          </label>
+        </div>
+        <div class="section-title">Home Assistant</div>
+        <div class="card small-text">
+          ESPHome Native API listens on port <span class="mono" id="ha-port">6053</span> (<span class="mono" id="ha-node">libremotion</span>._esphomelib._tcp.local.). No MQTT broker required.
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

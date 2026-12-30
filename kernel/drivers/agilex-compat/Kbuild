@@ -1,0 +1,3 @@
+obj-m += agilex_efd.o agilex_icm42688.o
+
+ccflags-y += -Wall -Wextra -Wno-unused-parameter

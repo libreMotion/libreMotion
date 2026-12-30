@@ -1,0 +1,2334 @@
+// Reconstructed structurally from nanopb pb_msgdesc_t / pb_field_info tables
+// embedded in unpacked libagl_capi.so (libmsgbus.so, firmware 2.3.30.39).
+//
+// NOTE: Nanopb strips original field names, enum names, and float/double vs.
+// fixed32/fixed64 (and signed fixed) distinctions from pb_field_info.
+// Field names use field_<tag> placeholders; fixed32/fixed64 may represent
+// float/double or sfixed32/sfixed64; int32/int64 may represent enums.
+// Wire types, field numbers, submessage references, repeated flags, and
+// oneof groupings match the binary descriptors (292 messages total).
+
+syntax = "proto3";
+
+package luba_nanopb;
+
+message AppGetAllAreaHashName {
+  string field_1 = 1;
+  repeated area_hash_name field_2 = 2;
+}
+
+message AppGetCutterWorkMode {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message AppSetCutterWorkMode {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message AreaClean {
+  int32 field_1 = 1; // int/enum
+  repeated MapPoints field_2 = 2;
+}
+
+message BleEncrypt {
+  uint32 field_1 = 1;
+}
+
+message BleLINKtest {
+  int32 field_1 = 1; // int/enum
+  int64 field_2 = 2; // int/enum
+  int64 field_3 = 3; // int/enum
+}
+
+message BleLogUploadUpdateProgress {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  string field_9 = 9;
+  int32 field_10 = 10; // int/enum
+}
+
+message BlePairReq {
+  int32 field_1 = 1; // int/enum
+  uint32 field_2 = 2;
+}
+
+message BlePairRsp {
+  int32 field_1 = 1; // int/enum
+  uint32 field_2 = 2;
+  string field_3 = 3;
+}
+
+message BleSignatureReq {
+  string field_1 = 1;
+  string field_2 = 2;
+}
+
+message BleTestBytes {
+  int32 field_1 = 1; // int/enum
+  repeated fixed32 field_2 = 2; // fixed32/sfixed32/float
+}
+
+message BmsCtrlInfoMsg {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+}
+
+message CfginfoRsp {
+  Cfgitem field_1 = 1;
+  uint32 field_3 = 3;
+}
+
+message Cfgitem {
+  string field_1 = 1;
+}
+
+message CommDataCouple {
+  fixed32 field_1 = 1; // fixed32/sfixed32/float
+  fixed32 field_2 = 2; // fixed32/sfixed32/float
+}
+
+message DevNet {
+  oneof oneof_1 {
+    int32 field_1 = 1; // int/enum
+    uint32 field_2 = 2;
+    DrvWifiUpload field_3 = 3;
+    DrvWifiList field_4 = 4;
+    DrvWifiSet field_5 = 5;
+    DrvWifiMsg field_6 = 6;
+    DrvWifiConf field_7 = 7;
+    DrvListUpload field_8 = 8;
+    DrvUploadFileReq field_9 = 9;
+    DrvUploadFileCancel field_10 = 10;
+    DrvDevInfoReq field_11 = 11;
+    DrvDevInfoResp field_12 = 12;
+    DrvUpgradeReport field_13 = 13;
+    WifiIotStatusReport field_14 = 14;
+    DrvUploadFileToAppReq field_15 = 15;
+    DrvUploadFileToAppRsp field_16 = 16;
+    GetNetworkInfoReq field_17 = 17;
+    GetNetworkInfoRsp field_18 = 18;
+    BleTestBytes field_19 = 19;
+    GetMnetInfoReq field_20 = 20;
+    GetMnetInfoRsp field_21 = 21;
+    GetMnetCfgReq field_22 = 22;
+    GetMnetCfgRsp field_23 = 23;
+    SetMnetCfgReq field_24 = 24;
+    SetMnetCfgRsp field_25 = 25;
+    DrvDebugDdsZmq field_26 = 26;
+    SetDrvBleMTU field_27 = 27;
+    uint32 field_28 = 28;
+    BleSignatureReq field_29 = 29;
+    BleLogUploadUpdateProgress field_30 = 30;
+    DrvNewListUpload field_31 = 31;
+    DrvWificonnectReq field_32 = 32;
+    DrvWificonnectRsp field_33 = 33;
+    DrvWifiscanReq field_34 = 34;
+    DrvWifiscanRsp field_35 = 35;
+    GetIdentityReq field_36 = 36;
+    GetIdentityRsp field_37 = 37;
+    GetIotStateReq field_38 = 38;
+    GetIotStateRsp field_39 = 39;
+    BlePairReq field_40 = 40;
+    BlePairRsp field_41 = 41;
+    BleLINKtest field_42 = 42;
+    IotCheckReq field_43 = 43;
+    IotCheckRsp field_44 = 44;
+  }
+}
+
+message DeviceFwInfo {
+  string field_1 = 1;
+  repeated ModulesFwInfo field_2 = 2;
+  int32 field_3 = 3; // int/enum
+}
+
+message DockingTimePoint {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message DockingTime {
+  uint32 field_1 = 1;
+  DockingTimePoint field_2 = 2;
+}
+
+message DrvBuzzEnable {
+  int32 field_1 = 1; // int/enum
+}
+
+message DrvCollectCtrlByHand {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message DrvDebugDdsZmq {
+  bool field_1 = 1;
+  string field_2 = 2;
+  string field_3 = 3;
+}
+
+message DrvDevInfoReqId {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message DrvDevInfoReq {
+  repeated DrvDevInfoReqId field_1 = 1;
+}
+
+message DrvDevInfoRespId {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  uint32 field_3 = 3;
+  string field_4 = 4;
+}
+
+message DrvDevInfoResp {
+  repeated DrvDevInfoRespId field_1 = 1;
+}
+
+message DrvKnifeChangeReport {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+}
+
+message DrvKnifeHeight {
+  int32 field_1 = 1; // int/enum
+}
+
+message DrvKnifeStatus {
+  int32 field_1 = 1; // int/enum
+}
+
+message DrvListUpload {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  string field_4 = 4;
+  int32 field_5 = 5; // int/enum
+}
+
+message DrvMotionCtrlAck {
+  uint64 field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  uint64 field_3 = 3;
+}
+
+message DrvMotionCtrlTest {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  uint32 field_3 = 3;
+}
+
+message DrvMotionCtrl {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  uint32 field_3 = 3;
+}
+
+message DrvMowCtrlByHand {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  fixed32 field_4 = 4; // fixed32/sfixed32/float
+}
+
+message DrvNewListUpload {
+  repeated DrvListUpload field_1 = 1;
+}
+
+message DrvSrSpeed {
+  int32 field_1 = 1; // int/enum
+  fixed32 field_2 = 2; // fixed32/sfixed32/float
+}
+
+message DrvUpgradeReport {
+  string field_1 = 1;
+  string field_2 = 2;
+  string field_3 = 3;
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  string field_6 = 6;
+  string field_7 = 7;
+  int32 field_8 = 8; // int/enum
+}
+
+message DrvUploadFileCancel {
+  string field_1 = 1;
+}
+
+message DrvUploadFileReq {
+  string field_1 = 1;
+  string field_2 = 2;
+  string field_3 = 3;
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+}
+
+message DrvUploadFileToAppReq {
+  string field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  fixed32 field_3 = 3; // fixed32/sfixed32/float
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+}
+
+message DrvUploadFileToAppRsp {
+  string field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message DrvWifiConf {
+  bool field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+}
+
+message DrvWifiList {
+  int32 field_1 = 1; // int/enum
+  uint32 field_2 = 2;
+}
+
+message DrvWifiMsg {
+  bool field_1 = 1;
+  bool field_2 = 2;
+  string field_3 = 3;
+  string field_4 = 4;
+  string field_5 = 5;
+  int32 field_6 = 6; // int/enum
+  string field_7 = 7;
+  string field_8 = 8;
+  bool field_9 = 9;
+}
+
+message DrvWifiSet {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+  bool field_3 = 3;
+}
+
+message DrvWifiUpload {
+  int32 field_1 = 1; // int/enum
+}
+
+message DrvWificonnectReq {
+  uint32 field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  uint32 field_3 = 3;
+  string field_4 = 4;
+  int32 field_5 = 5; // int/enum
+  string field_6 = 6;
+}
+
+message DrvWificonnectRsp {
+  int32 field_1 = 1; // int/enum
+  uint32 field_2 = 2;
+}
+
+message DrvWifiscanReq {
+  uint32 field_1 = 1;
+  int32 field_2 = 2; // int/enum
+}
+
+message DrvWifiscanRsp {
+  int32 field_1 = 1; // int/enum
+  repeated WiFilist field_2 = 2;
+}
+
+message FilePackage {
+  int64 field_1 = 1; // int/enum
+  string field_2 = 2;
+  bytes field_3 = 3;
+  int64 field_4 = 4; // int/enum
+  string field_5 = 5;
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+  uint32 field_10 = 10;
+}
+
+message FileResult {
+  int64 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  uint32 field_3 = 3;
+}
+
+message FileTransferRequest {
+  int64 field_1 = 1; // int/enum
+  uint32 field_2 = 2;
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  FilePackage field_6 = 6;
+}
+
+message FileTransferResponse {
+  int64 field_1 = 1; // int/enum
+  FileResult field_2 = 2;
+}
+
+message FileTransferResult {
+  uint32 field_1 = 1;
+  repeated int64 field_2 = 2; // int/enum
+}
+
+message FillLightState {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  uint32 field_3 = 3;
+  bool field_4 = 4;
+  int32 field_5 = 5; // int/enum
+  uint32 field_6 = 6;
+}
+
+message FotaInfo_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  string field_4 = 4;
+  string field_5 = 5;
+}
+
+message FotaSubInfo_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  string field_4 = 4;
+  string field_5 = 5;
+}
+
+message GetHeadlamp {
+  int32 field_1 = 1; // int/enum
+}
+
+message GetIdentityReq {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+}
+
+message GetIdentityRsp {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+  string field_4 = 4;
+}
+
+message GetIotStateReq {
+  int32 field_1 = 1; // int/enum
+}
+
+message GetIotStateRsp {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  bool field_3 = 3;
+}
+
+message GetMnetCfgReq {
+  int32 field_1 = 1; // int/enum
+}
+
+message GetMnetCfgRsp {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  MnetCfg field_3 = 3;
+}
+
+message GetMnetInfoReq {
+  int32 field_1 = 1; // int/enum
+}
+
+message GetMnetInfoRsp {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  MnetInfo field_3 = 3;
+}
+
+message GetNetworkInfoReq {
+  int32 field_1 = 1; // int/enum
+}
+
+message GetNetworkInfoRsp {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+  string field_3 = 3;
+  int32 field_4 = 4; // int/enum
+  fixed32 field_5 = 5; // fixed32/sfixed32/float
+  fixed32 field_6 = 6; // fixed32/sfixed32/float
+  fixed32 field_7 = 7; // fixed32/sfixed32/float
+}
+
+message Getlamprsp {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  uint32 field_3 = 3;
+  int32 field_4 = 4; // int/enum
+  uint32 field_5 = 5;
+}
+
+message IotCheckReq {
+  int32 field_1 = 1; // int/enum
+}
+
+message IotCheckRsp {
+  int32 field_1 = 1; // int/enum
+  uint32 field_2 = 2;
+  fixed32 field_3 = 3; // fixed32/sfixed32/float
+  fixed32 field_4 = 4; // fixed32/sfixed32/float
+  fixed32 field_5 = 5; // fixed32/sfixed32/float
+  string field_6 = 6;
+}
+
+message LoraCfgReq {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+}
+
+message LoraCfgRsp {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+  string field_4 = 4;
+}
+
+message LoraCfg {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+  string field_4 = 4;
+}
+
+message LubaMsg {
+  uint32 field_1 = 1;
+  uint32 field_2 = 2;
+  uint32 field_3 = 3;
+  uint32 field_4 = 4;
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  uint64 field_15 = 15;
+  oneof oneof_1 {
+    DevNet field_8 = 8;
+    MctlSys field_10 = 10;
+    MctlNav field_11 = 11;
+    MctlDriver field_12 = 12;
+    MctlOta field_13 = 13;
+    SocMul field_14 = 14;
+    MsgNull field_16 = 16;
+    MctlPept field_17 = 17;
+    PdtMessage field_19 = 19;
+    MctlCfg field_20 = 20;
+  }
+}
+
+message ManualElementMessage {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  fixed64 field_6 = 6; // fixed64/sfixed64/double
+  bool field_7 = 7;
+  string field_8 = 8;
+  fixed64 field_9 = 9; // fixed64/sfixed64/double
+  fixed64 field_10 = 10; // fixed64/sfixed64/double
+  fixed64 field_11 = 11; // fixed64/sfixed64/double
+  fixed64 field_12 = 12; // fixed64/sfixed64/double
+  fixed64 field_13 = 13; // fixed64/sfixed64/double
+  int32 field_14 = 14; // int/enum
+  repeated CommDataCouple field_15 = 15;
+}
+
+message MapInfo {
+  repeated MapPoints field_1 = 1;
+  uint32 field_2 = 2;
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+}
+
+message MapPoints {
+  fixed32 field_1 = 1; // fixed32/sfixed32/float
+  fixed32 field_2 = 2; // fixed32/sfixed32/float
+}
+
+message Mapping {
+  uint32 field_1 = 1;
+  int64 field_2 = 2; // int/enum
+}
+
+message MctlCfg {
+  string field_1 = 1;
+  uint32 field_2 = 2;
+  oneof oneof_1 {
+    CfginfoRsp field_3 = 3;
+  }
+}
+
+message MctlDriver {
+  oneof oneof_1 {
+    DrvMotionCtrl field_1 = 1;
+    DrvKnifeHeight field_2 = 2;
+    DrvSrSpeed field_3 = 3;
+    DrvKnifeHeight field_4 = 4;
+    DrvKnifeStatus field_5 = 5;
+    DrvMowCtrlByHand field_6 = 6;
+    rtk_cfg_req_t field_7 = 7;
+    rtk_cfg_req_ack_t field_8 = 8;
+    rtk_sys_mask_query_t field_9 = 9;
+    rtk_sys_mask_query_ack_t field_10 = 10;
+    DrvKnifeChangeReport field_11 = 11;
+    DrvCollectCtrlByHand field_12 = 12;
+    AppSetCutterWorkMode field_13 = 13;
+    AppGetCutterWorkMode field_14 = 14;
+    DrvMotionCtrlTest field_15 = 15;
+    DrvMotionCtrlAck field_16 = 16;
+    DrvBuzzEnable field_17 = 17;
+  }
+}
+
+message MctlNav {
+  oneof oneof_1 {
+    NavLatLonUp field_1 = 1;
+    NavPosUp field_2 = 2;
+    NavCHlLineData field_3 = 3;
+    NavTaskInfo field_4 = 4;
+    NavOptLineUp field_5 = 5;
+    NavOptiBorderInfo field_6 = 6;
+    NavOptObsInfo field_7 = 7;
+    NavResFrame field_8 = 8;
+    NavResFrame field_9 = 9;
+    NavResFrame field_10 = 10;
+    NavResFrame field_11 = 11;
+    chargePileType field_12 = 12;
+    int32 field_13 = 13; // int/enum
+    int32 field_14 = 14; // int/enum
+    int32 field_15 = 15; // int/enum
+    int32 field_16 = 16; // int/enum
+    int32 field_17 = 17; // int/enum
+    int32 field_18 = 18; // int/enum
+    int32 field_19 = 19; // int/enum
+    int32 field_20 = 20; // int/enum
+    int32 field_21 = 21; // int/enum
+    int32 field_22 = 22; // int/enum
+    int32 field_23 = 23; // int/enum
+    int32 field_24 = 24; // int/enum
+    int32 field_25 = 25; // int/enum
+    int32 field_26 = 26; // int/enum
+    NavStartJob field_27 = 27;
+    NavBorderState field_28 = 28;
+    int32 field_29 = 29; // int/enum
+    NavGetHashList field_30 = 30;
+    NavGetHashListAck field_31 = 31;
+    NavGetCommData field_32 = 32;
+    NavGetCommDataAck field_33 = 33;
+    NavReqCoverPath field_34 = 34;
+    NavUploadZigZagResult field_35 = 35;
+    NavUploadZigZagResultAck field_36 = 36;
+    NavTaskCtrl field_37 = 37;
+    NavTaskIdRw field_38 = 38;
+    NavTaskBreakPoint field_39 = 39;
+    NavPlanJobSet field_40 = 40;
+    NavUnableTimeSet field_41 = 41;
+    SimulationCmdData field_42 = 42;
+    WorkReportUpdateCmd field_43 = 43;
+    WorkReportUpdateAck field_44 = 44;
+    WorkReportCmdData field_45 = 45;
+    WorkReportInfoAck field_46 = 46;
+    WorkReportInfoAck field_47 = 47;
+    app_request_cover_paths_t field_48 = 48;
+    cover_path_upload_t field_49 = 49;
+    zone_start_precent_t field_50 = 50;
+    vision_ctrl_msg field_51 = 51;
+    nav_sys_param_msg field_52 = 52;
+    nav_plan_task_execute field_53 = 53;
+    costmap_t field_54 = 54;
+    plan_task_name_id_t field_55 = 55;
+    nav_get_all_plan_task field_56 = 56;
+    NavTaskCtrlAck field_57 = 57;
+    NavMapNameMsg field_58 = 58;
+    svg_message_ack_t field_59 = 59;
+    svg_message_ack_t field_60 = 60;
+    AppGetAllAreaHashName field_61 = 61;
+    NavEdgePoints field_62 = 62;
+    NavEdgePointsAck field_63 = 63;
+    ManualElementMessage field_64 = 64;
+    WorkReportStartWorkingMsg field_65 = 65;
+  }
+}
+
+message MctlOta {
+  oneof oneof_1 {
+    getInfoReq field_1 = 1;
+    getInfoRsp field_2 = 2;
+    fwDownloadCtrl field_3 = 3;
+    FotaInfo_t field_4 = 4;
+    FotaSubInfo_t field_5 = 5;
+  }
+}
+
+message MctlPept {
+  oneof oneof_1 {
+    perception_obstacles_visualization_t field_1 = 1;
+    perception_universal_buff_t field_2 = 2;
+    perception_local_map_visualization_t field_3 = 3;
+  }
+}
+
+message MctlSys {
+  oneof oneof_1 {
+    SysBatUp field_1 = 1;
+    SysWorkState field_2 = 2;
+    SysSetTimeZone field_3 = 3;
+    SysSetDateTime field_4 = 4;
+    SysJobPlan field_6 = 6;
+    SysDevErrCode field_7 = 7;
+    SysJobPlanTime field_10 = 10;
+    SysMowInfo field_11 = 11;
+    SysCommCmd field_12 = 12;
+    int64 field_14 = 14; // int/enum
+    SysBorder field_15 = 15;
+    SysPlanJobStatus field_18 = 18;
+    SysUploadFileProgress field_19 = 19;
+    SysDelJobPlan field_20 = 20;
+    int32 field_21 = 21; // int/enum
+    SysKnifeControl field_22 = 22;
+    int32 field_23 = 23; // int/enum
+    SysResetSystemStatus field_24 = 24;
+    systemRapidStateTunnel_msg field_25 = 25;
+    systemTardStateTunnel_msg field_26 = 26;
+    systemUpdateBuf_msg field_27 = 27;
+    TimeCtrlLight field_28 = 28;
+    systemTmpCycleTx_msg field_29 = 29;
+    SysOffChipFlash field_30 = 30;
+    int32 field_31 = 31; // int/enum
+    device_fw_info field_32 = 32;
+    LoraCfgReq field_33 = 33;
+    LoraCfgRsp field_34 = 34;
+    mow_to_app_info_t field_35 = 35;
+    device_product_type_info_t field_36 = 36;
+    mow_to_app_qctools_info_t field_37 = 37;
+    report_info_cfg field_38 = 38;
+    report_info_data field_39 = 39;
+    mCtrlSimulationCmdData field_42 = 42;
+    app_to_dev_get_mqtt_config_t field_43 = 43;
+    dev_to_app_get_mqtt_config_t field_44 = 44;
+    app_to_dev_set_mqtt_rtk_t field_45 = 45;
+    dev_to_app_set_mqtt_rtk_t field_46 = 46;
+    int32 field_47 = 47; // int/enum
+    SysResetBladeUsedTimeStatus field_48 = 48;
+    int32 field_49 = 49; // int/enum
+    user_set_blade_used_warn_time field_50 = 50;
+    debug_common_report_t field_51 = 51;
+    debug_errocode_report_t field_52 = 52;
+    debug_enable_t field_53 = 53;
+    debug_cfg_read_t field_54 = 54;
+    debug_cfg_write_t field_55 = 55;
+    debug_res_cfg_ability_t field_56 = 56;
+    msgbus_pkt field_57 = 57;
+    msgbus_pkt field_58 = 58;
+    response_set_mode_t field_59 = 59;
+    report_info_t field_60 = 60;
+    work_mode_t field_61 = 61;
+    special_mode_t field_62 = 62;
+    set_peripherals_t field_63 = 63;
+    debug_sun_time_t field_64 = 64;
+    remote_reset_req_t field_65 = 65;
+    remote_reset_rsp_t field_66 = 66;
+    rpt_cutter_rpm field_67 = 67;
+    app_downlink_cmd_t field_68 = 68;
+    self_check_info_req field_70 = 70;
+    self_check_info_rsp field_71 = 71;
+    iot_product_param_req_t field_72 = 72;
+    iot_product_param_rsp_t field_73 = 73;
+    task_report_interaction_t field_74 = 74;
+    FileTransferRequest field_75 = 75;
+    FileTransferResponse field_76 = 76;
+    FileTransferResult field_77 = 77;
+    BmsCtrlInfoMsg field_78 = 78;
+    dev_low_power_set_info field_79 = 79;
+    dev_low_power_get field_80 = 80;
+    gfsk_cfg_cmd_t field_81 = 81;
+    app_map_offset_data field_82 = 82;
+    app_batch_query_req field_83 = 83;
+    app_batch_query_resp field_84 = 84;
+    app_batch_set_req field_85 = 85;
+    app_batch_set_resp field_86 = 86;
+  }
+}
+
+message MnetApnCfg {
+  int32 field_1 = 1; // int/enum
+  repeated MnetApn field_2 = 2;
+}
+
+message MnetApnSetCfg {
+  bool field_1 = 1;
+  MnetApnCfg field_2 = 2;
+}
+
+message MnetApn {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+  string field_3 = 3;
+  uint32 field_4 = 4;
+  string field_5 = 5;
+  string field_6 = 6;
+}
+
+message MnetCfg {
+  bool field_1 = 1;
+  bool field_2 = 2;
+  uint32 field_3 = 3;
+  MnetApnSetCfg field_4 = 4;
+  bool field_5 = 5;
+}
+
+message MnetInfo {
+  string field_1 = 1;
+  string field_2 = 2;
+  string field_3 = 3;
+  uint32 field_4 = 4;
+  string field_5 = 5;
+  uint32 field_6 = 6;
+  int32 field_7 = 7; // int/enum
+  mnet_inet_status field_8 = 8;
+  string field_9 = 9;
+  string field_10 = 10;
+}
+
+message ModulesFwInfo {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+  string field_3 = 3;
+}
+
+message ModulesName {
+  string field_1 = 1;
+}
+
+message MsgNull {
+}
+
+message MulAudioCfg {
+  int32 field_1 = 1; // int/enum
+  uint32 field_2 = 2;
+  uint32 field_3 = 3;
+  int32 field_4 = 4; // int/enum
+}
+
+message MulSetAudio {
+  oneof oneof_1 {
+    int32 field_1 = 1; // int/enum
+    uint32 field_2 = 2;
+    uint32 field_3 = 3;
+    int32 field_4 = 4; // int/enum
+  }
+}
+
+message MulSetEncode {
+  bool field_1 = 1;
+}
+
+message MulSetVideoAck {
+  uint32 field_1 = 1;
+}
+
+message MulSetVideo {
+  uint32 field_1 = 1;
+  int32 field_2 = 2; // int/enum
+}
+
+message MulSetWiperAck {
+  uint32 field_1 = 1;
+}
+
+message MulSetWiper {
+  int32 field_1 = 1; // int/enum
+}
+
+message MulVoiceCfg {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  uint32 field_4 = 4;
+  uint32 field_5 = 5;
+  int32 field_6 = 6; // int/enum
+}
+
+message NavBorderDataGetAck {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message NavBorderDataGet {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message NavBorderState {
+  int32 field_1 = 1; // int/enum
+}
+
+message NavCHlLineDataAck {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message NavCHlLineData {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+}
+
+message NavEdgePointsAck {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  fixed64 field_4 = 4; // fixed64/sfixed64/double
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+}
+
+message NavEdgePoints {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  fixed64 field_4 = 4; // fixed64/sfixed64/double
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  repeated CommDataCouple field_7 = 7;
+}
+
+message NavGetCommDataAck {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  fixed64 field_6 = 6; // fixed64/sfixed64/double
+  fixed64 field_7 = 7; // fixed64/sfixed64/double
+  fixed64 field_8 = 8; // fixed64/sfixed64/double
+  int32 field_9 = 9; // int/enum
+  int32 field_10 = 10; // int/enum
+  fixed64 field_11 = 11; // fixed64/sfixed64/double
+  int32 field_12 = 12; // int/enum
+  repeated CommDataCouple field_13 = 13;
+  string field_14 = 14;
+  NavGetNameTime field_15 = 15;
+}
+
+message NavGetCommData {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int64 field_5 = 5; // int/enum
+  int64 field_6 = 6; // int/enum
+  int64 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+  fixed64 field_10 = 10; // fixed64/sfixed64/double
+  string field_11 = 11;
+}
+
+message NavGetHashListAck {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  fixed64 field_5 = 5; // fixed64/sfixed64/double
+  int32 field_6 = 6; // int/enum
+  string field_7 = 7;
+  int32 field_8 = 8; // int/enum
+  repeated int64 field_13 = 13; // int/enum
+}
+
+message NavGetHashList {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  fixed64 field_5 = 5; // fixed64/sfixed64/double
+  string field_6 = 6;
+}
+
+message NavGetNameTime {
+  string field_1 = 1;
+  fixed64 field_2 = 2; // fixed64/sfixed64/double
+  fixed64 field_3 = 3; // fixed64/sfixed64/double
+}
+
+message NavLatLonUp {
+  fixed64 field_1 = 1; // fixed64/sfixed64/double
+  fixed64 field_2 = 2; // fixed64/sfixed64/double
+}
+
+message NavMapNameMsg {
+  int32 field_1 = 1; // int/enum
+  fixed64 field_2 = 2; // fixed64/sfixed64/double
+  string field_3 = 3;
+  int32 field_4 = 4; // int/enum
+  string field_5 = 5;
+}
+
+message NavObstiBorderDataGetAck {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message NavObstiBorderDataGet {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message NavOptLineUp {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  repeated CommDataCouple field_6 = 6;
+}
+
+message NavOptObsInfo {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  repeated CommDataCouple field_5 = 5;
+}
+
+message NavOptiBorderInfo {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  repeated CommDataCouple field_5 = 5;
+}
+
+message NavPlanJobSet {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  string field_5 = 5;
+  string field_6 = 6;
+  string field_7 = 7;
+  string field_8 = 8;
+  string field_9 = 9;
+  string field_10 = 10;
+  string field_11 = 11;
+  string field_12 = 12;
+  string field_13 = 13;
+  int32 field_14 = 14; // int/enum
+  int32 field_15 = 15; // int/enum
+  int32 field_16 = 16; // int/enum
+  int32 field_17 = 17; // int/enum
+  int32 field_18 = 18; // int/enum
+  int32 field_19 = 19; // int/enum
+  int32 field_20 = 20; // int/enum
+  int32 field_21 = 21; // int/enum
+  int32 field_22 = 22; // int/enum
+  int32 field_23 = 23; // int/enum
+  int32 field_24 = 24; // int/enum
+  int32 field_25 = 25; // int/enum
+  fixed32 field_26 = 26; // fixed32/sfixed32/float
+  string field_27 = 27;
+  string field_28 = 28;
+  repeated fixed64 field_29 = 29; // fixed64/sfixed64/double
+  string field_30 = 30;
+  string field_31 = 31;
+  string field_32 = 32;
+  int32 field_33 = 33; // int/enum
+  int32 field_34 = 34; // int/enum
+  repeated fixed32 field_35 = 35; // fixed32/sfixed32/float
+  int64 field_36 = 36; // int/enum
+  int32 field_37 = 37; // int/enum
+  int32 field_38 = 38; // int/enum
+  fixed32 field_39 = 39; // fixed32/sfixed32/float
+  int32 field_40 = 40; // int/enum
+  string field_41 = 41;
+}
+
+message NavPosUp {
+  fixed32 field_1 = 1; // fixed32/sfixed32/float
+  fixed32 field_2 = 2; // fixed32/sfixed32/float
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  fixed32 field_6 = 6; // fixed32/sfixed32/float
+  fixed32 field_7 = 7; // fixed32/sfixed32/float
+  fixed32 field_8 = 8; // fixed32/sfixed32/float
+  int32 field_9 = 9; // int/enum
+  int32 field_10 = 10; // int/enum
+  int64 field_11 = 11; // int/enum
+  int32 field_12 = 12; // int/enum
+}
+
+message NavReqCoverPath {
+  int32 field_1 = 1; // int/enum
+  fixed64 field_2 = 2; // fixed64/sfixed64/double
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+  int32 field_10 = 10; // int/enum
+  int32 field_11 = 11; // int/enum
+  fixed32 field_12 = 12; // fixed32/sfixed32/float
+  repeated fixed64 field_13 = 13; // fixed64/sfixed64/double
+  fixed64 field_14 = 14; // fixed64/sfixed64/double
+  string field_15 = 15;
+  int32 field_16 = 16; // int/enum
+  int32 field_17 = 17; // int/enum
+  int32 field_18 = 18; // int/enum
+  fixed32 field_19 = 19; // fixed32/sfixed32/float
+  int32 field_20 = 20; // int/enum
+  string field_21 = 21;
+}
+
+message NavResFrame {
+  int32 field_1 = 1; // int/enum
+}
+
+message NavStartJob {
+  int64 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  fixed32 field_6 = 6; // fixed32/sfixed32/float
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+}
+
+message NavSysHashOverview {
+  fixed64 field_1 = 1; // fixed64/sfixed64/double
+  fixed64 field_2 = 2; // fixed64/sfixed64/double
+}
+
+message NavTaskBreakPoint {
+  fixed32 field_1 = 1; // fixed32/sfixed32/float
+  fixed32 field_2 = 2; // fixed32/sfixed32/float
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  fixed64 field_6 = 6; // fixed64/sfixed64/double
+}
+
+message NavTaskCtrlAck {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  string field_5 = 5;
+}
+
+message NavTaskCtrl {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  string field_4 = 4;
+}
+
+message NavTaskIdRw {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+  string field_4 = 4;
+  int32 field_5 = 5; // int/enum
+  string field_6 = 6;
+}
+
+message NavTaskInfo {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  repeated CommDataCouple field_6 = 6;
+}
+
+message NavTaskProgress {
+  int32 field_1 = 1; // int/enum
+}
+
+message NavUnableTimeSet {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+  string field_3 = 3;
+  string field_4 = 4;
+  int32 field_5 = 5; // int/enum
+  string field_6 = 6;
+  int32 field_7 = 7; // int/enum
+}
+
+message NavUnableTime {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+  string field_4 = 4;
+  string field_5 = 5;
+  string field_6 = 6;
+  int32 field_7 = 7; // int/enum
+}
+
+message NavUploadZigZagResultAck {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  fixed64 field_3 = 3; // fixed64/sfixed64/double
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  fixed64 field_6 = 6; // fixed64/sfixed64/double
+  string field_7 = 7;
+  int32 field_8 = 8; // int/enum
+}
+
+message NavUploadZigZagResult {
+  int32 field_1 = 1; // int/enum
+  fixed64 field_2 = 2; // fixed64/sfixed64/double
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+  int32 field_10 = 10; // int/enum
+  fixed64 field_11 = 11; // fixed64/sfixed64/double
+  int32 field_12 = 12; // int/enum
+  int32 field_13 = 13; // int/enum
+  int32 field_14 = 14; // int/enum
+  int32 field_15 = 15; // int/enum
+  fixed64 field_16 = 16; // fixed64/sfixed64/double
+  int32 field_17 = 17; // int/enum
+  string field_18 = 18;
+  repeated CommDataCouple field_19 = 19;
+  int32 field_20 = 20; // int/enum
+}
+
+message PdtInfoReq {
+  string field_1 = 1;
+  uint32 field_2 = 2;
+}
+
+message PdtInfoRsp {
+  string field_1 = 1;
+  oneof oneof_1 {
+    ModulesName field_2 = 2;
+    PdtItem field_3 = 3;
+    DeviceFwInfo field_4 = 4;
+  }
+}
+
+message PdtItem {
+  repeated string field_1 = 1;
+  int32 field_2 = 2; // int/enum
+}
+
+message PdtMessage {
+  oneof oneof_1 {
+    PdtInfoReq field_1 = 1;
+    PdtInfoRsp field_2 = 2;
+    PdtTestMod field_3 = 3;
+    PdtTestReq field_4 = 4;
+  }
+}
+
+message PdtTestMod {
+  uint32 field_1 = 1;
+  string field_2 = 2;
+}
+
+message PdtTestReq {
+  string field_1 = 1;
+  string field_2 = 2;
+}
+
+message QCAppTestConditions {
+  string field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  fixed32 field_3 = 3; // fixed32/sfixed32/float
+  fixed64 field_4 = 4; // fixed64/sfixed64/double
+  string field_5 = 5;
+}
+
+message QCAppTestExcept {
+  string field_1 = 1;
+  repeated QCAppTestConditions field_2 = 2;
+}
+
+message RainProtection {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message RainStateCfg {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message ReturnChargeMode {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message SetDrvBleMTU {
+  int32 field_1 = 1; // int/enum
+}
+
+message SetHeadlamp {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  uint32 field_3 = 3;
+  bool field_4 = 4;
+  int32 field_5 = 5; // int/enum
+  uint32 field_6 = 6;
+}
+
+message SetMnetCfgReq {
+  int32 field_1 = 1; // int/enum
+  MnetCfg field_2 = 2;
+}
+
+message SetMnetCfgRsp {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message Setlamprsp {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message SideLedCfg {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+}
+
+message SimulationCmdData {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  repeated int32 field_3 = 3; // int/enum
+}
+
+message SocMul {
+  oneof oneof_1 {
+    MulSetAudio field_1 = 1;
+    MulAudioCfg field_2 = 2;
+    MulSetVideo field_3 = 3;
+    MulSetVideoAck field_4 = 4;
+    MulSetWiper field_5 = 5;
+    MulSetWiperAck field_6 = 6;
+    GetHeadlamp field_7 = 7;
+    SetHeadlamp field_8 = 8;
+    Setlamprsp field_9 = 9;
+    Getlamprsp field_10 = 10;
+    MulSetEncode field_11 = 11;
+  }
+}
+
+message SpeedModeCfg {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message SysBatUp {
+  int32 field_1 = 1; // int/enum
+}
+
+message SysBoardType {
+  int32 field_1 = 1; // int/enum
+}
+
+message SysBorder {
+  int32 field_1 = 1; // int/enum
+}
+
+message SysCommCmd {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message SysDelJobPlan {
+  string field_1 = 1;
+  string field_2 = 2;
+}
+
+message SysDevErrCode {
+  int32 field_1 = 1; // int/enum
+}
+
+message SysErrorCode {
+  int32 field_1 = 1; // int/enum
+}
+
+message SysJobPlanTime {
+  int64 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  repeated int32 field_7 = 7; // int/enum
+  repeated int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+  SysJobPlan field_10 = 10;
+}
+
+message SysJobPlan {
+  int64 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+}
+
+message SysKnifeControl {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message SysMowInfo {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+}
+
+message SysOffChipFlash {
+  uint32 field_1 = 1;
+  uint32 field_2 = 2;
+  uint32 field_3 = 3;
+  uint32 field_4 = 4;
+  int32 field_5 = 5; // int/enum
+  bytes field_6 = 6;
+  int32 field_7 = 7; // int/enum
+  string field_8 = 8;
+}
+
+message SysOptiLineAck {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message SysPlanJobStatus {
+  int32 field_1 = 1; // int/enum
+}
+
+message SysResetBladeUsedTimeStatus {
+  int32 field_1 = 1; // int/enum
+}
+
+message SysResetSystemStatus {
+  int32 field_1 = 1; // int/enum
+}
+
+message SysSetDateTime {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+}
+
+message SysSetTimeZone {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message SysSwVersion {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message SysUploadFileProgress {
+  string field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message SysWorkState {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int64 field_3 = 3; // int/enum
+  int64 field_4 = 4; // int/enum
+}
+
+message TimeCtrlLight {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+}
+
+message UturnMode {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message WiFilist {
+  int32 field_1 = 1; // int/enum
+  uint32 field_2 = 2;
+  string field_3 = 3;
+  int32 field_4 = 4; // int/enum
+}
+
+message WifiIotStatusReport {
+  bool field_1 = 1;
+  bool field_2 = 2;
+  string field_3 = 3;
+  string field_4 = 4;
+  BleEncrypt field_5 = 5;
+}
+
+message WorkReportCmdData {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message WorkReportInfoAck {
+  bool field_1 = 1;
+  int64 field_2 = 2; // int/enum
+  int64 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  fixed64 field_5 = 5; // fixed64/sfixed64/double
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+  int32 field_10 = 10; // int/enum
+  int32 field_11 = 11; // int/enum
+  int32 field_12 = 12; // int/enum
+}
+
+message WorkReportStartWorkingMsg {
+  uint64 field_1 = 1;
+  uint64 field_2 = 2;
+  uint64 field_3 = 3;
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+}
+
+message WorkReportUpdateAck {
+  bool field_1 = 1;
+  int32 field_2 = 2; // int/enum
+}
+
+message WorkReportUpdateCmd {
+  int32 field_1 = 1; // int/enum
+}
+
+message app_batch_query_req {
+  int32 field_1 = 1; // int/enum
+  repeated uint32 field_2 = 2;
+}
+
+message app_batch_query_resp {
+  int32 field_1 = 1; // int/enum
+  repeated batchcfg field_2 = 2;
+}
+
+message app_batch_set_req {
+  int32 field_1 = 1; // int/enum
+  repeated batchcfg field_2 = 2;
+}
+
+message app_batch_set_resp {
+  int32 field_1 = 1; // int/enum
+  repeated batch_set_res field_2 = 2;
+}
+
+message app_downlink_cmd_t {
+  uint32 field_1 = 1;
+  uint32 field_2 = 2;
+  oneof oneof_1 {
+    uint32 field_3 = 3;
+    uint32 field_4 = 4;
+    fixed32 field_5 = 5; // fixed32/sfixed32/float
+    MapInfo field_6 = 6;
+    MapInfo field_7 = 7;
+    DockingTime field_8 = 8;
+    AreaClean field_9 = 9;
+    Mapping field_10 = 10;
+  }
+}
+
+message app_map_offset_data {
+  fixed64 field_1 = 1; // fixed64/sfixed64/double
+  fixed64 field_2 = 2; // fixed64/sfixed64/double
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+}
+
+message app_request_cover_paths_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  fixed64 field_5 = 5; // fixed64/sfixed64/double
+  int64 field_6 = 6; // int/enum
+  repeated int64 field_7 = 7; // int/enum
+  repeated fixed64 field_8 = 8; // fixed64/sfixed64/double
+}
+
+message app_to_dev_get_mqtt_config_t {
+  int32 field_1 = 1; // int/enum
+}
+
+message app_to_dev_set_mqtt_rtk_t {
+  uint32 field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message area_hash_name {
+  fixed64 field_1 = 1; // fixed64/sfixed64/double
+  string field_2 = 2;
+}
+
+message baseInfo {
+  string field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+}
+
+message batch_set_res {
+  uint32 field_1 = 1;
+  uint32 field_2 = 2;
+}
+
+message batchcfg {
+  uint32 field_1 = 1;
+  oneof oneof_1 {
+    NavUnableTime field_2 = 2;
+    RainStateCfg field_3 = 3;
+    SideLedCfg field_4 = 4;
+    MulVoiceCfg field_5 = 5;
+    FillLightState field_6 = 6;
+    UturnMode field_7 = 7;
+    ReturnChargeMode field_8 = 8;
+    SpeedModeCfg field_9 = 9;
+    LoraCfg field_10 = 10;
+    RainProtection field_11 = 11;
+  }
+}
+
+message blade_used {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message chargePileType {
+  int32 field_1 = 1; // int/enum
+  fixed32 field_2 = 2; // fixed32/sfixed32/float
+  fixed32 field_3 = 3; // fixed32/sfixed32/float
+}
+
+message collector_status_t {
+  int32 field_1 = 1; // int/enum
+}
+
+message costmap_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  fixed32 field_3 = 3; // fixed32/sfixed32/float
+  fixed32 field_4 = 4; // fixed32/sfixed32/float
+  fixed32 field_5 = 5; // fixed32/sfixed32/float
+  fixed32 field_6 = 6; // fixed32/sfixed32/float
+  repeated int32 field_7 = 7; // int/enum
+}
+
+message cover_path_packet_t {
+  fixed64 field_1 = 1; // fixed64/sfixed64/double
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  fixed64 field_5 = 5; // fixed64/sfixed64/double
+  repeated CommDataCouple field_6 = 6;
+}
+
+message cover_path_upload_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+  fixed64 field_10 = 10; // fixed64/sfixed64/double
+  int64 field_11 = 11; // int/enum
+  repeated int64 field_12 = 12; // int/enum
+  int32 field_13 = 13; // int/enum
+  repeated cover_path_packet_t field_14 = 14;
+}
+
+message debug_cfg_read_t {
+  string field_1 = 1;
+  string field_2 = 2;
+}
+
+message debug_cfg_write_t {
+  string field_1 = 1;
+  string field_2 = 2;
+}
+
+message debug_common_report_t {
+  string field_1 = 1;
+  string field_2 = 2;
+  string field_3 = 3;
+  int64 field_4 = 4; // int/enum
+}
+
+message debug_enable_t {
+  int32 field_1 = 1; // int/enum
+}
+
+message debug_errocode_report_t {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+  string field_3 = 3;
+  int64 field_4 = 4; // int/enum
+}
+
+message debug_res_cfg_ability_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+  string field_4 = 4;
+}
+
+message debug_sun_time_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message dev_low_power_get {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message dev_low_power_set_info {
+  bool field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  bool field_3 = 3;
+  int32 field_4 = 4; // int/enum
+}
+
+message dev_statue_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+  int32 field_10 = 10; // int/enum
+  int32 field_11 = 11; // int/enum
+  int32 field_12 = 12; // int/enum
+  int32 field_13 = 13; // int/enum
+  uint32 field_14 = 14;
+  int32 field_15 = 15; // int/enum
+  int32 field_16 = 16; // int/enum
+  int32 field_17 = 17; // int/enum
+  int32 field_18 = 18; // int/enum
+  repeated int32 field_19 = 19; // int/enum
+  bool field_20 = 20;
+  fixed32 field_21 = 21; // fixed32/sfixed32/float
+  fixed32 field_22 = 22; // fixed32/sfixed32/float
+}
+
+message dev_to_app_get_mqtt_config_t {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+}
+
+message dev_to_app_set_mqtt_rtk_t {
+  int32 field_1 = 1; // int/enum
+}
+
+message device_fw_info {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+  repeated mod_fw_info field_3 = 3;
+}
+
+message device_product_type_info_t {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+  string field_3 = 3;
+}
+
+message downlink_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  repeated int32 field_3 = 3; // int/enum
+}
+
+message fpv_to_app_info_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message fwDownloadCtrl {
+  int32 field_1 = 1; // int/enum
+  oneof oneof_1 {
+    uplink_t field_2 = 2;
+    downlink_t field_3 = 3;
+  }
+}
+
+message getInfoReq {
+  uint32 field_1 = 1;
+}
+
+message getInfoRsp {
+  int32 field_1 = 1; // int/enum
+  uint32 field_2 = 2;
+  oneof oneof_1 {
+    baseInfo field_3 = 3;
+    otaInfo field_4 = 4;
+  }
+}
+
+message gfsk_cfg_cmd_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+}
+
+message iot_product_param_req_t {
+  int64 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+  iot_quaternion field_4 = 4;
+}
+
+message iot_product_param_rsp_t {
+  uint32 field_1 = 1;
+}
+
+message iot_quaternion {
+  string field_1 = 1;
+  string field_2 = 2;
+  string field_3 = 3;
+  string field_4 = 4;
+}
+
+message lock_state_t {
+  uint32 field_1 = 1;
+}
+
+message mCtrlSimulationCmdData {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  repeated int32 field_3 = 3; // int/enum
+}
+
+message mnet_inet_status {
+  bool field_1 = 1;
+  fixed32 field_2 = 2; // fixed32/sfixed32/float
+  fixed32 field_3 = 3; // fixed32/sfixed32/float
+  fixed32 field_4 = 4; // fixed32/sfixed32/float
+}
+
+message mod_fw_info {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+  string field_3 = 3;
+}
+
+message mow_to_app_info_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  repeated int32 field_3 = 3; // int/enum
+}
+
+message mow_to_app_qctools_info_t {
+  uint32 field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  string field_4 = 4;
+  repeated QCAppTestExcept field_5 = 5;
+}
+
+message mqtt_rtk_connect {
+  uint32 field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  string field_3 = 3;
+  fixed64 field_4 = 4; // fixed64/sfixed64/double
+  fixed64 field_5 = 5; // fixed64/sfixed64/double
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+}
+
+message msgbus_pkt {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  string field_6 = 6;
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int32 field_9 = 9; // int/enum
+}
+
+message nav_get_all_plan_task {
+  repeated plan_task_name_id_t field_1 = 1;
+}
+
+message nav_heading_state_t {
+  uint32 field_1 = 1;
+}
+
+message nav_plan_task_execute {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+  string field_3 = 3;
+  int32 field_4 = 4; // int/enum
+}
+
+message nav_sys_param_msg {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message net_speed {
+  uint32 field_1 = 1;
+  uint32 field_2 = 2;
+}
+
+message otaInfo {
+  string field_1 = 1;
+  string field_2 = 2;
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  string field_5 = 5;
+}
+
+message perception_local_map_visualization_t {
+  bytes field_1 = 1;
+}
+
+message perception_obstacles_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  repeated sint32 field_3 = 3;
+  repeated sint32 field_4 = 4;
+}
+
+message perception_obstacles_visualization_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  repeated perception_obstacles_t field_3 = 3;
+  fixed64 field_4 = 4; // fixed64/sfixed64/double
+  fixed32 field_5 = 5; // fixed32/sfixed32/float
+}
+
+message perception_universal_buff_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  repeated int64 field_3 = 3; // int/enum
+}
+
+message plan_task_name_id_t {
+  string field_1 = 1;
+  string field_2 = 2;
+}
+
+message pos_score {
+  uint32 field_1 = 1;
+  uint32 field_2 = 2;
+  uint32 field_3 = 3;
+  uint32 field_4 = 4;
+  uint32 field_5 = 5;
+  uint32 field_6 = 6;
+}
+
+message remote_reset_req_t {
+  int32 field_1 = 1; // int/enum
+  int64 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int64 field_5 = 5; // int/enum
+}
+
+message remote_reset_rsp_t {
+  int32 field_1 = 1; // int/enum
+  int64 field_2 = 2; // int/enum
+  uint32 field_3 = 3;
+}
+
+message report_info_cfg {
+  uint32 field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  repeated uint32 field_6 = 6;
+}
+
+message report_info_data {
+  rpt_connect_status field_1 = 1;
+  rpt_dev_status field_2 = 2;
+  rpt_rtk field_3 = 3;
+  repeated rpt_dev_location field_4 = 4;
+  rpt_work field_5 = 5;
+  device_fw_info field_6 = 6;
+  rpt_maintain field_7 = 7;
+  repeated vision_point_info_msg field_8 = 8;
+  vio_to_app_info_msg field_9 = 9;
+  vision_statistic_info_msg field_10 = 10;
+  rpt_basestation_info field_11 = 11;
+  rpt_cutter_rpm field_12 = 12;
+}
+
+message report_info_t {
+  dev_statue_t field_1 = 1;
+}
+
+message response_set_mode_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int64 field_4 = 4; // int/enum
+  int64 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  repeated int32 field_8 = 8; // int/enum
+}
+
+message rpt_basestation_info {
+  uint32 field_1 = 1;
+  uint32 field_2 = 2;
+  uint32 field_3 = 3;
+  uint32 field_4 = 4;
+  uint32 field_5 = 5;
+  uint32 field_6 = 6;
+}
+
+message rpt_connect_status {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  uint32 field_7 = 7;
+  MnetCfg field_8 = 8;
+  net_speed field_9 = 9;
+  bool field_10 = 10;
+  int32 field_11 = 11; // int/enum
+  int32 field_12 = 12; // int/enum
+  int32 field_13 = 13; // int/enum
+}
+
+message rpt_cutter_rpm {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message rpt_dev_location {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int64 field_5 = 5; // int/enum
+  int64 field_6 = 6; // int/enum
+}
+
+message rpt_dev_status {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int64 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  MnetInfo field_8 = 8;
+  vio_survival_info_t field_9 = 9;
+  collector_status_t field_10 = 10;
+  lock_state_t field_11 = 11;
+  uint32 field_12 = 12;
+  fpv_to_app_info_t field_13 = 13;
+  int32 field_14 = 14; // int/enum
+  int32 field_15 = 15; // int/enum
+}
+
+message rpt_lora {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+}
+
+message rpt_maintain {
+  int64 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  blade_used field_4 = 4;
+}
+
+message rpt_rtk {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int64 field_8 = 8; // int/enum
+  int64 field_9 = 9; // int/enum
+  int32 field_10 = 10; // int/enum
+  int32 field_11 = 11; // int/enum
+  rpt_lora field_12 = 12;
+  mqtt_rtk_connect field_13 = 13;
+  pos_score field_14 = 14;
+  bool field_15 = 15;
+}
+
+message rpt_texture_map_info {
+  string field_1 = 1;
+}
+
+message rpt_work {
+  int32 field_1 = 1; // int/enum
+  int64 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int64 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  int64 field_9 = 9; // int/enum
+  int32 field_10 = 10; // int/enum
+  int32 field_11 = 11; // int/enum
+  int64 field_12 = 12; // int/enum
+  int64 field_13 = 13; // int/enum
+  int64 field_14 = 14; // int/enum
+  int64 field_15 = 15; // int/enum
+  int32 field_16 = 16; // int/enum
+  int64 field_17 = 17; // int/enum
+  int32 field_18 = 18; // int/enum
+  int32 field_19 = 19; // int/enum
+  int32 field_20 = 20; // int/enum
+  nav_heading_state_t field_21 = 21;
+  fixed32 field_22 = 22; // fixed32/sfixed32/float
+  fixed32 field_23 = 23; // fixed32/sfixed32/float
+  rpt_texture_map_info field_24 = 24;
+}
+
+message rtk_cfg_req_ack_t {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+}
+
+message rtk_cfg_req_t {
+  int32 field_1 = 1; // int/enum
+  string field_2 = 2;
+}
+
+message rtk_sys_mask_query_ack_t {
+  uint32 field_1 = 1;
+  repeated uint32 field_2 = 2;
+}
+
+message rtk_sys_mask_query_t {
+  uint32 field_1 = 1;
+}
+
+message self_check_info_req {
+  int32 field_1 = 1; // int/enum
+}
+
+message self_check_info_rsp {
+  uint32 field_1 = 1;
+  int32 field_2 = 2; // int/enum
+  repeated self_check_rsp field_3 = 3;
+}
+
+message self_check_rsp {
+  int32 field_1 = 1; // int/enum
+  uint32 field_2 = 2;
+}
+
+message set_peripherals_t {
+  int32 field_1 = 1; // int/enum
+}
+
+message special_mode_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+}
+
+message svg_message_ack_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  int32 field_3 = 3; // int/enum
+  int32 field_4 = 4; // int/enum
+  fixed64 field_5 = 5; // fixed64/sfixed64/double
+  fixed64 field_6 = 6; // fixed64/sfixed64/double
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  svg_message_t field_9 = 9;
+}
+
+message svg_message_t {
+  fixed64 field_1 = 1; // fixed64/sfixed64/double
+  fixed64 field_2 = 2; // fixed64/sfixed64/double
+  fixed64 field_3 = 3; // fixed64/sfixed64/double
+  fixed64 field_4 = 4; // fixed64/sfixed64/double
+  fixed64 field_5 = 5; // fixed64/sfixed64/double
+  fixed64 field_6 = 6; // fixed64/sfixed64/double
+  int32 field_7 = 7; // int/enum
+  int32 field_8 = 8; // int/enum
+  string field_9 = 9;
+  string field_10 = 10;
+  int32 field_11 = 11; // int/enum
+  int32 field_12 = 12; // int/enum
+  bool field_13 = 13;
+}
+
+message systemRapidStateTunnel_msg {
+  repeated int64 field_1 = 1; // int/enum
+  repeated vision_point_info_msg field_2 = 2;
+  vio_to_app_info_msg field_3 = 3;
+  vision_statistic_info_msg field_4 = 4;
+}
+
+message systemTardStateTunnel_msg {
+  repeated int64 field_1 = 1; // int/enum
+}
+
+message systemTmpCycleTx_msg {
+  repeated int64 field_1 = 1; // int/enum
+}
+
+message systemUpdateBuf_msg {
+  repeated int64 field_1 = 1; // int/enum
+}
+
+message task_report_interaction_t {
+  int64 field_1 = 1; // int/enum
+}
+
+message uplink_t {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message user_set_blade_used_warn_time {
+  int32 field_1 = 1; // int/enum
+}
+
+message vio_survival_info_t {
+  fixed32 field_1 = 1; // fixed32/sfixed32/float
+}
+
+message vio_to_app_info_msg {
+  fixed64 field_1 = 1; // fixed64/sfixed64/double
+  fixed64 field_2 = 2; // fixed64/sfixed64/double
+  fixed64 field_3 = 3; // fixed64/sfixed64/double
+  int32 field_4 = 4; // int/enum
+  int32 field_5 = 5; // int/enum
+  int32 field_6 = 6; // int/enum
+  int32 field_7 = 7; // int/enum
+}
+
+message vision_ctrl_msg {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+}
+
+message vision_point_info_msg {
+  int32 field_1 = 1; // int/enum
+  int32 field_2 = 2; // int/enum
+  repeated vision_point_msg field_3 = 3;
+}
+
+message vision_point_msg {
+  fixed32 field_1 = 1; // fixed32/sfixed32/float
+  fixed32 field_2 = 2; // fixed32/sfixed32/float
+  fixed32 field_3 = 3; // fixed32/sfixed32/float
+}
+
+message vision_statistic_info_msg {
+  fixed64 field_1 = 1; // fixed64/sfixed64/double
+  int32 field_2 = 2; // int/enum
+  repeated vision_statistic_msg field_3 = 3;
+}
+
+message vision_statistic_msg {
+  fixed32 field_1 = 1; // fixed32/sfixed32/float
+  fixed32 field_2 = 2; // fixed32/sfixed32/float
+}
+
+message work_mode_t {
+  int32 field_1 = 1; // int/enum
+  repeated int32 field_2 = 2; // int/enum
+  fixed32 field_10 = 10; // fixed32/sfixed32/float
+  fixed32 field_11 = 11; // fixed32/sfixed32/float
+}
+
+message zone_start_precent_t {
+  fixed64 field_1 = 1; // fixed64/sfixed64/double
+  fixed32 field_2 = 2; // fixed32/sfixed32/float
+  fixed32 field_3 = 3; // fixed32/sfixed32/float
+  int32 field_4 = 4; // int/enum
+}
