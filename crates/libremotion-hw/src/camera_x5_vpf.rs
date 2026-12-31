@@ -85,29 +85,29 @@ pub struct X5CameraSlot {
 }
 
 pub const YUKA_MINI2_CAMERA_SLOTS: &[X5CameraSlot] = &[
-    // vcon0 / front-left SC132GS (cam0)
+    // vcon0 / front-left SC132GS (cam0, sensor2_mclk -> 0x32)
     X5CameraSlot {
         mipi_host: 0,
         vin_index: 0,
         i2c_bus: 4,
         reset_gpio: 498,
-        i2c_addrs: &[0x30, 0x32, 0x33],
+        i2c_addrs: &[0x32, 0x30, 0x33],
     },
-    // vcon2 / secondary SC132GS
+    // vcon1 / front-right SC132GS (cam1, sensor3_mclk -> 0x30)
+    X5CameraSlot {
+        mipi_host: 1,
+        vin_index: 1,
+        i2c_bus: 4,
+        reset_gpio: 409,
+        i2c_addrs: &[0x30, 0x32],
+    },
+    // vcon2 / optional secondary slot on i2c-3
     X5CameraSlot {
         mipi_host: 2,
         vin_index: 2,
         i2c_bus: 3,
         reset_gpio: 502,
         i2c_addrs: &[0x30, 0x32],
-    },
-    // vcon1 / variant SC231AI or right SC132GS
-    X5CameraSlot {
-        mipi_host: 1,
-        vin_index: 1,
-        i2c_bus: 4,
-        reset_gpio: 409,
-        i2c_addrs: &[0x32, 0x30],
     },
 ];
 
@@ -1236,16 +1236,22 @@ pub mod linux_x5 {
                     format!("cap VIO_IOC_START: {}", io::Error::last_os_error()),
                 ));
             }
+            // Start SC132GS CSI-2 HS transmission after LP-11 stop-state check in SET_INTER_ATTR
+            // and before src VIO_IOC_START polls mipi_host_dphy_start_hs_reception.
+            if let Err(err) = i2c_write_seq16(slot.i2c_bus, i2c_addr, &[(0x0100, 0x01)]) {
+                let _ = unsafe { libc::ioctl(dev.cap_fd, VIO_IOC_STOP, &flow_id) };
+                return Err(err);
+            }
+            thread::sleep(Duration::from_millis(15));
             if unsafe { libc::ioctl(dev.src_fd, VIO_IOC_START, &flow_id) } < 0 {
+                let err = io::Error::last_os_error();
+                let _ = unsafe { libc::ioctl(dev.cap_fd, VIO_IOC_STOP, &flow_id) };
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
-                    format!("src VIO_IOC_START: {}", io::Error::last_os_error()),
+                    format!("src VIO_IOC_START: {err}"),
                 ));
             }
             dev.streaming = true;
-
-            // Start SC132GS streaming now that CSI-2 RX and CIM DMA are armed.
-            i2c_write_seq16(slot.i2c_bus, i2c_addr, &[(0x0100, 0x01)])?;
             eprintln!(
                 "x5-cam: streaming {} on vin{}/mipi_host{} (i2c-{}/0x{:02x}, {}x{} stride={})",
                 sensor.name(),

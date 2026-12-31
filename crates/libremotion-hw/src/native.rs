@@ -387,7 +387,11 @@ impl NativeHardwareBackend {
             .as_ref()
             .and_then(|sc| sc.relocalize_global(ndt, body_scan));
 
+        let charging_on_dock = self.last_chassis_state.charge_state != 0;
         let winner = match (dock_cand, global_cand) {
+            (Some(d), _) if charging_on_dock && d.correspondence_ratio >= 0.45 => {
+                ("on_dock_ndt_360", d)
+            }
             (Some(d), Some(g)) => {
                 if score_rank(&d) >= score_rank(&g) {
                     ("on_dock_ndt_360", d)
@@ -643,7 +647,11 @@ impl NativeHardwareBackend {
             let directive = self.shield.evaluate(&body_scan);
             self.last_nearest_obstacle_m = directive.nearest_obstacle_m;
             self.ensure_ndt_ready();
-            if !self.initial_reloc_done && body_scan.len() >= 150 {
+            if !self.initial_reloc_done
+                && (body_scan.len() >= 1800
+                    || (body_scan.len() >= 150
+                        && self.boot_instant.elapsed() >= Duration::from_secs(3)))
+            {
                 if let Some((mode, res)) = self.run_best_relocalize(&body_scan) {
                     eprintln!(
                         "libremotion-hw: boot relocalize {mode} -> x={:.3} y={:.3} yaw={:.1}deg corr={:.3}",
