@@ -354,6 +354,59 @@ fn inset_polygon(poly: &[Point2], offset: f64) -> Vec<Point2> {
     }
 }
 
+/// Expand an obstacle hole polygon outward by `offset` meters so surround laps
+/// trace cleanly around tree rings and no-go islands without shrinking into them.
+fn expand_hole_polygon(hole_ccw: &[Point2], offset: f64) -> Vec<Point2> {
+    let ccw = normalize_ccw(hole_ccw);
+    let n = ccw.len();
+    if n < 3 || offset <= 1e-6 {
+        return Vec::new();
+    }
+    let orig_area = polygon_area(&ccw);
+    if !orig_area.is_finite() || orig_area <= 1e-6 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = ccw[(i + n - 1) % n];
+        let curr = ccw[i];
+        let next = ccw[(i + 1) % n];
+        let v1 = [curr[0] - prev[0], curr[1] - prev[1]];
+        let v2 = [next[0] - curr[0], next[1] - curr[1]];
+        let l1 = (v1[0] * v1[0] + v1[1] * v1[1]).sqrt();
+        let l2 = (v2[0] * v2[0] + v2[1] * v2[1]).sqrt();
+        if l1 < 1e-8 || l2 < 1e-8 {
+            continue;
+        }
+        // Outward right normals for CCW hole polygon.
+        let n1 = [v1[1] / l1, -v1[0] / l1];
+        let n2 = [v2[1] / l2, -v2[0] / l2];
+        let mut bx = n1[0] + n2[0];
+        let mut by = n1[1] + n2[1];
+        let bl = (bx * bx + by * by).sqrt();
+        let candidate = if bl < 1e-5 {
+            [curr[0] + n1[0] * offset, curr[1] + n1[1] * offset]
+        } else {
+            bx /= bl;
+            by /= bl;
+            let dot = (n1[0] * bx + n1[1] * by).clamp(0.45, 1.0);
+            let scale = (offset / dot).min(offset * 2.2);
+            [curr[0] + bx * scale, curr[1] + by * scale]
+        };
+        if candidate[0].is_finite()
+            && candidate[1].is_finite()
+            && !point_in_polygon(candidate, &ccw)
+        {
+            out.push(candidate);
+        }
+    }
+    if out.len() >= 3 && polygon_signed_area(&out) > orig_area {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
 /// Split a single horizontal rotated stripe interval against virtual wall segments.
 fn split_by_virtual_walls(
     start: Point2,
@@ -1036,6 +1089,47 @@ pub fn plan_coverage_with_edge_margins(
                 }
                 if closed.len() >= 3 {
                     border_paths.push(closed);
+                }
+            }
+        }
+    }
+
+    // Stock `forbiddenAreaCircleTimes = 3`: surround laps around inner obstacle islands.
+    let hole_laps = border_laps.min(3);
+    for hole in &ccw_holes {
+        for lap in 0..hole_laps {
+            let offset = (lap as f64 + 0.5) * spacing;
+            let ring = expand_hole_polygon(hole, offset);
+            if ring.len() >= 3 {
+                let safe_ring: Vec<Point2> = ring
+                    .into_iter()
+                    .filter(|&p| point_in_region(p, &ccw_outer, &ccw_holes))
+                    .collect();
+                if safe_ring.len() >= 3 {
+                    let mut closed = Vec::with_capacity(safe_ring.len() + 1);
+                    push_dedup(&mut closed, safe_ring[0]);
+                    for i in 1..=safe_ring.len() {
+                        let b = safe_ring[i % safe_ring.len()];
+                        let Some(a) = closed.last().copied() else {
+                            push_dedup(&mut closed, b);
+                            continue;
+                        };
+                        if let Some(ref rt) = router {
+                            if !rt.los_clear(a, b) {
+                                let (detour, dlen) = rt.route_safe(a, b);
+                                if dlen < 999.0 {
+                                    for p in detour.into_iter().skip(1) {
+                                        push_dedup(&mut closed, p);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        push_dedup(&mut closed, b);
+                    }
+                    if closed.len() >= 3 {
+                        border_paths.push(closed);
+                    }
                 }
             }
         }

@@ -33,6 +33,12 @@ pub struct SafetyInputs {
     pub tilt_exceeded: bool,
     pub estop_active: bool,
     pub obstacle: SafetyDirective,
+    #[serde(default)]
+    pub obstacle_sectors_m: [f32; 4],
+    #[serde(default)]
+    pub ir_sensor_pair: [u8; 2],
+    #[serde(default)]
+    pub charging: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +166,13 @@ pub struct AutonomousNavigator {
     total_mow_len_m: f64,
     last_cte_m: f64,
     charger_xy: Option<Point2>,
+    charger_yaw: Option<f64>,
+    dock_ir_seen: bool,
+    dock_ir_aligned_once: bool,
+    dock_creep_elapsed_s: f64,
+    dock_search_dir: f64,
+    dock_search_timer_s: f64,
+    turn_dir_override: Option<f64>,
     bumper_active_prev: bool,
     bumper_held_s: f64,
     front_bump_count: u32,
@@ -189,6 +202,13 @@ impl AutonomousNavigator {
             total_mow_len_m: 0.0,
             last_cte_m: 0.0,
             charger_xy: None,
+            charger_yaw: None,
+            dock_ir_seen: false,
+            dock_ir_aligned_once: false,
+            dock_creep_elapsed_s: 0.0,
+            dock_search_dir: 1.0,
+            dock_search_timer_s: 0.0,
+            turn_dir_override: None,
             bumper_active_prev: false,
             bumper_held_s: 0.0,
             front_bump_count: 0,
@@ -220,6 +240,15 @@ impl AutonomousNavigator {
         self.last_step_xy = None;
     }
 
+    fn reset_dock_ir_state(&mut self) {
+        self.dock_ir_seen = false;
+        self.dock_ir_aligned_once = false;
+        self.dock_creep_elapsed_s = 0.0;
+        self.dock_search_dir = 1.0;
+        self.dock_search_timer_s = 0.0;
+        self.turn_dir_override = None;
+    }
+
     pub fn config(&self) -> &NavigatorConfig {
         &self.config
     }
@@ -247,7 +276,9 @@ impl AutonomousNavigator {
         self.finished = false;
         self.last_cte_m = 0.0;
         self.reset_bumper_state();
+        self.reset_dock_ir_state();
         self.charger_xy = charger.map(|c| [c.x, c.y]);
+        self.charger_yaw = charger.map(|c| c.yaw);
 
         // Select only ConnectRoad(s) targeting plan.zone_id when specified.
         let selected_roads: Vec<&ConnectRoad> = match plan.zone_id {
@@ -371,7 +402,9 @@ impl AutonomousNavigator {
         self.finished = false;
         self.last_cte_m = 0.0;
         self.reset_bumper_state();
+        self.reset_dock_ir_state();
         self.charger_xy = Some([charger.x, charger.y]);
+        self.charger_yaw = Some(charger.yaw);
 
         let (sy, cy) = charger.yaw.sin_cos();
         let approach = [
@@ -406,11 +439,13 @@ impl AutonomousNavigator {
                 if pts.len() < 2 {
                     continue;
                 }
-                if dist2(*pts.last().unwrap(), cur_xy) < dist2(pts[0], cur_xy) {
+                // Orient road toward the dock boarding point (`*last` nearest `approach`).
+                if dist2(pts[0], approach) < dist2(*pts.last().unwrap(), approach) {
                     pts.reverse();
                 }
-                // Only use roads whose entry point is closer to robot than the dock approach point.
-                if dist2(pts[0], cur_xy) < cur_to_approach {
+                if dist2(*pts.last().unwrap(), approach) <= 0.60
+                    && dist2(pts[0], cur_xy) < cur_to_approach + 0.35
+                {
                     transit_pts.extend(pts);
                 }
             }
@@ -467,6 +502,7 @@ impl AutonomousNavigator {
         self.finished = false;
         self.last_cte_m = 0.0;
         self.reset_bumper_state();
+        self.reset_dock_ir_state();
         if !matches!(self.phase, NavPhase::EmergencyLatched) {
             self.phase = NavPhase::Idle;
             self.pre_hold_phase = NavPhase::Idle;
@@ -710,6 +746,83 @@ impl AutonomousNavigator {
             return self.make_cmd(-backoff_v, 0.0, 0, self.last_cte_m, safety);
         }
 
+        // Native 50 Hz stock `CMotionDockIR` guidance during DockingCreep.
+        let in_dock_creep = matches!(
+            self.legs.get(self.leg_idx).map(|l| l.phase),
+            Some(NavPhase::DockingCreep)
+        );
+        if in_dock_creep {
+            if safety.charging {
+                self.finished = true;
+                self.phase = NavPhase::Idle;
+                self.last_cte_m = 0.0;
+                self.reset_bumper_state();
+                self.reset_dock_ir_state();
+                return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
+            }
+            if safety.ir_sensor_pair != [0, 0] {
+                self.dock_ir_seen = true;
+            }
+            if self.dock_ir_seen {
+                self.phase = NavPhase::DockingCreep;
+                self.dock_creep_elapsed_s += dt;
+                if self.dock_creep_elapsed_s >= 40.0 {
+                    self.finished = true;
+                    self.phase = NavPhase::Idle;
+                    self.reset_dock_ir_state();
+                    return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
+                }
+                let dock_yaw = self.charger_yaw.unwrap_or(pose.yaw);
+                let yaw_err = normalize_angle(dock_yaw - pose.yaw);
+                if !self.dock_ir_aligned_once {
+                    if yaw_err.abs() > 14.0_f64.to_radians() {
+                        let w = (1.1 * yaw_err).clamp(-0.30, 0.30);
+                        return self.make_cmd(0.0, w, 0, self.last_cte_m, safety);
+                    }
+                    self.dock_ir_aligned_once = true;
+                }
+                let dist_to_charger = self
+                    .charger_xy
+                    .map_or(f64::INFINITY, |ch| dist2(pos, ch));
+                let ir = safety.ir_sensor_pair;
+                let (v, w) = match ir {
+                    [6, 6] | [2, 6] | [4, 2] => {
+                        self.dock_search_timer_s = 0.0;
+                        (-0.10, 0.0)
+                    }
+                    [4, 6] | [6, 2] if dist_to_charger <= 0.24 => {
+                        self.dock_search_timer_s = 0.0;
+                        (-0.10, 0.0)
+                    }
+                    [0, 8] | [0, 12] | [0, 4] | [4, 0] | [12, 0] | [8, 0] => {
+                        self.dock_search_timer_s = 0.0;
+                        (-0.04, 0.18)
+                    }
+                    [4, 6] | [0, 6] | [12, 6] | [8, 6] | [4, 4] | [12, 4] => {
+                        self.dock_search_timer_s = 0.0;
+                        (-0.07, 0.15)
+                    }
+                    [6, 0] | [2, 0] | [0, 2] | [3, 0] | [1, 0] => {
+                        self.dock_search_timer_s = 0.0;
+                        (-0.04, -0.18)
+                    }
+                    [6, 4] | [6, 2] | [2, 2] | [3, 2] | [2, 3] | [1, 1] => {
+                        self.dock_search_timer_s = 0.0;
+                        (-0.07, -0.15)
+                    }
+                    _ => {
+                        self.dock_search_timer_s += dt;
+                        if self.dock_search_timer_s >= 2.2 {
+                            self.dock_search_timer_s = 0.0;
+                            self.dock_search_dir = -self.dock_search_dir;
+                        }
+                        (-0.05, 0.14 * self.dock_search_dir)
+                    }
+                };
+                return self.make_cmd(v, w, 0, self.last_cte_m, safety);
+            }
+        }
+
         // Obstacle shield hold / auto-resume.
         if safety.obstacle.emergency_stop {
             if !matches!(self.phase, NavPhase::ObstacleHold) {
@@ -727,10 +840,12 @@ impl AutonomousNavigator {
 
         // Advance past completed legs.
         while self.leg_idx < self.legs.len() {
-            let tol = if matches!(self.legs[self.leg_idx].phase, NavPhase::DockingCreep) {
-                self.config.dock_arrival_tolerance_m
-            } else {
-                self.config.waypoint_tolerance_m
+            let tol = match self.legs[self.leg_idx].phase {
+                NavPhase::DockingCreep => self.config.dock_arrival_tolerance_m,
+                NavPhase::Undocking | NavPhase::TransitingChannel | NavPhase::ReturningToDock => {
+                    self.config.waypoint_tolerance_m.max(0.14)
+                }
+                _ => self.config.waypoint_tolerance_m,
             };
             let leg = &mut self.legs[self.leg_idx];
             advance_segments(leg, pos, tol);
@@ -793,9 +908,23 @@ impl AutonomousNavigator {
         if self.turning_in_place {
             if heading_err.abs() <= exit_turn {
                 self.turning_in_place = false;
+                self.turn_dir_override = None;
+            } else if heading_err.abs() <= 45.0_f64.to_radians() {
+                self.turn_dir_override = None;
             }
         } else if heading_err.abs() > enter_turn {
             self.turning_in_place = true;
+            if heading_err.abs() > 125.0_f64.to_radians() {
+                let left_c = safety.obstacle_sectors_m[1];
+                let right_c = safety.obstacle_sectors_m[2];
+                if left_c.is_finite()
+                    && right_c.is_finite()
+                    && (left_c > 0.0 || right_c > 0.0)
+                    && (left_c - right_c).abs() > 0.25
+                {
+                    self.turn_dir_override = Some(if left_c > right_c { 1.0 } else { -1.0 });
+                }
+            }
         }
 
         let (linear_vel, angular_vel, phase) = if self.turning_in_place {
@@ -804,8 +933,14 @@ impl AutonomousNavigator {
             } else {
                 leg.phase
             };
-            let w = (self.config.heading_gain * heading_err)
-                .clamp(-self.config.max_angular_vel_radps, self.config.max_angular_vel_radps);
+            let turn_err = match self.turn_dir_override {
+                Some(dir) if dir * heading_err < 0.0 => {
+                    heading_err + dir * std::f64::consts::TAU
+                }
+                _ => heading_err,
+            };
+            let turn_rate_cap = self.config.max_angular_vel_radps.min(0.42);
+            let w = (self.config.heading_gain * turn_err).clamp(-turn_rate_cap, turn_rate_cap);
             (0.0, w, phase)
         } else {
             let speed_scale = safety.obstacle.speed_scale.clamp(0.0, 1.0);
@@ -1276,5 +1411,94 @@ mod tests {
             }
         }
         assert_eq!(nav2.phase(), NavPhase::EmergencyLatched);
+    }
+
+    #[test]
+    fn cmotion_dock_ir_guides_offset_approach_to_charging_contact() {
+        let mut nav = AutonomousNavigator::default();
+        let charger = ChargerPose {
+            x: 0.0,
+            y: 0.0,
+            yaw: 0.0,
+            ..ChargerPose::default()
+        };
+        let road = ConnectRoad {
+            id_pair1: 0,
+            id_pair2: 1,
+            is_iso_lawn: false,
+            origin_points: vec![],
+            points: vec![1.31, -0.01, 1.45, -0.05],
+            road_hash: 7,
+            extra: Default::default(),
+        };
+        nav.start_return_to_dock(
+            Pose3D::from_xyz_rpy(2.4, 0.5, 0.0, 0.0, 0.0, 0.0),
+            &charger,
+            &[road],
+        );
+        let transit_last = *nav.legs[0].points.last().unwrap();
+        assert!(
+            dist2(transit_last, [1.3, 0.0]) < 0.05,
+            "return road should be oriented toward dock approach, got {:?}",
+            transit_last
+        );
+
+        // Start directly inside DockingCreep with EKF offset +0.35 m North and active IR codes.
+        nav.start_return_to_dock(
+            Pose3D::from_xyz_rpy(0.8, 0.15, 0.0, 0.0, 0.0, 0.0),
+            &charger,
+            &[],
+        );
+        assert_eq!(nav.phase(), NavPhase::DockingCreep);
+        let offset_pose = Pose3D::from_xyz_rpy(0.05, 0.35, 0.0, 0.0, 0.0, 0.0);
+        let c1 = nav.step(
+            0.05,
+            offset_pose,
+            SafetyInputs {
+                ir_sensor_pair: [0, 8],
+                obstacle: SafetyDirective {
+                    emergency_stop: true,
+                    ..SafetyDirective::default()
+                },
+                ..SafetyInputs::default()
+            },
+        );
+        assert!(c1.linear_vel_mps < 0.0);
+        assert!(c1.angular_vel_radps > 0.0);
+        assert_eq!(c1.blade_rpm_cmd, 0);
+
+        let c2 = nav.step(
+            0.05,
+            offset_pose,
+            SafetyInputs {
+                ir_sensor_pair: [4, 6],
+                ..SafetyInputs::default()
+            },
+        );
+        assert!(c2.angular_vel_radps > 0.0);
+
+        let c3 = nav.step(
+            0.05,
+            offset_pose,
+            SafetyInputs {
+                ir_sensor_pair: [6, 6],
+                ..SafetyInputs::default()
+            },
+        );
+        assert!((c3.linear_vel_mps - (-0.10)).abs() < 1e-6);
+        assert_eq!(c3.angular_vel_radps, 0.0);
+
+        let c4 = nav.step(
+            0.05,
+            offset_pose,
+            SafetyInputs {
+                ir_sensor_pair: [4, 2],
+                charging: true,
+                ..SafetyInputs::default()
+            },
+        );
+        assert!(nav.is_finished());
+        assert_eq!(c4.phase, NavPhase::Idle);
+        assert_eq!(c4.linear_vel_mps, 0.0);
     }
 }

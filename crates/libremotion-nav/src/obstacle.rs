@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_4;
+
+fn default_voxel_leaf_size_m() -> f64 {
+    0.12
+}
+
+fn default_min_points_per_voxel() -> u16 {
+    1
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sector {
@@ -48,6 +57,50 @@ pub struct PassThroughCell {
     pub expires_at_s: f64,
 }
 
+impl PassThroughCell {
+    /// Stock `boarding_zone_polygon_ori_` / `clear boarding point nearby obstacles` mask.
+    /// Suppresses low overhanging dock foliage (<= 0.65 m) while preserving tall obstacles,
+    /// bumper, lift, tilt, and e-stop safety interlocks.
+    pub fn dock_boarding_zone(
+        charger_x: f64,
+        charger_y: f64,
+        charger_yaw: f64,
+        undock_dist_m: f64,
+        road_entry: Option<[f64; 2]>,
+        expires_at_s: f64,
+    ) -> Vec<Self> {
+        let (sy, cy) = charger_yaw.sin_cos();
+        let mut cells = vec![
+            Self {
+                cx: charger_x + 0.65 * cy,
+                cy: charger_y + 0.65 * sy,
+                radius_m: 0.85,
+                max_clear_height_m: 0.65,
+                expires_at_s,
+            },
+            Self {
+                cx: charger_x + undock_dist_m * cy,
+                cy: charger_y + undock_dist_m * sy,
+                radius_m: 0.60,
+                max_clear_height_m: 0.65,
+                expires_at_s,
+            },
+        ];
+        if let Some([rx, ry]) = road_entry {
+            if (rx - charger_x).hypot(ry - charger_y) <= 2.2 {
+                cells.push(Self {
+                    cx: rx,
+                    cy: ry,
+                    radius_m: 0.55,
+                    max_clear_height_m: 0.65,
+                    expires_at_s,
+                });
+            }
+        }
+        cells
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DynamicAvoidZone {
     pub cx: f64,
@@ -73,6 +126,12 @@ pub struct ObstacleShieldConfig {
     pub rear_stop_distance_m: f64,
     pub rear_slow_distance_m: f64,
     pub max_eval_range_m: f64,
+    /// Voxel leaf size for single-blade grass/leaf suppression (`lidar_motion_proto.yaml`: 0.12 m).
+    #[serde(default = "default_voxel_leaf_size_m")]
+    pub voxel_leaf_size_m: f64,
+    /// Minimum points in voxel + 6 face-neighbors (`>= 2` on real hardware suppresses isolated blades).
+    #[serde(default = "default_min_points_per_voxel")]
+    pub min_points_per_voxel: u16,
 }
 
 impl Default for ObstacleShieldConfig {
@@ -91,6 +150,8 @@ impl Default for ObstacleShieldConfig {
             rear_stop_distance_m: 0.30,
             rear_slow_distance_m: 0.60,
             max_eval_range_m: 5.0,
+            voxel_leaf_size_m: default_voxel_leaf_size_m(),
+            min_points_per_voxel: default_min_points_per_voxel(),
         }
     }
 }
@@ -136,12 +197,79 @@ impl ObstacleShield {
             && z <= cfg.ground_z_m + cfg.robot_height_m + 0.20
     }
 
+    #[inline]
+    fn voxel_key(&self, p: [f32; 3]) -> (i32, i32, i32) {
+        let inv = 1.0 / self.config.voxel_leaf_size_m;
+        (
+            (p[0] as f64 * inv).floor() as i32,
+            (p[1] as f64 * inv).floor() as i32,
+            (p[2] as f64 * inv).floor() as i32,
+        )
+    }
+
+    fn build_dense_voxels(&self, body_scan: &[[f32; 3]]) -> Option<HashMap<(i32, i32, i32), u16>> {
+        let cfg = &self.config;
+        if cfg.min_points_per_voxel <= 1 || cfg.voxel_leaf_size_m <= 0.01 {
+            return None;
+        }
+        let max_r = cfg.max_eval_range_m + 1.0;
+        let max_r_sq = max_r * max_r;
+        let mut counts: HashMap<(i32, i32, i32), u16> = HashMap::new();
+        for &p in body_scan {
+            let x = p[0] as f64;
+            let y = p[1] as f64;
+            let z = p[2] as f64;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                continue;
+            }
+            if (z - cfg.ground_z_m).abs() < cfg.ground_band_m || z < cfg.ground_z_m - cfg.ground_band_m
+            {
+                continue;
+            }
+            if z > cfg.ground_z_m + cfg.max_height_m {
+                continue;
+            }
+            let xr = x - cfg.robot_center_x_m;
+            if self.is_self_body(xr, y, z) || (xr * xr + y * y) > max_r_sq {
+                continue;
+            }
+            let k = self.voxel_key(p);
+            let entry = counts.entry(k).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        Some(counts)
+    }
+
+    #[inline]
+    fn voxel_is_dense(&self, counts: &HashMap<(i32, i32, i32), u16>, p: [f32; 3]) -> bool {
+        let (ix, iy, iz) = self.voxel_key(p);
+        let mut sum = 0u32;
+        for (dx, dy, dz) in [
+            (0, 0, 0),
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ] {
+            if let Some(&c) = counts.get(&(ix + dx, iy + dy, iz + dz)) {
+                sum += c as u32;
+                if sum >= self.config.min_points_per_voxel as u32 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Compute nearest obstacle distance (meters from the robot footprint edge)
     /// for `[Front, Left, Right, Rear]`.
     pub fn nearest_by_sector(&self, body_scan: &[[f32; 3]]) -> [f32; 4] {
         let cfg = &self.config;
         let half_len = cfg.robot_length_m * 0.5;
         let half_width = cfg.robot_width_m * 0.5;
+        let dense = self.build_dense_voxels(body_scan);
         let mut nearest = [f64::INFINITY; 4];
 
         for &p in body_scan {
@@ -163,6 +291,11 @@ impl ObstacleShield {
             let xr = x - cfg.robot_center_x_m;
             if self.is_self_body(xr, y, z) {
                 continue;
+            }
+            if let Some(ref counts) = dense {
+                if !self.voxel_is_dense(counts, p) {
+                    continue;
+                }
             }
 
             // Distance from robot footprint rectangle edge.
@@ -291,6 +424,7 @@ impl ObstacleShield {
         let half_width = cfg.robot_width_m * 0.5;
         let max_range = cfg.slow_distance_m + 0.25;
         let max_angle = std::f64::consts::FRAC_PI_3;
+        let dense = self.build_dense_voxels(body_scan);
 
         let mut candidates: Vec<([f32; 3], f64)> = Vec::new();
         let mut seed_idx: Option<usize> = None;
@@ -309,6 +443,11 @@ impl ObstacleShield {
             let xr = x - cfg.robot_center_x_m;
             if self.is_self_body(xr, y, z) {
                 continue;
+            }
+            if let Some(ref counts) = dense {
+                if !self.voxel_is_dense(counts, p) {
+                    continue;
+                }
             }
             let angle = y.atan2(xr);
             if angle.abs() > max_angle {
@@ -416,6 +555,7 @@ impl ObstacleShield {
         let half_len = cfg.robot_length_m * 0.5;
         let half_width = cfg.robot_width_m * 0.5;
         let robot_half_extent = half_len.max(half_width);
+        let dense = self.build_dense_voxels(body_scan);
         let mut nearest = [f64::INFINITY; 4];
 
         for &p in body_scan {
@@ -435,6 +575,11 @@ impl ObstacleShield {
             let xr = x - cfg.robot_center_x_m;
             if self.is_self_body(xr, y, z) {
                 continue;
+            }
+            if let Some(ref counts) = dense {
+                if !self.voxel_is_dense(counts, p) {
+                    continue;
+                }
             }
 
             if !pass_cells.is_empty() {
@@ -671,5 +816,33 @@ mod tests {
         let d = shield.evaluate(&self_hits);
         assert!(!d.emergency_stop);
         assert!(d.nearest_obstacle_m.is_infinite());
+    }
+
+    #[test]
+    fn voxel_filter_suppresses_isolated_blade_and_preserves_seam_pair() {
+        let shield = ObstacleShield::new(ObstacleShieldConfig {
+            voxel_leaf_size_m: 0.12,
+            min_points_per_voxel: 2,
+            ..ObstacleShieldConfig::yuka_mini2()
+        });
+        let single_blade = [[0.455 + 0.20, 0.0, 0.20]];
+        let d_single = shield.evaluate(&single_blade);
+        assert!(!d_single.emergency_stop);
+        assert!(d_single.nearest_obstacle_m.is_infinite());
+
+        // Two hits straddling a 0.12 m voxel boundary (`0.719` vs `0.721`) still trigger stop.
+        let pair = [[0.719f32, 0.0, 0.22], [0.721, 0.0, 0.22]];
+        let d_pair = shield.evaluate(&pair);
+        assert!(d_pair.emergency_stop);
+        assert_eq!(d_pair.blocked_sector, Some(Sector::Front));
+
+        // Boarding zone masks foliage <= 0.65 m near dock and connect_road entry, keeps tall objects.
+        let cells = PassThroughCell::dock_boarding_zone(0.0, 0.0, 0.0, 1.30, Some([1.45, -0.05]), 50.0);
+        let low_foliage = [[0.72f32, 0.0, 0.30], [0.73, 0.01, 0.30]];
+        let d_clear = shield.evaluate_with_world_overrides(&low_foliage, (0.0, 0.0, 0.0), 10.0, &cells, &[]);
+        assert!(!d_clear.emergency_stop);
+        let tall_obs = [[0.72f32, 0.0, 0.85], [0.73, 0.01, 0.85]];
+        let d_tall = shield.evaluate_with_world_overrides(&tall_obs, (0.0, 0.0, 0.0), 10.0, &cells, &[]);
+        assert!(d_tall.emergency_stop);
     }
 }

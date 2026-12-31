@@ -93,6 +93,8 @@ impl MowerModelProfile {
             robot_width_m: self.robot_width_m,
             robot_height_m: self.robot_height_m,
             robot_center_x_m: self.rotation_center_offset_m,
+            voxel_leaf_size_m: 0.12,
+            min_points_per_voxel: 2,
             ..ObstacleShieldConfig::default()
         }
     }

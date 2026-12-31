@@ -385,6 +385,9 @@ pub struct NdtAlignmentResult {
     pub iterations: usize,
     pub converged: bool,
     pub info_diag: [f64; 6],
+    /// Off-diagonal translational Hessian terms `[H_xy, H_xz, H_yz]` for anisotropic corridor gating.
+    #[serde(default)]
+    pub info_offdiag: [f64; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -432,11 +435,11 @@ impl MultiResNdtMap {
     ) -> NdtAlignmentResult {
         let opts = NdtAlignOptions {
             max_grid_resolution_m: Some(1.25),
-            max_iterations_per_level: 12,
-            max_step_translation_m: 0.15,
-            max_step_rotation_rad: 0.08,
-            max_translation_drift_m: Some(0.22),
-            max_z_drift_m: Some(0.08),
+            max_iterations_per_level: 10,
+            max_step_translation_m: 0.08,
+            max_step_rotation_rad: 0.06,
+            max_translation_drift_m: Some(0.10),
+            max_z_drift_m: Some(0.05),
             ..NdtAlignOptions::default()
         };
         self.align_scan_with_options(body_scan, initial_guess, &opts)
@@ -503,6 +506,7 @@ impl MultiResNdtMap {
                 iterations: 0,
                 converged: false,
                 info_diag: [0.0; 6],
+                info_offdiag: [0.0; 3],
             };
         }
 
@@ -512,6 +516,7 @@ impl MultiResNdtMap {
         let mut report_score = 0.0;
         let mut report_corr = 0.0f32;
         let mut report_info = [0.0; 6];
+        let mut report_info_offdiag = [0.0; 3];
         let mut any_level_converged = false;
         let mut last_level_converged = false;
         let mut had_dense_level = false;
@@ -688,6 +693,7 @@ impl MultiResNdtMap {
                 report_score = eval.score;
                 report_corr = eval.correspondence_ratio;
                 report_info = eval.info_diag;
+                report_info_offdiag = eval.info_offdiag;
                 if eval.correspondence_ratio >= opts.min_correspondence_ratio {
                     had_dense_level = true;
                 }
@@ -705,6 +711,7 @@ impl MultiResNdtMap {
             iterations: total_iters,
             converged,
             info_diag: report_info,
+            info_offdiag: report_info_offdiag,
         }
     }
 }
@@ -716,6 +723,7 @@ struct NdtEval {
     gradient: [f64; 6],
     hessian: [[f64; 6]; 6],
     info_diag: [f64; 6],
+    info_offdiag: [f64; 3],
 }
 
 const NEIGHBORS_7: [(i32, i32, i32); 7] = [
@@ -944,6 +952,7 @@ fn evaluate_ndt(
     let info_diag = [
         hess[0][0], hess[1][1], hess[2][2], hess[3][3], hess[4][4], hess[5][5],
     ];
+    let info_offdiag = [hess[0][1], hess[0][2], hess[1][2]];
     NdtEval {
         score: total_score / n,
         correspondence_ratio: (matched as f64 / n) as f32,
@@ -951,6 +960,7 @@ fn evaluate_ndt(
         gradient: grad,
         hessian: hess,
         info_diag,
+        info_offdiag,
     }
 }
 

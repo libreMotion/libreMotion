@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 
 const GRAVITY_MPS2: f64 = 9.80665;
 
+fn default_corridor_anisotropy() -> f64 {
+    12.0
+}
+
+fn default_degenerate_std_m() -> f64 {
+    2.50
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EkfConfig {
     pub pos_process_std_per_sqrt_s: f64,
@@ -17,6 +25,12 @@ pub struct EkfConfig {
     pub ndt_ang_std_floor_rad: f64,
     pub ndt_pos_std_ceil_m: f64,
     pub ndt_ang_std_ceil_rad: f64,
+    /// Eigenvalue ratio threshold matching stock `translation_anisotropy` (`7.0..16.0`).
+    #[serde(default = "default_corridor_anisotropy")]
+    pub ndt_corridor_anisotropy: f64,
+    /// Upper cap on measurement std along a degenerate corridor axis.
+    #[serde(default = "default_degenerate_std_m")]
+    pub ndt_degenerate_pos_std_m: f64,
 }
 
 impl Default for EkfConfig {
@@ -34,6 +48,8 @@ impl Default for EkfConfig {
             ndt_ang_std_floor_rad: 0.010,
             ndt_pos_std_ceil_m: 0.50,
             ndt_ang_std_ceil_rad: 0.25,
+            ndt_corridor_anisotropy: default_corridor_anisotropy(),
+            ndt_degenerate_pos_std_m: default_degenerate_std_m(),
         }
     }
 }
@@ -47,6 +63,7 @@ pub struct EkfPoseEstimator {
     config: EkfConfig,
     /// Counts down after each IMU sample so wheel odometry does not double-integrate yaw.
     imu_fresh_timer_s: f64,
+    last_imu_wz: f64,
 }
 
 impl EkfPoseEstimator {
@@ -76,6 +93,7 @@ impl EkfPoseEstimator {
             cov,
             config,
             imu_fresh_timer_s: 0.0,
+            last_imu_wz: 0.0,
         }
     }
 
@@ -159,6 +177,7 @@ impl EkfPoseEstimator {
 
         self.propagate_cov(&f, &q);
         self.imu_fresh_timer_s = 0.05;
+        self.last_imu_wz = wz;
 
         // Accelerometer gravity aiding for roll and pitch when near static 1g.
         if ax.is_finite() && ay.is_finite() && az.is_finite() {
@@ -196,6 +215,7 @@ impl EkfPoseEstimator {
             return;
         }
         self.imu_fresh_timer_s = 0.05;
+        self.last_imu_wz = 0.0;
 
         // Scalar Kalman update for gyro_z_bias (state[6]) toward resting gz measurement.
         let r_gz = self.config.gyro_std_radps * self.config.gyro_std_radps;
@@ -276,8 +296,12 @@ impl EkfPoseEstimator {
         f[1][5] = ds * cp * cy;
         f[2][4] = -ds * cp;
 
-        let pos_q = (self.config.pos_process_std_per_sqrt_s.powi(2)) * dt
+        let mut pos_q = (self.config.pos_process_std_per_sqrt_s.powi(2)) * dt
             + (self.config.vel_slip_std_ratio * ds).powi(2);
+        // Stock `odom_slip_ratio_threshold`: inflate position process noise when wheel yaw rate diverges from IMU.
+        if self.imu_fresh_timer_s > 0.0 && (angular_vel_radps - self.last_imu_wz).abs() > 0.35 {
+            pos_q *= 4.0;
+        }
         let mut q = [0.0f64; 7];
         q[0] = pos_q;
         q[1] = pos_q;
@@ -315,19 +339,77 @@ impl EkfPoseEstimator {
             y[i] = normalize_angle(z[i] - self.state[i]);
         }
 
-        // Derive measurement variance from NDT information diagonal with safe floors/ceilings.
+        // Derive anisotropic planar XY measurement covariance from 2x2 Hessian eigendecomposition
+        // (matching stock `DegeneracyImpl` / `translation_anisotropy` along parallel hedge corridors).
         let corr_scale = (1.0 / (ndt.correspondence_ratio as f64).max(0.25)).min(3.0);
-        let mut r_diag = [0.0f64; 6];
-        for i in 0..3 {
-            let info = ndt.info_diag[i];
-            let std = if info.is_finite() && info > 1.0 {
-                (1.0 / info.sqrt()) * 1.1 * corr_scale
+        let h00 = if ndt.info_diag[0].is_finite() {
+            ndt.info_diag[0].max(0.0)
+        } else {
+            0.0
+        };
+        let h11 = if ndt.info_diag[1].is_finite() {
+            ndt.info_diag[1].max(0.0)
+        } else {
+            0.0
+        };
+        let h01 = if ndt.info_offdiag[0].is_finite() {
+            ndt.info_offdiag[0]
+        } else {
+            0.0
+        };
+        let trace = h00 + h11;
+        let diff = h00 - h11;
+        let disc = (diff * diff + 4.0 * h01 * h01).sqrt();
+        let lam_max = (0.5 * (trace + disc)).max(0.0);
+        let lam_min = (0.5 * (trace - disc)).max(0.0);
+        let theta = 0.5 * (2.0 * h01).atan2(diff);
+        let (st, ct) = theta.sin_cos();
+
+        let std_max = if lam_max > 1.0 {
+            (1.0 / lam_max.sqrt()) * 1.1 * corr_scale
+        } else {
+            0.08 * corr_scale
+        }
+        .clamp(self.config.ndt_pos_std_floor_m, self.config.ndt_pos_std_ceil_m);
+        let std_min = if lam_max > 1.0 {
+            let base = if lam_min > 1.0 {
+                (1.0 / lam_min.sqrt()) * 1.1 * corr_scale
             } else {
-                0.08 * corr_scale
+                self.config.ndt_pos_std_ceil_m
             }
             .clamp(self.config.ndt_pos_std_floor_m, self.config.ndt_pos_std_ceil_m);
-            r_diag[i] = std * std;
+            let ratio = if lam_min > 1e-6 {
+                lam_max / lam_min
+            } else {
+                1e6
+            };
+            let aniso = self.config.ndt_corridor_anisotropy.max(1.0);
+            if ratio > aniso {
+                (base * (ratio / aniso).sqrt()).clamp(base, self.config.ndt_degenerate_pos_std_m)
+            } else {
+                base
+            }
+        } else {
+            (0.08 * corr_scale)
+                .clamp(self.config.ndt_pos_std_floor_m, self.config.ndt_pos_std_ceil_m)
+        };
+        let var_max = std_max * std_max;
+        let var_min = std_min * std_min;
+        let r_xx = var_max * ct * ct + var_min * st * st;
+        let r_yy = var_max * st * st + var_min * ct * ct;
+        let r_xy = (var_max - var_min) * ct * st;
+
+        let mut r_diag = [0.0f64; 6];
+        r_diag[0] = r_xx;
+        r_diag[1] = r_yy;
+        let info_z = ndt.info_diag[2];
+        let std_z = if info_z.is_finite() && info_z > 1.0 {
+            (1.0 / info_z.sqrt()) * 1.1 * corr_scale
+        } else {
+            0.08 * corr_scale
         }
+        .clamp(self.config.ndt_pos_std_floor_m, self.config.ndt_pos_std_ceil_m);
+        r_diag[2] = std_z * std_z;
         for i in 3..6 {
             let info = ndt.info_diag[i];
             let std = if info.is_finite() && info > 1.0 {
@@ -343,7 +425,7 @@ impl EkfPoseEstimator {
         r_diag[3] = r_diag[3].max(0.0036);
         r_diag[4] = r_diag[4].max(0.0036);
 
-        // H = [I_6 | 0], so S = P[0..6, 0..6] + R.
+        // H = [I_6 | 0], so S = P[0..6, 0..6] + R (including anisotropic XY cross-term r_xy).
         let mut s = [[0.0f64; 6]; 6];
         for r in 0..6 {
             for c in 0..6 {
@@ -351,6 +433,8 @@ impl EkfPoseEstimator {
             }
             s[r][r] += r_diag[r];
         }
+        s[0][1] += r_xy;
+        s[1][0] += r_xy;
 
         let Some(s_inv) = invert_matrix(&s) else {
             return false;
@@ -420,11 +504,69 @@ impl EkfPoseEstimator {
                 for m in 0..6 {
                     sum += k[r][m] * r_diag[m] * k[c][m];
                 }
+                sum += k[r][0] * r_xy * k[c][1] + k[r][1] * r_xy * k[c][0];
                 new_cov[r][c] = sum;
             }
         }
         symmetrize_cov(&mut new_cov);
         self.cov = new_cov;
+        true
+    }
+
+    /// Lateral centerline update when the mower sees the centered dock IR beam `[6, 6]`.
+    pub fn update_dock_ir_centerline(
+        &mut self,
+        dock_x: f64,
+        dock_y: f64,
+        dock_yaw: f64,
+        std_m: f64,
+    ) -> bool {
+        if !dock_x.is_finite()
+            || !dock_y.is_finite()
+            || !dock_yaw.is_finite()
+            || !std_m.is_finite()
+        {
+            return false;
+        }
+        let (sy, cy) = dock_yaw.sin_cos();
+        let fwd = (self.state[0] - dock_x) * cy + (self.state[1] - dock_y) * sy;
+        let dyaw = normalize_angle(self.state[5] - dock_yaw).abs();
+        if !(0.10..=2.80).contains(&fwd) || dyaw > 22.0_f64.to_radians() {
+            return false;
+        }
+        let nx = -sy;
+        let ny = cy;
+        let lat = (self.state[0] - dock_x) * nx + (self.state[1] - dock_y) * ny;
+        if lat.abs() > 0.85 {
+            return false;
+        }
+        let r = std_m.max(0.05).powi(2);
+        let mut hp = [0.0f64; 7];
+        for i in 0..7 {
+            hp[i] = nx * self.cov[0][i] + ny * self.cov[1][i];
+        }
+        let s = nx * hp[0] + ny * hp[1] + r;
+        if !s.is_finite() || s <= 1e-12 {
+            return false;
+        }
+        let innov = -lat;
+        let mut k = [0.0f64; 7];
+        for r_idx in 0..7 {
+            k[r_idx] = (self.cov[r_idx][0] * nx + self.cov[r_idx][1] * ny) / s;
+        }
+        for r_idx in 0..7 {
+            self.state[r_idx] += k[r_idx] * innov;
+        }
+        self.state[3] = normalize_angle(self.state[3]);
+        self.state[4] = normalize_angle(self.state[4]);
+        self.state[5] = normalize_angle(self.state[5]);
+        let old = self.cov;
+        for r_idx in 0..7 {
+            for c_idx in 0..7 {
+                self.cov[r_idx][c_idx] = old[r_idx][c_idx] - k[r_idx] * hp[c_idx];
+            }
+        }
+        symmetrize_cov(&mut self.cov);
         true
     }
 
@@ -548,6 +690,7 @@ mod tests {
                     iterations: 4,
                     converged: true,
                     info_diag: [800.0, 800.0, 600.0, 400.0, 400.0, 1200.0],
+                    info_offdiag: [0.0; 3],
                 };
                 assert!(ekf.update_ndt(&meas));
             }
@@ -581,6 +724,7 @@ mod tests {
             iterations: 10,
             converged: true,
             info_diag: [500.0; 6],
+            info_offdiag: [0.0; 3],
         };
         assert!(!ekf.update_ndt(&bad));
         assert!(ekf.pose().x.abs() < 1e-9);
@@ -625,6 +769,7 @@ mod tests {
                     iterations: 4,
                     converged: true,
                     info_diag: [800.0, 800.0, 600.0, 400.0, 400.0, 1200.0],
+                    info_offdiag: [0.0; 3],
                 };
                 assert!(
                     ekf.update_ndt(&meas),
@@ -633,5 +778,29 @@ mod tests {
             }
         }
         assert!(ekf.confidence() > 0.75, "conf={}", ekf.confidence());
+    }
+
+    #[test]
+    fn anisotropic_corridor_ndt_locks_cross_track_without_pulling_along_corridor() {
+        let mut ekf = EkfPoseEstimator::new(Pose3D::from_xyz_rpy(2.20, 0.0, 0.0, 0.0, 0.0, 0.0));
+        // Parallel N-S hedge: strong X constraint (800), nearly blind Y constraint (4).
+        let corridor = NdtAlignmentResult {
+            pose: Pose3D::from_xyz_rpy(2.05, 0.65, 0.0, 0.0, 0.0, 0.0),
+            score: 1.4,
+            correspondence_ratio: 0.85,
+            iterations: 4,
+            converged: true,
+            info_diag: [800.0, 4.0, 400.0, 300.0, 300.0, 1000.0],
+            info_offdiag: [0.0; 3],
+        };
+        assert!(ekf.update_ndt(&corridor));
+        let p = ekf.pose();
+        assert!((p.x - 2.05).abs() < 0.03, "x should snap toward 2.05, got {}", p.x);
+        assert!(p.y.abs() < 0.02, "y must resist corridor drift, got {}", p.y);
+
+        // Centered `[6, 6]` dock IR beam pulls lateral Y error back toward dock centerline.
+        let mut ir_ekf = EkfPoseEstimator::new(Pose3D::from_xyz_rpy(1.80, 0.35, 0.0, 0.0, 0.0, 0.0));
+        assert!(ir_ekf.update_dock_ir_centerline(0.0, 0.0, 0.0, 0.14));
+        assert!(ir_ekf.pose().y < 0.20, "expected IR centerline pull, got {}", ir_ekf.pose().y);
     }
 }

@@ -235,6 +235,7 @@ impl SimulationBackend {
             tilt_exceeded: false,
             estop_active: false,
             obstacle: self.shield.evaluate(&[]),
+            ..SafetyInputs::default()
         }
     }
 

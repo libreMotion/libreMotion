@@ -531,9 +531,9 @@ impl NativeHardwareBackend {
         };
         let guess = self.ekf.pose();
         let opts = NdtAlignOptions {
-            max_translation_drift_m: Some(0.35),
-            max_grid_resolution_m: Some(2.05),
-            max_z_drift_m: Some(0.10),
+            max_translation_drift_m: Some(0.15),
+            max_grid_resolution_m: Some(1.25),
+            max_z_drift_m: Some(0.08),
             ..NdtAlignOptions::default()
         };
         let mut best: Option<libremotion_nav::NdtAlignmentResult> = None;
@@ -554,7 +554,7 @@ impl NativeHardwareBackend {
                 .abs();
             if res.converged
                 && res.correspondence_ratio >= 0.35
-                && drift <= 0.40
+                && drift <= 0.18
                 && dyaw <= 10.0_f64.to_radians()
                 && self.is_valid_garden_pose(res.pose.x, res.pose.y)
             {
@@ -565,7 +565,6 @@ impl NativeHardwareBackend {
             }
         }
         if let Some(winner) = best {
-            self.ekf.reset(winner.pose);
             let _ = self.ekf.update_ndt(&winner);
         }
     }
@@ -1069,6 +1068,13 @@ impl NativeHardwareBackend {
             }
             self.last_body_scan = body_scan;
         }
+        if self.last_chassis_state.charge_state == 0 && self.last_chassis_state.sensor_pair == [6, 6]
+        {
+            let ch = &self.shadow.garden().charger_pose.charge_pos_0;
+            let _ = self
+                .ekf
+                .update_dock_ir_centerline(ch.x, ch.y, ch.yaw, 0.14);
+        }
         self.sync_shadow_from_hw();
     }
 
@@ -1539,11 +1545,45 @@ impl HardwareBackend for NativeHardwareBackend {
                 || self
                     .manual_drive_cmd
                     .map_or(false, |(lin, _, _, _)| lin < -1e-4);
+            let use_boarding_zone = matches!(mode, MowerMode::Returning)
+                || matches!(
+                    self.navigator.phase(),
+                    NavPhase::Undocking | NavPhase::ReturningToDock | NavPhase::DockingCreep
+                );
+            let active_pass_cells: Vec<PassThroughCell> = if use_boarding_zone {
+                let ch = &self.shadow.garden().charger_pose.charge_pos_0;
+                let road_entry = self
+                    .shadow
+                    .garden()
+                    .connect_road
+                    .roads
+                    .first()
+                    .and_then(|r| {
+                        let pts = r.polyline();
+                        pts.into_iter().max_by(|a, b| {
+                            let da = (a[0] - ch.x).hypot(a[1] - ch.y);
+                            let db = (b[0] - ch.x).hypot(b[1] - ch.y);
+                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    });
+                let mut cells = self.pass_cells.clone();
+                cells.extend(PassThroughCell::dock_boarding_zone(
+                    ch.x,
+                    ch.y,
+                    ch.yaw,
+                    self.navigator.config().undock_distance_m,
+                    road_entry,
+                    now_s + 10.0,
+                ));
+                cells
+            } else {
+                self.pass_cells.clone()
+            };
             let obstacle = self.shield.evaluate_directional_with_world_overrides(
                 &self.last_body_scan,
                 (p.x, p.y, p.yaw),
                 now_s,
-                &self.pass_cells,
+                &active_pass_cells,
                 &self.avoid_zones,
                 is_reversing,
                 st.settings.reverse_safety_mode,
@@ -1567,6 +1607,9 @@ impl HardwareBackend for NativeHardwareBackend {
                     || self.last_chassis_state.lock_state.safe_key_missing()
                     || self.last_chassis_state.lock_state.safe_bracket_uninstalled(),
                 obstacle,
+                obstacle_sectors_m: self.last_obstacle_sectors_m,
+                ir_sensor_pair: self.last_chassis_state.sensor_pair,
+                charging: self.chassis_states_rx > 0 && self.last_chassis_state.charge_state != 0,
             };
             if matches!(mode, MowerMode::Mowing | MowerMode::Returning)
                 || self.manual_drive_cmd.is_some()

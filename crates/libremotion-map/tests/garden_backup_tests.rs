@@ -95,7 +95,8 @@ fn coverage_planner_clips_against_inner_boundaries_and_walls() {
     );
 
     assert!(plan.stripes.len() > 20, "expected many stripes, got {}", plan.stripes.len());
-    assert_eq!(plan.border_paths.len(), 2);
+    // 2 outer perimeter laps + 2 surround laps per inner obstacle island (5 islands = 12 rings).
+    assert_eq!(plan.border_paths.len(), 2 + holes.len() * 2);
     assert!(plan.total_length_m > 100.0);
     assert!(plan.estimated_minutes > 4.0);
 
