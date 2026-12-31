@@ -10,8 +10,8 @@ use crate::chassis::{
 };
 use crate::imu_icm42688::{ImuCalibration, ImuReading, DEFAULT_IMU_CALIB_PATH, DEFAULT_IMU_DEVICE};
 use crate::lidar_ak1::{
-    cmd_set_mode, Ak1Packet, Ak1ScanAssembler, Ak1StreamParser, DEFAULT_LIDAR_BAUD,
-    DEFAULT_LIDAR_PORT_PRIMARY, DEFAULT_LIDAR_PORT_SECONDARY,
+    cmd_set_mode, deskew_body_scan, Ak1Packet, Ak1ScanAssembler, Ak1StreamParser,
+    DEFAULT_LIDAR_BAUD, DEFAULT_LIDAR_PORT_PRIMARY, DEFAULT_LIDAR_PORT_SECONDARY,
 };
 use crate::lidar_calib::{LidarCalibration, Mat4};
 use crate::mcu_uart::{
@@ -26,14 +26,15 @@ use crate::mcu_uart::{
 use crate::models::{default_mower_model, MowerModelProfile};
 use crate::sim::SimulationBackend;
 use crate::types::{
-    HardwareError, MowerCommand, MowerMode, MowerState, ParamUpdate, Pose2D, TriageCaptureContext,
-    TriageDirective, TriageVerdictKind,
+    HardwareError, MowerCommand, MowerMode, MowerState, ParamUpdate, Pose2D, RainTactics,
+    TriageCaptureContext, TriageDirective, TriageVerdictKind,
 };
 use libremotion_map::{point_in_polygon, CoveragePlan, GardenMap, PlanOptions, Point2};
 use libremotion_nav::{
     relocalize_in_dock_ir_cone, relocalize_on_dock, relocalize_pinned_on_dock, AutonomousNavigator,
-    DynamicAvoidZone, EkfPoseEstimator, MultiResNdtMap, NavPhase, NdtAlignOptions, ObstacleCluster,
-    ObstacleShield, PassThroughCell, Pose3D, SafetyInputs, ScanContextDb,
+    DynamicAvoidZone, EkfPoseEstimator, MultiResNdtMap, NavPhase, NavigatorCheckpoint,
+    NdtAlignOptions, ObstacleCluster, ObstacleShield, PassThroughCell, Pose3D, SafetyInputs,
+    ScanContextDb,
 };
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -42,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_LIDAR_CALIB_PATH: &str = "/usr/factory/lidar_parameters.yaml";
 pub const DEFAULT_CAM_CALIB_PATH: &str = "/usr/factory/cam_parameters.yaml";
@@ -276,7 +277,12 @@ pub struct NativeHardwareBackend {
     diagnostic: String,
     cam0_device: PathBuf,
     front_hold_since: Option<Instant>,
+    last_local_bypass_at: Option<Instant>,
     last_triage_spot: Option<(Point2, Instant)>,
+    checkpoint_path: PathBuf,
+    active_checkpoint: Option<NavigatorCheckpoint>,
+    low_battery_elapsed_s: f64,
+    mow_started_at_unix: Option<u64>,
     pass_cells: Vec<PassThroughCell>,
     avoid_zones: Vec<DynamicAvoidZone>,
     live_trail: Vec<Point2>,
@@ -354,6 +360,10 @@ impl NativeHardwareBackend {
 
         let ch = &garden.charger_pose.charge_pos_0;
         let init_pose = Pose3D::from_xyz_rpy(ch.x, ch.y, 0.0, 0.0, 0.0, ch.yaw);
+        let checkpoint_path = garden.data_dir.join("interrupt_checkpoint.json");
+        let active_checkpoint = fs::read_to_string(&checkpoint_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<NavigatorCheckpoint>(&s).ok());
 
         let diagnostic = if missing.is_empty() {
             "native hardware attached".to_string()
@@ -426,7 +436,12 @@ impl NativeHardwareBackend {
             diagnostic,
             cam0_device: cfg.cam0_device,
             front_hold_since: None,
+            last_local_bypass_at: None,
             last_triage_spot: None,
+            checkpoint_path,
+            active_checkpoint,
+            low_battery_elapsed_s: 0.0,
+            mow_started_at_unix: None,
             pass_cells: Vec::new(),
             avoid_zones: Vec::new(),
             live_trail: Vec::new(),
@@ -490,12 +505,100 @@ impl NativeHardwareBackend {
         let (v_lin, v_ang) = self
             .current_wheel_vel()
             .unwrap_or((self.last_chassis_state.rc_lin, self.last_chassis_state.rc_ang));
-        !matches!(
+        let nav_active = matches!(
             self.shadow.get_state().mode,
             MowerMode::Mowing | MowerMode::Returning
-        ) && self.manual_drive_cmd.is_none()
+        ) && !matches!(self.last_nav_phase, NavPhase::ObstacleHold);
+        !nav_active
+            && self.manual_drive_cmd.is_none()
             && v_lin.abs() < 0.02
             && v_ang.abs() < 0.03
+    }
+
+    fn save_checkpoint(&mut self, ckpt: Option<NavigatorCheckpoint>) {
+        self.active_checkpoint = ckpt;
+        match &self.active_checkpoint {
+            Some(c) => {
+                if let Ok(json) = serde_json::to_string_pretty(c) {
+                    let _ = write_private_file(&self.checkpoint_path, &json);
+                }
+            }
+            None => {
+                let _ = fs::remove_file(&self.checkpoint_path);
+            }
+        }
+    }
+
+    fn garden_routing_context(
+        &self,
+        now_s: f64,
+    ) -> (Option<Vec<Point2>>, Vec<Vec<Point2>>, Vec<([f64; 2], f64)>) {
+        let garden = self.shadow.garden();
+        let zone = garden.zones.elements.first();
+        let outer = zone.map(|z| z.polygon());
+        let holes = zone.map(|z| garden.zone_holes(z.id)).unwrap_or_default();
+        let avoids = self
+            .avoid_zones
+            .iter()
+            .filter(|z| now_s < z.expires_at_s)
+            .map(|z| ([z.cx, z.cy], z.radius_m))
+            .collect();
+        (outer, holes, avoids)
+    }
+
+    fn start_routed_return_to_dock(&mut self) {
+        let now_s = self.boot_instant.elapsed().as_secs_f64();
+        let (outer, holes, avoids) = self.garden_routing_context(now_s);
+        let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
+        let roads = self.shadow.garden().connect_road.roads.clone();
+        self.navigator.start_return_to_dock_routed(
+            self.ekf.pose(),
+            &charger,
+            &roads,
+            outer.as_deref(),
+            &holes,
+            &avoids,
+        );
+        self.last_nav_phase = self.navigator.phase();
+    }
+
+    fn persist_work_report(&mut self) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let start_unix = self.mow_started_at_unix.take().unwrap_or(now_unix);
+        let id = format!("{}", now_unix);
+        let st = self.shadow.get_state();
+        let base_dir = self.shadow.garden().data_dir.join("work_reports").join(&id);
+        let work_data = serde_json::json!({
+            "version": 1,
+            "work_id": id,
+            "start_work_time": start_unix,
+            "end_work_time": now_unix,
+            "work_time_used": now_unix.saturating_sub(start_unix),
+            "height_of_knife": st.settings.cutting_height_mm,
+            "work_speed": format!("{:.2}", st.settings.mowing_speed_mps),
+            "work_progress": format!("{:.2}", self.navigator.progress_pct()),
+            "interrupt_flag": false,
+        });
+        let flat_pts: Vec<f64> = self
+            .live_trail
+            .iter()
+            .flat_map(|p| [p[0], p[1]])
+            .collect();
+        let cover_path = serde_json::json!({
+            "paths": [{"points": flat_pts}]
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&work_data) {
+            let _ = write_private_file(&base_dir.join("work_data.json"), &s);
+        }
+        if let Ok(s) = serde_json::to_string_pretty(&cover_path) {
+            let _ = write_private_file(
+                &base_dir.join(format!("{}_data", id)).join("cover_path_data.json"),
+                &s,
+            );
+        }
     }
 
     fn is_valid_garden_pose(&self, x: f64, y: f64) -> bool {
@@ -933,7 +1036,9 @@ impl NativeHardwareBackend {
                             match pkt {
                                 Ak1Packet::Difop(angles) => ch.assembler.set_angles(angles),
                                 Ak1Packet::Msop(msop) => {
-                                    if let Some(scan) = ch.assembler.push_packet(&msop) {
+                                    if let Some(scan) =
+                                        ch.assembler.push_packet_with_rel_times(&msop)
+                                    {
                                         completed_scans.push(scan);
                                     }
                                 }
@@ -946,25 +1051,30 @@ impl NativeHardwareBackend {
             }
         }
 
+        let (deskew_v_lin, _) = self
+            .current_wheel_vel()
+            .unwrap_or((self.last_chassis_state.rc_lin, self.last_chassis_state.rc_ang));
+        let deskew_wz = self.ekf.last_imu_wz();
         for raw_scan in completed_scans {
             if !raw_scan.is_empty() {
                 self.last_lidar_scan_at = Some(Instant::now());
             }
-            let filtered_raw: Vec<[f32; 3]> = raw_scan
+            let filtered_raw: Vec<([f32; 3], f32)> = raw_scan
                 .into_iter()
-                .filter(|p| p[0].hypot(p[1]) >= AK1_MIN_XY_DISTANCE_M)
+                .filter(|(p, _)| p[0].hypot(p[1]) >= AK1_MIN_XY_DISTANCE_M)
                 .collect();
             if filtered_raw.is_empty() {
                 continue;
             }
-            let body_scan = if let Some(ref t) = self.body_t_lidar {
+            let timed_body: Vec<([f32; 3], f32)> = if let Some(ref t) = self.body_t_lidar {
                 filtered_raw
                     .into_iter()
-                    .map(|p| t.transform_point(p))
+                    .map(|(p, dt)| (t.transform_point(p), dt))
                     .collect()
             } else {
                 filtered_raw
             };
+            let body_scan = deskew_body_scan(&timed_body, deskew_v_lin, deskew_wz);
             self.last_obstacle_sectors_m = self.shield.nearest_by_sector(&body_scan);
             let directive = self.shield.evaluate(&body_scan);
             self.last_nearest_obstacle_m = directive.nearest_obstacle_m;
@@ -1405,6 +1515,7 @@ impl HardwareBackend for NativeHardwareBackend {
         if let Some(pct) = self.last_valid_battery_pct {
             st.battery_pct = pct;
         }
+        st.has_interrupted_task = st.has_interrupted_task || self.active_checkpoint.is_some();
         if let Some(ref reason) = self.mcu_poweroff_reason {
             st.error_message = reason.clone();
         }
@@ -1413,12 +1524,19 @@ impl HardwareBackend for NativeHardwareBackend {
 
     fn send_command(&mut self, cmd: MowerCommand) -> Result<(), HardwareError> {
         self.sync_shadow_from_hw();
+        let prev_mode = self.shadow.get_state().mode;
         self.shadow.send_command(cmd.clone())?;
         if self.devices_ready() {
             match cmd {
                 MowerCommand::StartMowing | MowerCommand::MowZone { .. } => {
                     self.live_trail.clear();
                     self.manual_drive_cmd = None;
+                    self.save_checkpoint(None);
+                    self.low_battery_elapsed_s = 0.0;
+                    self.mow_started_at_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_secs());
                     let settings = self.shadow.get_state().settings;
                     let mut nav_cfg = self.navigator.config().clone();
                     nav_cfg.mowing_speed_mps = settings.mowing_speed_mps;
@@ -1432,12 +1550,23 @@ impl HardwareBackend for NativeHardwareBackend {
                     }
                 }
                 MowerCommand::Pause => {
+                    if prev_mode == MowerMode::Mowing {
+                        if let Some(ckpt) =
+                            self.navigator
+                                .capture_checkpoint(self.ekf.pose(), "paused", false)
+                        {
+                            self.save_checkpoint(Some(ckpt));
+                        }
+                    }
                     self.manual_drive_cmd = None;
                     self.navigator.pause();
                     self.last_nav_phase = self.navigator.phase();
                     self.send_chassis_cmd(0.0, 0.0, false);
                 }
                 MowerCommand::Stop => {
+                    self.save_checkpoint(None);
+                    self.low_battery_elapsed_s = 0.0;
+                    self.mow_started_at_unix = None;
                     self.manual_drive_cmd = None;
                     self.navigator.stop();
                     self.navigator.clear_emergency();
@@ -1449,11 +1578,7 @@ impl HardwareBackend for NativeHardwareBackend {
                     if self.chassis_states_rx > 0 && self.last_chassis_state.charge_state == 0 {
                         self.shadow.force_returning_to_dock();
                     }
-                    let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
-                    let roads = self.shadow.garden().connect_road.roads.clone();
-                    self.navigator
-                        .start_return_to_dock(self.ekf.pose(), &charger, &roads);
-                    self.last_nav_phase = self.navigator.phase();
+                    self.start_routed_return_to_dock();
                 }
                 MowerCommand::ResumeInterrupted => {
                     self.manual_drive_cmd = None;
@@ -1461,7 +1586,26 @@ impl HardwareBackend for NativeHardwareBackend {
                         if let Some(plan) = self.shadow.active_plan().cloned() {
                             let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
                             let roads = self.shadow.garden().connect_road.roads.clone();
-                            self.navigator.start_plan(&plan, &roads, Some(&charger));
+                            if let Some(ckpt) = self.active_checkpoint.clone() {
+                                let now_s = self.boot_instant.elapsed().as_secs_f64();
+                                let (outer, holes, avoids) = self.garden_routing_context(now_s);
+                                let docked = self.chassis_states_rx > 0
+                                    && self.last_chassis_state.charge_state != 0;
+                                self.navigator.start_plan_from_checkpoint(
+                                    &plan,
+                                    &roads,
+                                    Some(&charger),
+                                    self.ekf.pose(),
+                                    docked,
+                                    outer.as_deref(),
+                                    &holes,
+                                    &avoids,
+                                    &ckpt,
+                                );
+                                self.save_checkpoint(None);
+                            } else {
+                                self.navigator.start_plan(&plan, &roads, Some(&charger));
+                            }
                         }
                     } else {
                         self.navigator.resume();
@@ -1610,7 +1754,76 @@ impl HardwareBackend for NativeHardwareBackend {
                 obstacle_sectors_m: self.last_obstacle_sectors_m,
                 ir_sensor_pair: self.last_chassis_state.sensor_pair,
                 charging: self.chassis_states_rx > 0 && self.last_chassis_state.charge_state != 0,
+                roll_rad: p.roll,
+                pitch_rad: p.pitch,
             };
+            // Deterministic geometric obstacle backoff & A* bypass when held without AI triage.
+            if let Some(held_since) = self.front_hold_since {
+                let hold_limit = if mode == MowerMode::Returning {
+                    Duration::from_millis(1600)
+                } else {
+                    Duration::from_millis(3200)
+                };
+                let in_dock_creep = matches!(self.navigator.phase(), NavPhase::DockingCreep);
+                let cooldown_ok = self
+                    .last_local_bypass_at
+                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(3));
+                if !in_dock_creep
+                    && cooldown_ok
+                    && held_since.elapsed() >= hold_limit
+                    && matches!(mode, MowerMode::Mowing | MowerMode::Returning)
+                {
+                    let front_m = self.last_obstacle_sectors_m[0];
+                    let rear_m = self.last_obstacle_sectors_m[3];
+                    let (obs_world, obs_r) = if let Some(cluster) =
+                        self.shield.extract_front_cluster(&self.last_body_scan)
+                    {
+                        let (sy, cy) = p.yaw.sin_cos();
+                        (
+                            [
+                                p.x + cluster.centroid_body[0] * cy - cluster.centroid_body[1] * sy,
+                                p.y + cluster.centroid_body[0] * sy + cluster.centroid_body[1] * cy,
+                            ],
+                            cluster.approx_radius_m,
+                        )
+                    } else {
+                        let d_est = if front_m.is_finite() {
+                            (front_m as f64).clamp(0.05, 0.55)
+                        } else {
+                            0.30
+                        };
+                        let body_x = self.shield.config.robot_center_x_m
+                            + self.shield.config.robot_length_m * 0.5
+                            + d_est;
+                        let (sy, cy) = p.yaw.sin_cos();
+                        ([p.x + body_x * cy, p.y + body_x * sy], 0.25)
+                    };
+                    self.avoid_zones.push(DynamicAvoidZone {
+                        cx: obs_world[0],
+                        cy: obs_world[1],
+                        radius_m: (obs_r + 0.24).clamp(0.42, 0.95),
+                        stop_blades: false,
+                        expires_at_s: now_s + 300.0,
+                    });
+                    if mode == MowerMode::Returning {
+                        self.start_routed_return_to_dock();
+                    } else {
+                        let (outer, holes, _) = self.garden_routing_context(now_s);
+                        let _ = self.navigator.splice_local_bypass(
+                            p,
+                            obs_world,
+                            (obs_r + 0.24).clamp(0.42, 0.95),
+                            outer.as_deref(),
+                            &holes,
+                        );
+                    }
+                    if front_m.is_finite() && front_m < 0.34 && rear_m > 0.45 {
+                        self.navigator.request_recovery_backoff(0.24);
+                    }
+                    self.front_hold_since = None;
+                    self.last_local_bypass_at = Some(Instant::now());
+                }
+            }
             if matches!(mode, MowerMode::Mowing | MowerMode::Returning)
                 || self.manual_drive_cmd.is_some()
             {
@@ -1627,6 +1840,32 @@ impl HardwareBackend for NativeHardwareBackend {
                 }
             }
             if matches!(mode, MowerMode::Mowing | MowerMode::Returning) {
+                // Low-battery (<= 15% for 5.0 s) and rain auto-return with persistent breakpoint.
+                if mode == MowerMode::Mowing {
+                    let low_bat = self
+                        .last_valid_battery_pct
+                        .is_some_and(|b| b <= 15.0);
+                    if low_bat {
+                        self.low_battery_elapsed_s += dt_secs.max(0.0);
+                    } else {
+                        self.low_battery_elapsed_s = 0.0;
+                    }
+                    let rain_return = st.rain_protection_active
+                        && st.settings.rain_tactics == RainTactics::ReturnAndPause;
+                    if self.low_battery_elapsed_s >= 5.0 || rain_return {
+                        let reason = if rain_return { "rain" } else { "low_battery" };
+                        if let Some(ckpt) =
+                            self.navigator.capture_checkpoint(p, reason, !rain_return)
+                        {
+                            self.save_checkpoint(Some(ckpt));
+                        }
+                        self.low_battery_elapsed_s = 0.0;
+                        self.shadow.force_returning_to_dock();
+                        self.start_routed_return_to_dock();
+                        self.send_chassis_cmd(0.0, 0.0, false);
+                        return;
+                    }
+                }
                 // 2.3.35.18 sensor liveness watchdogs (`no_point_cloud` + MCU chassis timeout).
                 let mcu_stale = self
                     .last_chassis_rx_at
@@ -1648,6 +1887,10 @@ impl HardwareBackend for NativeHardwareBackend {
                 if matches!(self.navigator.phase(), NavPhase::DockingCreep)
                     && self.last_chassis_state.charge_state != 0
                 {
+                    let ch = &self.shadow.garden().charger_pose.charge_pos_0;
+                    self.ekf
+                        .reset(Pose3D::from_xyz_rpy(ch.x, ch.y, 0.0, 0.0, 0.0, ch.yaw));
+                    self.stationary_ndt_settled = false;
                     self.navigator.stop();
                     self.last_nav_phase = NavPhase::Idle;
                     let _ = self.shadow.send_command(MowerCommand::Stop);
@@ -1660,12 +1903,10 @@ impl HardwareBackend for NativeHardwareBackend {
                     self.send_chassis_cmd(out.linear_vel_mps, out.angular_vel_radps, want_blades);
                     if self.navigator.is_finished() {
                         if mode == MowerMode::Mowing {
+                            self.persist_work_report();
+                            self.save_checkpoint(None);
                             let _ = self.shadow.send_command(MowerCommand::ReturnToDock);
-                            let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
-                            let roads = self.shadow.garden().connect_road.roads.clone();
-                            self.navigator
-                                .start_return_to_dock(self.ekf.pose(), &charger, &roads);
-                            self.last_nav_phase = self.navigator.phase();
+                            self.start_routed_return_to_dock();
                         } else {
                             let _ = self.shadow.send_command(MowerCommand::Stop);
                             self.last_nav_phase = NavPhase::Idle;
@@ -1674,6 +1915,41 @@ impl HardwareBackend for NativeHardwareBackend {
                 }
             } else {
                 self.sensor_stale_reason = None;
+                // Auto-recharge-resume at >= 80% when a low-battery checkpoint is active.
+                if self.chassis_states_rx > 0
+                    && self.last_chassis_state.charge_state != 0
+                    && self
+                        .active_checkpoint
+                        .as_ref()
+                        .is_some_and(|c| c.auto_resume_on_charge)
+                    && self.last_valid_battery_pct.is_some_and(|b| b >= 80.0)
+                    && !(st.rain_protection_active
+                        && st.settings.rain_tactics != RainTactics::Continue)
+                {
+                    if let (Some(ckpt), Some(plan)) = (
+                        self.active_checkpoint.clone(),
+                        self.shadow.active_plan().cloned(),
+                    ) {
+                        let (outer, holes, avoids) = self.garden_routing_context(now_s);
+                        let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
+                        let roads = self.shadow.garden().connect_road.roads.clone();
+                        let _ = self.shadow.send_command(MowerCommand::StartMowing);
+                        self.navigator.start_plan_from_checkpoint(
+                            &plan,
+                            &roads,
+                            Some(&charger),
+                            p,
+                            true,
+                            outer.as_deref(),
+                            &holes,
+                            &avoids,
+                            &ckpt,
+                        );
+                        self.last_nav_phase = self.navigator.phase();
+                        self.save_checkpoint(None);
+                        return;
+                    }
+                }
                 if let Some((lin, ang, bl, mut rem)) = self.manual_drive_cmd.take() {
                     rem -= dt_secs.max(0.0);
                     let hard_fault = safety.lifted || safety.tilt_exceeded || safety.estop_active;

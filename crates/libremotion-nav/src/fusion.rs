@@ -118,6 +118,11 @@ impl EkfPoseEstimator {
     }
 
     #[inline]
+    pub fn last_imu_wz(&self) -> f64 {
+        self.last_imu_wz
+    }
+
+    #[inline]
     pub fn covariance(&self) -> &[[f64; 7]; 7] {
         &self.cov
     }

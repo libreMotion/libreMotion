@@ -9,7 +9,8 @@ pub mod obstacle;
 pub mod scan_context;
 
 pub use controller::{
-    AutonomousNavigator, ControlCommand, NavPhase, NavigatorConfig, SafetyInputs,
+    AutonomousNavigator, ControlCommand, NavPhase, NavigatorCheckpoint, NavigatorConfig,
+    SafetyInputs,
 };
 pub use fusion::{EkfConfig, EkfPoseEstimator};
 pub use math::{

@@ -39,6 +39,21 @@ pub struct SafetyInputs {
     pub ir_sensor_pair: [u8; 2],
     #[serde(default)]
     pub charging: bool,
+    #[serde(default)]
+    pub roll_rad: f64,
+    #[serde(default)]
+    pub pitch_rad: f64,
+}
+
+/// Persistent mid-job breakpoint matching stock `InterruptDynamicCoverage`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NavigatorCheckpoint {
+    pub zone_id: Option<i64>,
+    pub total_mow_len_m: f64,
+    pub completed_mow_len_m: f64,
+    pub interrupted_xy: Point2,
+    pub reason: String,
+    pub auto_resume_on_charge: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +179,9 @@ pub struct AutonomousNavigator {
     turning_in_place: bool,
     finished: bool,
     total_mow_len_m: f64,
+    orig_total_mow_len_m: f64,
+    base_completed_mow_len_m: f64,
+    active_zone_id: Option<i64>,
     last_cte_m: f64,
     charger_xy: Option<Point2>,
     charger_yaw: Option<f64>,
@@ -173,6 +191,12 @@ pub struct AutonomousNavigator {
     dock_search_dir: f64,
     dock_search_timer_s: f64,
     turn_dir_override: Option<f64>,
+    hold_enter_ticks: u8,
+    hold_clear_ticks: u8,
+    stuck_anchor_xy: Option<Point2>,
+    stuck_elapsed_s: f64,
+    stuck_retries: u32,
+    progress_since_stuck_m: f64,
     bumper_active_prev: bool,
     bumper_held_s: f64,
     front_bump_count: u32,
@@ -200,6 +224,9 @@ impl AutonomousNavigator {
             turning_in_place: false,
             finished: false,
             total_mow_len_m: 0.0,
+            orig_total_mow_len_m: 0.0,
+            base_completed_mow_len_m: 0.0,
+            active_zone_id: None,
             last_cte_m: 0.0,
             charger_xy: None,
             charger_yaw: None,
@@ -209,6 +236,12 @@ impl AutonomousNavigator {
             dock_search_dir: 1.0,
             dock_search_timer_s: 0.0,
             turn_dir_override: None,
+            hold_enter_ticks: 0,
+            hold_clear_ticks: 0,
+            stuck_anchor_xy: None,
+            stuck_elapsed_s: 0.0,
+            stuck_retries: 0,
+            progress_since_stuck_m: 0.0,
             bumper_active_prev: false,
             bumper_held_s: 0.0,
             front_bump_count: 0,
@@ -238,6 +271,68 @@ impl AutonomousNavigator {
         self.backoff_elapsed_s = 0.0;
         self.progress_since_bump_m = 0.0;
         self.last_step_xy = None;
+        self.hold_enter_ticks = 0;
+        self.hold_clear_ticks = 0;
+        self.stuck_anchor_xy = None;
+        self.stuck_elapsed_s = 0.0;
+        self.stuck_retries = 0;
+        self.progress_since_stuck_m = 0.0;
+    }
+
+    /// Initiate a blades-off reverse recovery backoff (`CMotionRecoveryStuck`).
+    pub fn request_recovery_backoff(&mut self, dist_m: f64) {
+        if matches!(self.phase, NavPhase::EmergencyLatched) {
+            return;
+        }
+        self.backoff_remaining_m = dist_m.clamp(0.10, 0.45);
+        self.backoff_elapsed_s = 0.0;
+        self.hold_enter_ticks = 0;
+        self.hold_clear_ticks = 0;
+        self.stuck_anchor_xy = None;
+        self.stuck_elapsed_s = 0.0;
+    }
+
+    pub fn backoff_remaining_m(&self) -> f64 {
+        self.backoff_remaining_m
+    }
+
+    pub fn completed_mow_len_m(&self) -> f64 {
+        let mut done = self.base_completed_mow_len_m;
+        for (i, leg) in self.legs.iter().enumerate() {
+            if !leg.is_mowing() {
+                continue;
+            }
+            if i < self.leg_idx {
+                done += leg.total_len;
+            } else if i == self.leg_idx {
+                done += leg.progress_m.clamp(0.0, leg.total_len);
+            }
+        }
+        done.clamp(0.0, self.orig_total_mow_len_m.max(self.total_mow_len_m))
+    }
+
+    pub fn capture_checkpoint(
+        &self,
+        pose: Pose3D,
+        reason: &str,
+        auto_resume_on_charge: bool,
+    ) -> Option<NavigatorCheckpoint> {
+        let has_mow = self.legs.iter().any(|l| l.is_mowing());
+        if !has_mow || self.finished {
+            return None;
+        }
+        let total = self.orig_total_mow_len_m.max(self.total_mow_len_m);
+        if total <= 1e-3 {
+            return None;
+        }
+        Some(NavigatorCheckpoint {
+            zone_id: self.active_zone_id,
+            total_mow_len_m: total,
+            completed_mow_len_m: self.completed_mow_len_m(),
+            interrupted_xy: [pose.x, pose.y],
+            reason: reason.to_string(),
+            auto_resume_on_charge,
+        })
     }
 
     fn reset_dock_ir_state(&mut self) {
@@ -373,6 +468,145 @@ impl AutonomousNavigator {
             false,
         ) {
             self.total_mow_len_m = leg.total_len;
+            self.orig_total_mow_len_m = leg.total_len;
+            self.legs.push(leg);
+        } else {
+            self.total_mow_len_m = 0.0;
+            self.orig_total_mow_len_m = 0.0;
+        }
+        self.base_completed_mow_len_m = 0.0;
+        self.active_zone_id = plan.zone_id;
+
+        if let Some(first) = self.legs.first() {
+            self.phase = first.phase;
+            self.pre_hold_phase = first.phase;
+        } else {
+            self.phase = NavPhase::Idle;
+            self.finished = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_plan_from_checkpoint(
+        &mut self,
+        plan: &CoveragePlan,
+        channels: &[ConnectRoad],
+        charger: Option<&ChargerPose>,
+        current_pose: Pose3D,
+        docked: bool,
+        outer_zone: Option<&[Point2]>,
+        holes: &[Vec<Point2>],
+        avoid_circles: &[([f64; 2], f64)],
+        ckpt: &NavigatorCheckpoint,
+    ) {
+        if matches!(self.phase, NavPhase::EmergencyLatched) {
+            return;
+        }
+        let orig_total = polyline_total_len(&plan.execution_path).max(ckpt.total_mow_len_m);
+        let resume_s = (ckpt.completed_mow_len_m - 0.35).clamp(0.0, orig_total);
+        let rem_path = slice_path_from_len(&plan.execution_path, resume_s);
+        if rem_path.len() < 2 {
+            self.start_plan(plan, channels, charger);
+            return;
+        }
+
+        self.legs.clear();
+        self.leg_idx = 0;
+        self.turning_in_place = false;
+        self.finished = false;
+        self.last_cte_m = 0.0;
+        self.reset_bumper_state();
+        self.reset_dock_ir_state();
+        self.charger_xy = charger.map(|c| [c.x, c.y]);
+        self.charger_yaw = charger.map(|c| c.yaw);
+        self.active_zone_id = plan.zone_id;
+        self.orig_total_mow_len_m = orig_total;
+        self.base_completed_mow_len_m = resume_s;
+
+        let resume_pt = rem_path[0];
+        let outer = outer_zone.unwrap_or(&[]);
+
+        if docked {
+            if let Some(ch) = charger {
+                let selected_roads: Vec<&ConnectRoad> = match plan.zone_id {
+                    Some(zid) => channels
+                        .iter()
+                        .filter(|r| r.id_pair1 == zid || r.id_pair2 == zid)
+                        .collect(),
+                    None => channels.iter().collect(),
+                };
+                let (sy, cy) = ch.yaw.sin_cos();
+                let mut undock_end = [
+                    ch.x + cy * self.config.undock_distance_m,
+                    ch.y + sy * self.config.undock_distance_m,
+                ];
+                let mut oriented_roads: Vec<Vec<Point2>> = Vec::with_capacity(selected_roads.len());
+                let mut cursor_xy = undock_end;
+                for road in selected_roads {
+                    let mut pts = road.polyline();
+                    if pts.len() < 2 {
+                        continue;
+                    }
+                    if dist2(*pts.last().unwrap(), cursor_xy) < dist2(pts[0], cursor_xy) {
+                        pts.reverse();
+                    }
+                    cursor_xy = *pts.last().unwrap();
+                    oriented_roads.push(pts);
+                }
+                if let Some(first_pt) = oriented_roads.first().and_then(|r| r.first().copied()) {
+                    if dist2(undock_end, first_pt) <= 0.35 {
+                        undock_end = first_pt;
+                    }
+                }
+                if let Some(leg) = Leg::new(
+                    NavPhase::Undocking,
+                    vec![[ch.x, ch.y], undock_end],
+                    self.config.docking_speed_mps,
+                    false,
+                ) {
+                    self.legs.push(leg);
+                }
+                for pts in oriented_roads {
+                    if let Some(leg) = Leg::new(
+                        NavPhase::TransitingChannel,
+                        pts,
+                        self.config.transit_speed_mps,
+                        false,
+                    ) {
+                        self.legs.push(leg);
+                    }
+                }
+            }
+        }
+
+        let transit_start = self
+            .legs
+            .last()
+            .and_then(|l| l.points.last().copied())
+            .unwrap_or([current_pose.x, current_pose.y]);
+        if dist2(transit_start, resume_pt) > 0.15 {
+            let route = libremotion_map::geometry::plan_corridor_path(
+                transit_start,
+                resume_pt,
+                outer,
+                holes,
+                avoid_circles,
+                0.42,
+            )
+            .unwrap_or_else(|| vec![transit_start, resume_pt]);
+            if let Some(leg) = Leg::new(
+                NavPhase::TransitingChannel,
+                route,
+                self.config.transit_speed_mps,
+                false,
+            ) {
+                self.legs.push(leg);
+            }
+        }
+
+        let mow_speed = plan.speed_mps.max(0.10).min(self.config.mowing_speed_mps);
+        if let Some(leg) = Leg::new(NavPhase::MowingStripe, rem_path, mow_speed, false) {
+            self.total_mow_len_m = leg.total_len;
             self.legs.push(leg);
         } else {
             self.total_mow_len_m = 0.0;
@@ -392,6 +626,19 @@ impl AutonomousNavigator {
         current_pose: Pose3D,
         charger: &ChargerPose,
         channels: &[ConnectRoad],
+    ) {
+        self.start_return_to_dock_routed(current_pose, charger, channels, None, &[], &[]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_return_to_dock_routed(
+        &mut self,
+        current_pose: Pose3D,
+        charger: &ChargerPose,
+        channels: &[ConnectRoad],
+        outer_zone: Option<&[Point2]>,
+        holes: &[Vec<Point2>],
+        avoid_circles: &[([f64; 2], f64)],
     ) {
         if matches!(self.phase, NavPhase::EmergencyLatched) {
             return;
@@ -433,7 +680,8 @@ impl AutonomousNavigator {
         } else {
             let cur_xy = [current_pose.x, current_pose.y];
             let cur_to_approach = dist2(cur_xy, approach);
-            let mut transit_pts = vec![cur_xy];
+            let mut road_tail: Vec<Point2> = Vec::new();
+            let mut transit_goal = approach;
             for road in channels.iter().rev() {
                 let mut pts = road.polyline();
                 if pts.len() < 2 {
@@ -446,8 +694,23 @@ impl AutonomousNavigator {
                 if dist2(*pts.last().unwrap(), approach) <= 0.60
                     && dist2(pts[0], cur_xy) < cur_to_approach + 0.35
                 {
-                    transit_pts.extend(pts);
+                    transit_goal = pts[0];
+                    road_tail.extend(pts);
+                    break;
                 }
+            }
+            let outer = outer_zone.unwrap_or(&[]);
+            let mut transit_pts = libremotion_map::geometry::plan_corridor_path(
+                cur_xy,
+                transit_goal,
+                outer,
+                holes,
+                avoid_circles,
+                0.42,
+            )
+            .unwrap_or_else(|| vec![cur_xy, transit_goal]);
+            if !road_tail.is_empty() {
+                transit_pts.extend(road_tail);
             }
             transit_pts.push(approach);
             if let Some(leg) = Leg::new(
@@ -587,7 +850,52 @@ impl AutonomousNavigator {
         }
 
         let Some(arc) = chosen_arc else {
-            return false;
+            // Fallback to polygon-constrained A* corridor detour around the obstacle circle.
+            let leg = &self.legs[self.leg_idx];
+            let outer = outer_zone.unwrap_or(&[]);
+            let avoid = [(obstacle_world, radius.min(0.95))];
+            let resume_start_idx = (leg.seg_idx + 1).min(leg.points.len());
+            let target_idx = leg.points[resume_start_idx..]
+                .iter()
+                .position(|&pt| dist2(pt, obstacle_world) >= (clear_radius_m + 0.18).max(0.35))
+                .map(|off| resume_start_idx + off)
+                .unwrap_or_else(|| leg.points.len() - 1);
+            let target_pt = leg.points[target_idx];
+            let Some(astar_arc) = libremotion_map::geometry::plan_corridor_path(
+                cur,
+                target_pt,
+                outer,
+                holes,
+                &avoid,
+                0.42,
+            ) else {
+                return false;
+            };
+            if astar_arc.len() < 2 {
+                return false;
+            }
+            let orig_phase = leg.phase;
+            let orig_speed = leg.speed_mps;
+            let orig_reverse = leg.reverse;
+            let remaining_pts: Vec<Point2> = leg.points[target_idx..].to_vec();
+            let Some(detour_leg) = Leg::new(
+                NavPhase::TransitingChannel,
+                astar_arc,
+                self.config.transit_speed_mps.min(0.45),
+                false,
+            ) else {
+                return false;
+            };
+            let tail_leg = Leg::new(orig_phase, remaining_pts, orig_speed, orig_reverse);
+            self.legs.remove(self.leg_idx);
+            if let Some(tail) = tail_leg {
+                self.legs.insert(self.leg_idx, tail);
+            }
+            self.legs.insert(self.leg_idx, detour_leg);
+            self.turning_in_place = false;
+            self.phase = NavPhase::TransitingChannel;
+            self.pre_hold_phase = NavPhase::TransitingChannel;
+            return true;
         };
 
         let leg = &self.legs[self.leg_idx];
@@ -629,21 +937,11 @@ impl AutonomousNavigator {
         if self.finished {
             return 100.0;
         }
-        if self.total_mow_len_m <= 1e-6 {
+        let denom = self.orig_total_mow_len_m.max(self.total_mow_len_m);
+        if denom <= 1e-6 {
             return 0.0;
         }
-        let mut done = 0.0;
-        for (i, leg) in self.legs.iter().enumerate() {
-            if !leg.is_mowing() {
-                continue;
-            }
-            if i < self.leg_idx {
-                done += leg.total_len;
-            } else if i == self.leg_idx {
-                done += leg.progress_m.clamp(0.0, leg.total_len);
-            }
-        }
-        ((done / self.total_mow_len_m) * 100.0).clamp(0.0, 100.0) as f32
+        ((self.completed_mow_len_m() / denom) * 100.0).clamp(0.0, 100.0) as f32
     }
 
     pub fn step(&mut self, dt: f64, pose: Pose3D, safety: SafetyInputs) -> ControlCommand {
@@ -666,11 +964,15 @@ impl AutonomousNavigator {
         self.last_step_xy = Some(pos);
         if !safety.bumper_active && self.backoff_remaining_m <= 0.0 {
             self.progress_since_bump_m += step_dist;
+            self.progress_since_stuck_m += step_dist;
             if self.progress_since_bump_m >= 1.5 {
                 self.rear_bump_count = 0;
             }
             if self.progress_since_bump_m >= 2.0 {
                 self.front_bump_count = 0;
+            }
+            if self.progress_since_stuck_m >= 1.5 {
+                self.stuck_retries = 0;
             }
         }
 
@@ -823,19 +1125,48 @@ impl AutonomousNavigator {
             }
         }
 
-        // Obstacle shield hold / auto-resume.
+        // Obstacle shield hold / auto-resume with entry/exit hysteresis.
+        let active_sector_dist = if self.is_reversing() {
+            safety.obstacle_sectors_m[3]
+        } else {
+            safety.obstacle_sectors_m[0]
+        };
         if safety.obstacle.emergency_stop {
-            if !matches!(self.phase, NavPhase::ObstacleHold) {
-                self.pre_hold_phase = self.phase;
-                self.phase = NavPhase::ObstacleHold;
+            self.hold_clear_ticks = 0;
+            let immediate = !active_sector_dist.is_finite() || active_sector_dist < 0.22;
+            self.hold_enter_ticks = self.hold_enter_ticks.saturating_add(1);
+            if matches!(self.phase, NavPhase::ObstacleHold) || immediate || self.hold_enter_ticks >= 2
+            {
+                if !matches!(self.phase, NavPhase::ObstacleHold) {
+                    self.pre_hold_phase = self.phase;
+                    self.phase = NavPhase::ObstacleHold;
+                }
+                self.stuck_anchor_xy = None;
+                self.stuck_elapsed_s = 0.0;
+                return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
             }
-            return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
-        } else if matches!(self.phase, NavPhase::ObstacleHold) {
-            self.phase = if self.leg_idx < self.legs.len() {
-                self.legs[self.leg_idx].phase
-            } else {
-                NavPhase::Idle
-            };
+        } else {
+            self.hold_enter_ticks = 0;
+            if matches!(self.phase, NavPhase::ObstacleHold) {
+                let clear_ok = !active_sector_dist.is_finite()
+                    || active_sector_dist >= 0.40
+                    || active_sector_dist == 0.0;
+                if clear_ok {
+                    self.hold_clear_ticks = self.hold_clear_ticks.saturating_add(1);
+                } else {
+                    self.hold_clear_ticks = 0;
+                }
+                if self.hold_clear_ticks >= 3 {
+                    self.hold_clear_ticks = 0;
+                    self.phase = if self.leg_idx < self.legs.len() {
+                        self.legs[self.leg_idx].phase
+                    } else {
+                        NavPhase::Idle
+                    };
+                } else {
+                    return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+                }
+            }
         }
 
         // Advance past completed legs.
@@ -933,6 +1264,8 @@ impl AutonomousNavigator {
             } else {
                 leg.phase
             };
+            self.stuck_anchor_xy = None;
+            self.stuck_elapsed_s = 0.0;
             let turn_err = match self.turn_dir_override {
                 Some(dir) if dir * heading_err < 0.0 => {
                     heading_err + dir * std::f64::consts::TAU
@@ -941,11 +1274,66 @@ impl AutonomousNavigator {
             };
             let turn_rate_cap = self.config.max_angular_vel_radps.min(0.42);
             let w = (self.config.heading_gain * turn_err).clamp(-turn_rate_cap, turn_rate_cap);
-            (0.0, w, phase)
+            // Turf-saving rolling teardrop finish (`CMultiPointTriangleController`).
+            let v_roll = if matches!(phase, NavPhase::TurningToNextStripe)
+                && heading_err.abs() < 70.0_f64.to_radians()
+                && safety.obstacle_sectors_m[0] > 0.65
+                && safety.obstacle_sectors_m[1].min(safety.obstacle_sectors_m[2]) > 0.35
+                && !safety.obstacle.emergency_stop
+            {
+                0.07
+            } else {
+                0.0
+            };
+            (v_roll, w, phase)
         } else {
             let speed_scale = safety.obstacle.speed_scale.clamp(0.0, 1.0);
-            let v_mag = leg.speed_mps * speed_scale;
+            // Slope speed scaling (`CMotionAvoidSlope`: 10 deg -> 1.0, 22 deg -> 0.60).
+            let slope_deg = safety.roll_rad.hypot(safety.pitch_rad).to_degrees();
+            let slope_scale = if slope_deg <= 10.0 {
+                1.0
+            } else {
+                (1.0 - ((slope_deg - 10.0) / 12.0) * 0.40).clamp(0.60, 1.0)
+            };
+            let v_mag = leg.speed_mps * speed_scale * slope_scale;
             let linear = if leg.reverse { -v_mag } else { v_mag };
+
+            // Wheel-slip / chassis-stuck recovery (`CMotionAvoidSlip` / `SaMachineStuck`).
+            if !matches!(leg.phase, NavPhase::DockingCreep)
+                && leg.speed_mps >= 0.12
+                && speed_scale >= 0.5
+                && !safety.obstacle.emergency_stop
+            {
+                match self.stuck_anchor_xy {
+                    None => {
+                        self.stuck_anchor_xy = Some(pos);
+                        self.stuck_elapsed_s = 0.0;
+                    }
+                    Some(anchor) if dist2(pos, anchor) >= 0.05 => {
+                        self.stuck_anchor_xy = Some(pos);
+                        self.stuck_elapsed_s = 0.0;
+                    }
+                    Some(_) => {
+                        self.stuck_elapsed_s += dt;
+                        if self.stuck_elapsed_s >= 3.2 {
+                            self.stuck_retries = self.stuck_retries.saturating_add(1);
+                            self.stuck_anchor_xy = None;
+                            self.stuck_elapsed_s = 0.0;
+                            if self.stuck_retries > self.config.max_bumper_retries {
+                                self.phase = NavPhase::EmergencyLatched;
+                                return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+                            }
+                            self.backoff_remaining_m = 0.24;
+                            self.backoff_elapsed_s = 0.0;
+                            let bv = self.config.bumper_backoff_speed_mps.max(0.05);
+                            return self.make_cmd(-bv, 0.0, 0, self.last_cte_m, safety);
+                        }
+                    }
+                }
+            } else {
+                self.stuck_anchor_xy = None;
+                self.stuck_elapsed_s = 0.0;
+            }
 
             // Stanley steering law (cross-track sign flipped for reverse motion).
             let effective_cte = if leg.reverse { -cte } else { cte };
@@ -1076,6 +1464,42 @@ fn dist2(a: Point2, b: Point2) -> f64 {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     (dx * dx + dy * dy).sqrt()
+}
+
+fn polyline_total_len(pts: &[Point2]) -> f64 {
+    pts.windows(2).map(|w| dist2(w[0], w[1])).sum()
+}
+
+fn slice_path_from_len(pts: &[Point2], start_s: f64) -> Vec<Point2> {
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    let target = start_s.max(0.0);
+    let mut acc = 0.0;
+    for (i, w) in pts.windows(2).enumerate() {
+        let seg = dist2(w[0], w[1]);
+        if acc + seg >= target {
+            let mut out = Vec::with_capacity(pts.len() - i);
+            let f = if seg > 1e-6 {
+                ((target - acc) / seg).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let p_start = [
+                w[0][0] + (w[1][0] - w[0][0]) * f,
+                w[0][1] + (w[1][1] - w[0][1]) * f,
+            ];
+            out.push(p_start);
+            for &p in &pts[i + 1..] {
+                if dist2(*out.last().unwrap(), p) > 1e-4 {
+                    out.push(p);
+                }
+            }
+            return out;
+        }
+        acc += seg;
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -1500,5 +1924,139 @@ mod tests {
         assert!(nav.is_finished());
         assert_eq!(c4.phase, NavPhase::Idle);
         assert_eq!(c4.linear_vel_mps, 0.0);
+    }
+
+    #[test]
+    fn batch7_routed_return_hysteresis_checkpoint_slope_and_rolling_turn() {
+        let outer = vec![
+            [4.18, -0.94],
+            [3.99, 0.07],
+            [3.78, 0.69],
+            [3.74, 1.53],
+            [1.32, 1.49],
+            [1.41, 1.04],
+            [1.41, 0.28],
+            [0.49, -0.26],
+            [0.49, -0.94],
+        ];
+        let charger = ChargerPose {
+            x: 0.01,
+            y: -0.01,
+            yaw: 0.0,
+            ..ChargerPose::default()
+        };
+        let road = ConnectRoad {
+            id_pair1: 0,
+            id_pair2: 1,
+            is_iso_lawn: false,
+            origin_points: vec![],
+            points: vec![1.31, -0.01, 1.45, -0.057],
+            road_hash: 7,
+            extra: Default::default(),
+        };
+        let mut nav = AutonomousNavigator::default();
+        nav.start_return_to_dock_routed(
+            Pose3D::from_xyz_rpy(2.98, 0.80, 0.0, 0.0, 0.0, -170.0_f64.to_radians()),
+            &charger,
+            &[road.clone()],
+            Some(&outer),
+            &[],
+            &[([2.26, 0.67], 0.45)],
+        );
+        assert!(nav.legs[0].points.len() >= 3);
+        for w in nav.legs[0].points.windows(2) {
+            let mid = [(w[0][0] + w[1][0]) * 0.5, (w[0][1] + w[1][1]) * 0.5];
+            assert!(dist2(mid, [2.26, 0.67]) >= 0.44, "cut Yucca at {:?}", mid);
+        }
+
+        // ObstacleHold hysteresis: 1 tick at 0.28 m does not hold; 2 ticks holds;
+        // 2 clear ticks stay held; 3rd clear tick resumes.
+        let plan = CoveragePlan {
+            zone_id: Some(1),
+            angle_deg: 0.0,
+            spacing_m: 0.25,
+            border_laps: 0,
+            speed_mps: 0.4,
+            border_paths: Vec::new(),
+            stripes: vec![[[0.0, 0.0], [10.0, 0.0]]],
+            execution_path: vec![[0.0, 0.0], [10.0, 0.0]],
+            total_length_m: 10.0,
+            estimated_minutes: 0.4,
+            area_m2: 2.0,
+        };
+        nav.start_plan(&plan, &[], None);
+        let p = Pose3D::from_xyz_rpy(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let stop_028 = SafetyInputs {
+            obstacle: SafetyDirective {
+                emergency_stop: true,
+                speed_scale: 0.0,
+                nearest_obstacle_m: 0.28,
+                blocked_sector: Some(crate::obstacle::Sector::Front),
+            },
+            obstacle_sectors_m: [0.28, 9.9, 9.9, 9.9],
+            ..SafetyInputs::default()
+        };
+        let clear_050 = SafetyInputs {
+            obstacle_sectors_m: [0.50, 9.9, 9.9, 9.9],
+            ..SafetyInputs::default()
+        };
+        assert_ne!(nav.step(0.05, p, stop_028).phase, NavPhase::ObstacleHold);
+        assert_eq!(nav.step(0.05, p, stop_028).phase, NavPhase::ObstacleHold);
+        assert_eq!(nav.step(0.05, p, clear_050).phase, NavPhase::ObstacleHold);
+        assert_eq!(nav.step(0.05, p, clear_050).phase, NavPhase::ObstacleHold);
+        assert_eq!(nav.step(0.05, p, clear_050).phase, NavPhase::MowingStripe);
+
+        // Slope speed scaling (> 10 deg reduces speed toward 0.60 at 22 deg).
+        let flat = nav.step(0.05, p, clear_050);
+        let steep = nav.step(
+            0.05,
+            p,
+            SafetyInputs {
+                pitch_rad: 22.0_f64.to_radians(),
+                ..clear_050
+            },
+        );
+        assert!(steep.linear_vel_mps < flat.linear_vel_mps * 0.65);
+
+        // Rolling teardrop turn on TurningToNextStripe with heading_err < 70 deg and clear sectors.
+        let turn_cmd = nav.step(
+            0.05,
+            Pose3D::from_xyz_rpy(0.0, 0.0, 0.0, 0.0, 0.0, 40.0_f64.to_radians()),
+            SafetyInputs {
+                obstacle_sectors_m: [1.5, 1.0, 1.0, 1.5],
+                ..SafetyInputs::default()
+            },
+        );
+        assert_eq!(turn_cmd.phase, NavPhase::TurningToNextStripe);
+        assert!((turn_cmd.linear_vel_mps - 0.07).abs() < 1e-6);
+        assert_eq!(turn_cmd.blade_rpm_cmd, 0);
+
+        // Checkpoint resume preserves 50% progress and starts 0.35 m before interrupted mark.
+        let ckpt = NavigatorCheckpoint {
+            zone_id: Some(1),
+            total_mow_len_m: 10.0,
+            completed_mow_len_m: 5.0,
+            interrupted_xy: [5.0, 0.0],
+            reason: "low_battery".to_string(),
+            auto_resume_on_charge: true,
+        };
+        nav.start_plan_from_checkpoint(
+            &plan,
+            &[],
+            Some(&charger),
+            Pose3D::from_xyz_rpy(0.01, -0.01, 0.0, 0.0, 0.0, 0.0),
+            false,
+            None,
+            &[],
+            &[],
+            &ckpt,
+        );
+        assert!(
+            (nav.progress_pct() - 46.5).abs() < 0.2,
+            "expected ~46.5%, got {}",
+            nav.progress_pct()
+        );
+        let mow_leg = nav.legs.iter().find(|l| l.is_mowing()).expect("mow leg");
+        assert!((mow_leg.points[0][0] - 4.65).abs() < 1e-3);
     }
 }

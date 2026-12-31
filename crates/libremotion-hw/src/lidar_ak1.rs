@@ -269,6 +269,7 @@ pub struct Ak1ScanAssembler {
     angles: Ak1ChannelAngles,
     last_azimuth_raw: Option<u16>,
     current_scan: Vec<[f32; 3]>,
+    current_stamps_s: Vec<f64>,
     pub filter_bracket_self_hits: bool,
 }
 
@@ -284,6 +285,7 @@ impl Ak1ScanAssembler {
             angles,
             last_azimuth_raw: None,
             current_scan: Vec::new(),
+            current_stamps_s: Vec::new(),
             filter_bracket_self_hits: true,
         }
     }
@@ -308,30 +310,68 @@ impl Ak1ScanAssembler {
     /// Push one MSOP packet. Returns `Some(scan)` when azimuth wraps around across 36000
     /// and the completed scan contains at least one valid point.
     pub fn push_packet(&mut self, pkt: &Ak1MsopPacket) -> Option<Vec<[f32; 3]>> {
+        self.push_packet_with_rel_times(pkt)
+            .map(|timed| timed.into_iter().map(|(p, _)| p).collect())
+    }
+
+    /// Push one MSOP packet, returning each point with its relative time `dt <= 0.0`
+    /// in seconds to the end of the 360-degree sweep for motion deskewing.
+    pub fn push_packet_with_rel_times(
+        &mut self,
+        pkt: &Ak1MsopPacket,
+    ) -> Option<Vec<([f32; 3], f32)>> {
         let mut completed = None;
         let block_az_delta = match self.last_azimuth_raw {
             None => 0,
             Some(prev) => {
                 if pkt.azimuth_raw < prev {
                     if !self.current_scan.is_empty() {
-                        completed = Some(std::mem::take(&mut self.current_scan));
+                        let pts = std::mem::take(&mut self.current_scan);
+                        let stamps = std::mem::take(&mut self.current_stamps_s);
+                        let t_first = stamps.first().copied().unwrap_or(0.0);
+                        let t_end = stamps.last().copied().unwrap_or(t_first);
+                        let span = t_end - t_first;
+                        let use_stamps = stamps.len() == pts.len() && (0.02..=0.25).contains(&span);
+                        let n = pts.len().max(1) as f64;
+                        let timed = pts
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, p)| {
+                                let dt = if use_stamps {
+                                    (stamps[i] - t_end).clamp(-0.15, 0.0) as f32
+                                } else {
+                                    (((i as f64) / n) - 1.0) as f32 * 0.10
+                                };
+                                (p, dt)
+                            })
+                            .collect();
+                        completed = Some(timed);
                     }
                     let wrapped =
                         (pkt.azimuth_raw as i32) + AK1_AZIMUTH_UNITS_PER_REV - (prev as i32);
                     wrapped.clamp(0, AK1_AZIMUTH_UNITS_PER_REV / 4)
                 } else {
-                    ((pkt.azimuth_raw as i32) - (prev as i32)).clamp(0, AK1_AZIMUTH_UNITS_PER_REV / 4)
+                    ((pkt.azimuth_raw as i32) - (prev as i32))
+                        .clamp(0, AK1_AZIMUTH_UNITS_PER_REV / 4)
                 }
             }
         };
 
+        let pkt_stamp_s = (pkt.timestamp_sec as f64) + (pkt.timestamp_usec as f64) * 1e-6;
         let pts = pkt.to_cartesian_points_with_angles(&self.angles, block_az_delta);
         if !pts.is_empty() {
             if self.filter_bracket_self_hits {
-                self.current_scan
-                    .extend(pts.into_iter().filter(|&p| !is_ak1_bracket_self_hit(p)));
+                for p in pts {
+                    if !is_ak1_bracket_self_hit(p) {
+                        self.current_scan.push(p);
+                        self.current_stamps_s.push(pkt_stamp_s);
+                    }
+                }
             } else {
+                let count = pts.len();
                 self.current_scan.extend(pts);
+                self.current_stamps_s
+                    .resize(self.current_stamps_s.len() + count, pkt_stamp_s);
             }
         }
         self.last_azimuth_raw = Some(pkt.azimuth_raw);
@@ -341,12 +381,40 @@ impl Ak1ScanAssembler {
     /// Flush any accumulated points as a partial scan.
     pub fn flush(&mut self) -> Option<Vec<[f32; 3]>> {
         self.last_azimuth_raw = None;
+        self.current_stamps_s.clear();
         if self.current_scan.is_empty() {
             None
         } else {
             Some(std::mem::take(&mut self.current_scan))
         }
     }
+}
+
+/// Compensate intra-sweep rotational and translational motion across a 10 Hz AK1 scan
+/// (`dt <= 0.0` seconds relative to the end-of-scan body frame).
+pub fn deskew_body_scan(
+    points_with_dt: &[([f32; 3], f32)],
+    v_lin_mps: f64,
+    w_z_radps: f64,
+) -> Vec<[f32; 3]> {
+    if v_lin_mps.abs() < 0.02 && w_z_radps.abs() < 0.03 {
+        return points_with_dt.iter().map(|&(p, _)| p).collect();
+    }
+    let v_lin = v_lin_mps.clamp(-1.5, 1.5);
+    let w_z = w_z_radps.clamp(-3.0, 3.0);
+    points_with_dt
+        .iter()
+        .map(|&(p, dt_f32)| {
+            let dt = (dt_f32 as f64).clamp(-0.15, 0.0);
+            let dtheta = w_z * dt;
+            let (s, c) = dtheta.sin_cos();
+            let x = p[0] as f64;
+            let y = p[1] as f64;
+            let x_end = c * x - s * y + v_lin * dt;
+            let y_end = s * x + c * y;
+            [x_end as f32, y_end as f32, p[2]]
+        })
+        .collect()
 }
 
 /// CRC-16/X-25 (init 0xFFFF, reflected poly 0x8408, xorout 0xFFFF).
@@ -502,6 +570,28 @@ mod tests {
     #[test]
     fn x25_crc_known_vector() {
         assert_eq!(crc16_x25(b"123456789"), 0x906E);
+    }
+
+    #[test]
+    fn deskew_body_scan_removes_rotational_and_linear_sweep_warp() {
+        // Stationary beacon at (2.0, 0.0) in end-of-scan frame (yaw=0, x=0).
+        // At dt = -0.10 s with w_z = +0.80 rad/s, robot yaw was -0.08 rad, so beacon appeared
+        // rotated by +0.08 rad in the body frame at t = -0.10 s.
+        let angle = 0.08f64;
+        let obs_rot = [
+            (2.0 * angle.cos()) as f32,
+            (2.0 * angle.sin()) as f32,
+            0.12,
+        ];
+        let out_rot = deskew_body_scan(&[(obs_rot, -0.10)], 0.0, 0.80);
+        assert!((out_rot[0][0] - 2.0).abs() < 1e-4, "rot x={}", out_rot[0][0]);
+        assert!(out_rot[0][1].abs() < 1e-4, "rot y={}", out_rot[0][1]);
+        assert!((out_rot[0][2] - 0.12).abs() < 1e-6);
+
+        // Moving forward at v_lin = +0.50 m/s for 0.10 s: beacon appeared +0.05 m farther ahead.
+        let out_lin = deskew_body_scan(&[([2.05, 0.0, 0.0], -0.10)], 0.50, 0.0);
+        assert!((out_lin[0][0] - 2.0).abs() < 1e-4, "lin x={}", out_lin[0][0]);
+        assert!(out_lin[0][1].abs() < 1e-4, "lin y={}", out_lin[0][1]);
     }
 
     #[test]

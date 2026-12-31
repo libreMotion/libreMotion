@@ -953,6 +953,468 @@ fn point_to_segment_dist(p: Point2, a: Point2, b: Point2) -> f64 {
     dist(p, [a[0] + t * dx, a[1] + t * dy])
 }
 
+fn min_poly_edge_dist(pt: Point2, poly: &[Point2]) -> f64 {
+    let n = poly.len();
+    if n < 2 {
+        return f64::INFINITY;
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let d = point_to_segment_dist(pt, poly[i], poly[(i + 1) % n]);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn poly_crosses_segment(a: Point2, b: Point2, poly: &[Point2]) -> bool {
+    let n = poly.len();
+    if n < 2 {
+        return false;
+    }
+    for i in 0..n {
+        if segments_intersect(a, b, poly[i], poly[(i + 1) % n]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn avoid_circle_blocked(
+    pt: Point2,
+    avoid_circles: &[([f64; 2], f64)],
+    start: Point2,
+    goal: Point2,
+) -> bool {
+    for &(c, r) in avoid_circles {
+        if r <= 0.0 {
+            continue;
+        }
+        let d = dist(pt, c);
+        if d < r + 0.02 {
+            let start_d = dist(start, c);
+            let can_exit_start =
+                start_d < r + 0.02 && dist(pt, start) <= 0.45 && d >= start_d - 0.06;
+            let can_enter_goal = dist(goal, c) < r + 0.02 && dist(pt, goal) <= 0.25;
+            if !can_exit_start && !can_enter_goal {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn corridor_point_ok(
+    pt: Point2,
+    outer: &[Point2],
+    holes: &[Vec<Point2>],
+    avoid_circles: &[([f64; 2], f64)],
+    hard_margin: f64,
+    start: Point2,
+    goal: Point2,
+    start_inside_outer: bool,
+    goal_inside_outer: bool,
+) -> bool {
+    for h in holes {
+        if h.len() < 3 {
+            continue;
+        }
+        if point_in_polygon(pt, h) || min_poly_edge_dist(pt, h) < hard_margin {
+            return false;
+        }
+    }
+    if avoid_circle_blocked(pt, avoid_circles, start, goal) {
+        return false;
+    }
+    if outer.len() >= 3 {
+        let in_outer = point_in_polygon(pt, outer);
+        if in_outer && min_poly_edge_dist(pt, outer) >= hard_margin {
+            return true;
+        }
+        // Allow exiting/entering dock or connect_road endpoints located outside the zone polygon,
+        // or stepping away when `start` starts closer than `hard_margin` to a zone edge.
+        if !start_inside_outer && dist(pt, start) <= 0.75 {
+            return true;
+        }
+        if !goal_inside_outer && dist(pt, goal) <= 0.75 {
+            return true;
+        }
+        if start_inside_outer && in_outer && dist(pt, start) <= hard_margin + 0.10 {
+            return true;
+        }
+        if goal_inside_outer && in_outer && dist(pt, goal) <= hard_margin + 0.10 {
+            return true;
+        }
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn corridor_segment_ok(
+    a: Point2,
+    b: Point2,
+    outer: &[Point2],
+    holes: &[Vec<Point2>],
+    avoid_circles: &[([f64; 2], f64)],
+    hard_margin: f64,
+    start: Point2,
+    goal: Point2,
+    start_inside_outer: bool,
+    goal_inside_outer: bool,
+) -> bool {
+    let l = dist(a, b);
+    if l < 1e-4 {
+        return corridor_point_ok(
+            a,
+            outer,
+            holes,
+            avoid_circles,
+            hard_margin,
+            start,
+            goal,
+            start_inside_outer,
+            goal_inside_outer,
+        );
+    }
+    for h in holes {
+        if h.len() >= 3 && poly_crosses_segment(a, b, h) {
+            return false;
+        }
+    }
+    let tube_active = (!start_inside_outer && (dist(a, start) <= 0.75 || dist(b, start) <= 0.75))
+        || (!goal_inside_outer && (dist(a, goal) <= 0.75 || dist(b, goal) <= 0.75));
+    if outer.len() >= 3 && !tube_active && poly_crosses_segment(a, b, outer) {
+        return false;
+    }
+    let steps = (l / 0.05).ceil().max(2.0) as usize;
+    for s in 0..=steps {
+        let pt = lerp(a, b, s as f64 / steps as f64);
+        if !corridor_point_ok(
+            pt,
+            outer,
+            holes,
+            avoid_circles,
+            hard_margin,
+            start,
+            goal,
+            start_inside_outer,
+            goal_inside_outer,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_corridor_astar(
+    start: Point2,
+    goal: Point2,
+    outer: &[Point2],
+    holes: &[Vec<Point2>],
+    avoid_circles: &[([f64; 2], f64)],
+    hard_margin: f64,
+    soft_clearance_m: f64,
+    start_inside_outer: bool,
+    goal_inside_outer: bool,
+) -> Option<Vec<Point2>> {
+    let mut bb = BBox {
+        min_x: start[0].min(goal[0]),
+        min_y: start[1].min(goal[1]),
+        max_x: start[0].max(goal[0]),
+        max_y: start[1].max(goal[1]),
+    };
+    for &p in outer {
+        bb.expand(p);
+    }
+    for &(c, r) in avoid_circles {
+        bb.expand([c[0] - r, c[1] - r]);
+        bb.expand([c[0] + r, c[1] + r]);
+    }
+    let bb = bb.pad(0.85);
+    let max_span = bb.width().max(bb.height()).max(1.0);
+    let mut res = (max_span / 300.0).max(0.14);
+    let mut gw = ((bb.width() / res).ceil() as usize).max(2);
+    let mut gh = ((bb.height() / res).ceil() as usize).max(2);
+    if gw * gh > 60_000 {
+        let scale = ((gw * gh) as f64 / 55_000.0).sqrt();
+        res *= scale;
+        gw = ((bb.width() / res).ceil() as usize).max(2);
+        gh = ((bb.height() / res).ceil() as usize).max(2);
+    }
+
+    let n = gw * gh;
+    let cell_xy = |gx: usize, gy: usize| -> Point2 {
+        [
+            bb.min_x + (gx as f64 + 0.5) * res,
+            bb.min_y + (gy as f64 + 0.5) * res,
+        ]
+    };
+    let to_cell = |pt: Point2| -> (usize, usize) {
+        let gx = (((pt[0] - bb.min_x) / res).floor() as isize).clamp(0, gw as isize - 1) as usize;
+        let gy = (((pt[1] - bb.min_y) / res).floor() as isize).clamp(0, gh as isize - 1) as usize;
+        (gx, gy)
+    };
+
+    let mut free = vec![false; n];
+    let mut penalty = vec![0.0f64; n];
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let pt = cell_xy(gx, gy);
+            if corridor_point_ok(
+                pt,
+                outer,
+                holes,
+                avoid_circles,
+                hard_margin,
+                start,
+                goal,
+                start_inside_outer,
+                goal_inside_outer,
+            ) {
+                let idx = gy * gw + gx;
+                free[idx] = true;
+                if soft_clearance_m > 1e-3 {
+                    let mut wd = if outer.len() >= 3 {
+                        min_poly_edge_dist(pt, outer)
+                    } else {
+                        f64::INFINITY
+                    };
+                    for h in holes {
+                        if h.len() >= 3 {
+                            wd = wd.min(min_poly_edge_dist(pt, h));
+                        }
+                    }
+                    if wd < soft_clearance_m {
+                        penalty[idx] = 1.8 * (1.0 - (wd / soft_clearance_m).clamp(0.0, 1.0));
+                    }
+                }
+            }
+        }
+    }
+
+    let snap_free = |pt: Point2| -> Option<(usize, usize)> {
+        let (gx0, gy0) = to_cell(pt);
+        if free[gy0 * gw + gx0] {
+            return Some((gx0, gy0));
+        }
+        for rad in 1..=8isize {
+            let mut best: Option<(f64, (usize, usize))> = None;
+            for dy in -rad..=rad {
+                for dx in -rad..=rad {
+                    let nx = gx0 as isize + dx;
+                    let ny = gy0 as isize + dy;
+                    if nx < 0 || ny < 0 || nx >= gw as isize || ny >= gh as isize {
+                        continue;
+                    }
+                    let (ux, uy) = (nx as usize, ny as usize);
+                    if !free[uy * gw + ux] {
+                        continue;
+                    }
+                    let d = dist(cell_xy(ux, uy), pt);
+                    if best.map_or(true, |(bd, _)| d < bd) {
+                        best = Some((d, (ux, uy)));
+                    }
+                }
+            }
+            if let Some((_, c)) = best {
+                return Some(c);
+            }
+        }
+        None
+    };
+
+    let (sa, sb) = (snap_free(start)?, snap_free(goal)?);
+    let s_idx = sa.1 * gw + sa.0;
+    let g_idx = sb.1 * gw + sb.0;
+
+    let mut g_cost = vec![f64::INFINITY; n];
+    let mut parent = vec![usize::MAX; n];
+    let mut heap = BinaryHeap::new();
+    g_cost[s_idx] = 0.0;
+    let h_est = |gx: usize, gy: usize| -> f64 {
+        let dx = (gx as f64 - sb.0 as f64).abs();
+        let dy = (gy as f64 - sb.1 as f64).abs();
+        let dmin = dx.min(dy);
+        let dmax = dx.max(dy);
+        (dmax - dmin + dmin * std::f64::consts::SQRT_2) * res
+    };
+    heap.push(HeapNode {
+        f: h_est(sa.0, sa.1),
+        g: 0.0,
+        idx: s_idx,
+    });
+
+    const DIRS: [(isize, isize, f64); 8] = [
+        (1, 0, 1.0),
+        (-1, 0, 1.0),
+        (0, 1, 1.0),
+        (0, -1, 1.0),
+        (1, 1, std::f64::consts::SQRT_2),
+        (1, -1, std::f64::consts::SQRT_2),
+        (-1, 1, std::f64::consts::SQRT_2),
+        (-1, -1, std::f64::consts::SQRT_2),
+    ];
+
+    let mut found = false;
+    while let Some(node) = heap.pop() {
+        if node.idx == g_idx {
+            found = true;
+            break;
+        }
+        if node.g > g_cost[node.idx] + 1e-9 {
+            continue;
+        }
+        let gx = node.idx % gw;
+        let gy = node.idx / gw;
+        for (dx, dy, mult) in DIRS {
+            let nx = gx as isize + dx;
+            let ny = gy as isize + dy;
+            if nx < 0 || ny < 0 || nx >= gw as isize || ny >= gh as isize {
+                continue;
+            }
+            let (ux, uy) = (nx as usize, ny as usize);
+            let n_idx = uy * gw + ux;
+            if !free[n_idx] {
+                continue;
+            }
+            // Prevent diagonal corner cutting through blocked cells.
+            if dx != 0 && dy != 0 {
+                if !free[gy * gw + ux] || !free[uy * gw + gx] {
+                    continue;
+                }
+            }
+            let step_len = mult * res;
+            let ng = node.g + step_len * (1.0 + penalty[n_idx]);
+            if ng + 1e-9 < g_cost[n_idx] {
+                g_cost[n_idx] = ng;
+                parent[n_idx] = node.idx;
+                heap.push(HeapNode {
+                    f: ng + h_est(ux, uy),
+                    g: ng,
+                    idx: n_idx,
+                });
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+
+    let mut raw: Vec<Point2> = Vec::new();
+    let mut cur = g_idx;
+    while cur != usize::MAX {
+        raw.push(cell_xy(cur % gw, cur / gw));
+        if cur == s_idx {
+            break;
+        }
+        cur = parent[cur];
+    }
+    raw.reverse();
+    let mut poly: Vec<Point2> = Vec::with_capacity(raw.len() + 2);
+    push_dedup(&mut poly, start);
+    for p in raw {
+        push_dedup(&mut poly, p);
+    }
+    push_dedup(&mut poly, goal);
+    if poly.len() <= 2 {
+        return Some(poly);
+    }
+
+    // Greedy line-of-sight string-pulling keeping >= hard_margin clearance.
+    let mut pulled: Vec<Point2> = vec![poly[0]];
+    let mut i = 0usize;
+    while i + 1 < poly.len() {
+        let mut best_j = i + 1;
+        for j in (i + 2..poly.len()).rev() {
+            if corridor_segment_ok(
+                poly[i],
+                poly[j],
+                outer,
+                holes,
+                avoid_circles,
+                hard_margin,
+                start,
+                goal,
+                start_inside_outer,
+                goal_inside_outer,
+            ) {
+                best_j = j;
+                break;
+            }
+        }
+        push_dedup(&mut pulled, poly[best_j]);
+        i = best_j;
+    }
+    Some(pulled)
+}
+
+/// Polygon- and obstacle-constrained 2D octile A* corridor planner (stock `AstarPlanner` parity).
+/// Returns a string-pulled waypoint list `[start, ..., goal]` favoring corridor centerlines.
+pub fn plan_corridor_path(
+    start: Point2,
+    goal: Point2,
+    outer: &[Point2],
+    holes: &[Vec<Point2>],
+    avoid_circles: &[([f64; 2], f64)],
+    clearance_m: f64,
+) -> Option<Vec<Point2>> {
+    if dist(start, goal) < 1e-3 {
+        return Some(vec![start, goal]);
+    }
+    if outer.len() < 3 && holes.is_empty() {
+        let blocked = avoid_circles.iter().any(|&(c, r)| {
+            r > 0.0 && point_to_segment_dist(c, start, goal) < r
+        });
+        if !blocked {
+            return Some(vec![start, goal]);
+        }
+    }
+    let start_inside_outer = outer.len() >= 3 && point_in_polygon(start, outer);
+    let goal_inside_outer = outer.len() >= 3 && point_in_polygon(goal, outer);
+    let soft_clear = clearance_m.max(0.20);
+    if corridor_segment_ok(
+        start,
+        goal,
+        outer,
+        holes,
+        avoid_circles,
+        soft_clear,
+        start,
+        goal,
+        start_inside_outer,
+        goal_inside_outer,
+    ) {
+        return Some(vec![start, goal]);
+    }
+    if let Some(path) = run_corridor_astar(
+        start,
+        goal,
+        outer,
+        holes,
+        avoid_circles,
+        0.20,
+        soft_clear,
+        start_inside_outer,
+        goal_inside_outer,
+    ) {
+        return Some(path);
+    }
+    run_corridor_astar(
+        start,
+        goal,
+        outer,
+        holes,
+        avoid_circles,
+        0.06,
+        soft_clear,
+        start_inside_outer,
+        goal_inside_outer,
+    )
+}
+
 fn push_dedup(path: &mut Vec<Point2>, pt: Point2) {
     if let Some(&last) = path.last() {
         if dist(last, pt) < 1e-4 {
@@ -1498,5 +1960,44 @@ mod tests {
                 .fold(0.0_f64, f64::max)
         };
         assert!(max_len(&p6) < max_len(&p4) - 0.5, "p6={} vs p4={}", max_len(&p6), max_len(&p4));
+    }
+
+    #[test]
+    fn plan_corridor_path_routes_around_l_corridor_and_yucca_avoid_zone() {
+        // Real YUKA mini 2 corridor west indentation (v068..v070) and East hedge (v028..v030).
+        let outer = vec![
+            [4.18, -0.94],
+            [3.99, 0.07],
+            [3.78, 0.69],
+            [3.74, 1.53],
+            [1.32, 1.49],
+            [1.41, 1.04],
+            [1.41, 0.28],
+            [0.49, -0.26],
+            [0.49, -0.94],
+        ];
+        let avoid = [([2.26, 0.67], 0.45)];
+        let path = plan_corridor_path([2.98, 0.80], [1.45, -0.057], &outer, &[], &avoid, 0.42)
+            .expect("corridor path");
+        assert!(path.len() >= 3, "expected detour waypoints, got {:?}", path);
+        // Verify dense samples stay clear of the Yucca avoid circle and stay East until y <= 0.22.
+        for w in path.windows(2) {
+            for s in 0..=20 {
+                let p = lerp(w[0], w[1], s as f64 / 20.0);
+                assert!(
+                    dist(p, [2.26, 0.67]) >= 0.44,
+                    "path cut through Yucca circle at {:?}",
+                    p
+                );
+                if p[1] > 0.25 {
+                    assert!(
+                        p[0] >= 2.55,
+                        "path should stay East of Yucca while y>0.25, got {:?}",
+                        p
+                    );
+                }
+            }
+        }
+        assert!(dist(*path.last().unwrap(), [1.45, -0.057]) < 1e-3);
     }
 }

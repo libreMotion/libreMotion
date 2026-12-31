@@ -19,9 +19,10 @@ pub use garden::{
     DEFAULT_GPS_ANCHOR_LON,
 };
 pub use geometry::{
-    bbox, inset_polygon_per_edge, normalize_ccw, plan_coverage, plan_coverage_with_edge_margins,
-    point_in_polygon, point_in_region, polygon_area, polygon_is_simple, polygon_perimeter,
-    polygon_signed_area, polyline_length, BBox, CoveragePlan, PlanOptions, Point2,
+    bbox, inset_polygon_per_edge, normalize_ccw, plan_corridor_path, plan_coverage,
+    plan_coverage_with_edge_margins, point_in_polygon, point_in_region, polygon_area,
+    polygon_is_simple, polygon_perimeter, polygon_signed_area, polyline_length, BBox,
+    CoveragePlan, PlanOptions, Point2,
 };
 pub use pcd::{PcdHeader, PointCloud};
 pub use render::{

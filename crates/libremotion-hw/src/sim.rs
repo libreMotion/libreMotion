@@ -235,7 +235,11 @@ impl SimulationBackend {
             tilt_exceeded: false,
             estop_active: false,
             obstacle: self.shield.evaluate(&[]),
-            ..SafetyInputs::default()
+            obstacle_sectors_m: [99.9; 4],
+            ir_sensor_pair: [0, 0],
+            charging: false,
+            roll_rad: 0.0,
+            pitch_rad: 0.0,
         }
     }
 
@@ -411,10 +415,18 @@ impl HardwareBackend for SimulationBackend {
                     self.blade_rpm = 0.0;
                 } else {
                     let cur = Pose3D::from_xyz_rpy(self.pose.x, self.pose.y, 0.0, 0.0, 0.0, self.pose.yaw);
-                    self.navigator.start_return_to_dock(
+                    let zone = self.garden.zones.elements.first();
+                    let outer = zone.map(|z| z.polygon());
+                    let holes = zone
+                        .map(|z| self.garden.zone_holes(z.id))
+                        .unwrap_or_default();
+                    self.navigator.start_return_to_dock_routed(
                         cur,
                         &self.garden.charger_pose.charge_pos_0,
                         &self.garden.connect_road.roads,
+                        outer.as_deref(),
+                        &holes,
+                        &[],
                     );
                     self.last_nav_phase = self.navigator.phase();
                     self.mode = MowerMode::Returning;
@@ -593,10 +605,18 @@ impl HardwareBackend for SimulationBackend {
                         0.0,
                         self.pose.yaw,
                     );
-                    self.navigator.start_return_to_dock(
+                    let zone = self.garden.zones.elements.first();
+                    let outer = zone.map(|z| z.polygon());
+                    let holes = zone
+                        .map(|z| self.garden.zone_holes(z.id))
+                        .unwrap_or_default();
+                    self.navigator.start_return_to_dock_routed(
                         cur,
                         &self.garden.charger_pose.charge_pos_0,
                         &self.garden.connect_road.roads,
+                        outer.as_deref(),
+                        &holes,
+                        &[],
                     );
                     self.mode = MowerMode::Returning;
                     self.blade_rpm = 0.0;
