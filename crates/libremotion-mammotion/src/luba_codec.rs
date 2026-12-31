@@ -1364,7 +1364,7 @@ pub async fn handle_inbound_luba_with_ctx(
                 }
             }
             if req_ids.is_empty() {
-                req_ids = (1..=10).collect();
+                req_ids = (1..=11).collect();
             }
             let (st, params) = {
                 let guard = backend.lock().await;
@@ -1429,6 +1429,18 @@ pub async fn handle_inbound_luba_with_ctx(
                         );
                         cfg.message(11, &rp);
                     }
+                    10 => {
+                        let mut cp = PbWriter::new();
+                        cp.int32(1, i32::from(st.settings.child_protection));
+                        cp.int32(2, params.get_i64("batch_child_pro_mode").unwrap_or(0) as i32);
+                        cfg.message(12, &cp);
+                    }
+                    11 => {
+                        let mut rm = PbWriter::new();
+                        rm.int32(1, i32::from(st.settings.reverse_safety_mode));
+                        rm.int32(2, params.get_i64("batch_reverse_mode_arg").unwrap_or(0) as i32);
+                        cfg.message(13, &rm);
+                    }
                     _ => continue,
                 }
                 rsp.message(2, &cfg);
@@ -1465,7 +1477,7 @@ pub async fn handle_inbound_luba_with_ctx(
                 while let Ok(Some((cf, cv))) = cr.next_field() {
                     if cf == 1 {
                         cfg_id = cv.as_u32().unwrap_or(0);
-                    } else if (2..=11).contains(&cf) {
+                    } else if (2..=13).contains(&cf) {
                         if let Some(b) = cv.as_bytes() {
                             inner_opt = Some((cf, b));
                         }
@@ -1538,6 +1550,30 @@ pub async fn handle_inbound_luba_with_ctx(
                                 .garden_mut()
                                 .user_system_param
                                 .set_i64("batch_speed_mode", v1 as i64);
+                            params_dirty = true;
+                        }
+                        12 => {
+                            let _ = guard.set_param(ParamUpdate::ChildProtection(v1 != 0));
+                            guard
+                                .garden_mut()
+                                .user_system_param
+                                .set_i64("child_safety", i64::from(v1 != 0));
+                            guard
+                                .garden_mut()
+                                .user_system_param
+                                .set_i64("batch_child_pro_mode", v2 as i64);
+                            params_dirty = true;
+                        }
+                        13 => {
+                            let _ = guard.set_param(ParamUpdate::ReverseSafetyMode(v1 != 0));
+                            guard
+                                .garden_mut()
+                                .user_system_param
+                                .set_i64("reverse_safety_mode", i64::from(v1 != 0));
+                            guard
+                                .garden_mut()
+                                .user_system_param
+                                .set_i64("batch_reverse_mode_arg", v2 as i64);
                             params_dirty = true;
                         }
                         _ => {}
@@ -3059,19 +3095,23 @@ pub async fn handle_inbound_luba_with_ctx(
             )]
         }
 
-        // MctlDriver.DrvSessionCtrlReq (12, 18)
+        // MctlDriver.DrvSessionCtrlReq (12, 18) -> DrvSessionCtrlAck (12, 19)
         (12, 18) => {
             let mut ctrl_seq = 0u32;
             let mut lin = 0i32;
             let mut ang = 0i32;
+            let mut ctrl_mode = 0u32;
             let mut app_ts = 0u64;
+            let mut _session_ts = 0u64;
             let mut sr = PbReader::new(sub_bytes);
             while let Ok(Some((f, v))) = sr.next_field() {
                 match f {
                     1 => ctrl_seq = v.as_u32().unwrap_or(0),
                     2 => lin = v.as_i32().unwrap_or(0),
                     3 => ang = v.as_i32().unwrap_or(0),
+                    4 => ctrl_mode = v.as_u32().unwrap_or(0),
                     5 => app_ts = v.as_u64().unwrap_or(0),
+                    6 => _session_ts = v.as_u64().unwrap_or(0),
                     _ => {}
                 }
             }
@@ -3083,12 +3123,17 @@ pub async fn handle_inbound_luba_with_ctx(
                 angular,
                 blades: false,
             });
+            let st = guard.get_state();
+            drop(guard);
             let mut ack = PbWriter::new();
             ack.uint32(1, ctrl_seq);
             ack.uint64(2, app_ts);
             ack.uint64(3, unix_timestamp_ms());
-            ack.int32(4, 0); // DRV_SESSION_CTRL_OK
+            ack.uint32(4, 0); // DRV_SESSION_CTRL_OK
             ack.bool_field(5, true);
+            ack.float_always(6, st.ground_speed_mps);
+            ack.uint32(7, ctrl_mode);
+            ack.int32(8, st.battery_pct.round().clamp(0.0, 100.0) as i32);
             let mut drv = PbWriter::new();
             drv.message(19, &ack);
             vec![wrap_luba(
@@ -3101,6 +3146,41 @@ pub async fn handle_inbound_luba_with_ctx(
                 &drv,
             )]
         }
+
+        // MctlDriver.DrvSessionExitAppNfty (12, 20) -> DrvSessionExitNfty (12, 21)
+        (12, 20) => {
+            let mut exit_seq = 0u32;
+            let mut sr = PbReader::new(sub_bytes);
+            while let Ok(Some((f, v))) = sr.next_field() {
+                if f == 2 {
+                    exit_seq = v.as_u32().unwrap_or(0);
+                }
+            }
+            let mut guard = backend.lock().await;
+            let _ = guard.send_command(MowerCommand::ManualDrive {
+                linear: 0.0,
+                angular: 0.0,
+                blades: false,
+            });
+            drop(guard);
+            let mut nfty = PbWriter::new();
+            nfty.uint32(1, exit_seq);
+            nfty.int32(2, 0);
+            let mut drv = PbWriter::new();
+            drv.message(21, &nfty);
+            vec![wrap_luba(
+                MSG_TYPE_EMBED_DRIVER,
+                DEV_MAINCTL,
+                sender,
+                MSG_ATTR_RESP,
+                seqs,
+                12,
+                &drv,
+            )]
+        }
+
+        // Inbound acks/notifications require no reply.
+        (12, 19) | (12, 21) => Vec::new(),
 
         // MctlDriver.DrvKnifeHeight (12, 2 | 4)
         (12, 2) | (12, 4) => {
@@ -3995,6 +4075,71 @@ mod tests {
             }
         }
         assert_eq!(count, 2);
+
+        // 2.3.35.18 batchcfg id=10 (ChildProtection, field 12) and id=11 (ReverseMode, field 13).
+        let mut cp = PbWriter::new();
+        cp.int32(1, 1);
+        cp.int32(2, 2);
+        let mut c10 = PbWriter::new();
+        c10.uint32(1, 10);
+        c10.message(12, &cp);
+
+        let mut rm = PbWriter::new();
+        rm.int32(1, 0);
+        rm.int32(2, 1);
+        let mut c11 = PbWriter::new();
+        c11.uint32(1, 11);
+        c11.message(13, &rm);
+
+        let mut set_req2 = PbWriter::new();
+        set_req2.int32(1, 2);
+        set_req2.message(2, &c10);
+        set_req2.message(2, &c11);
+        let mut sys_set2 = PbWriter::new();
+        sys_set2.message(85, &set_req2);
+        let raw_set2 = wrap_inbound(MSG_TYPE_EMBED_SYS, 10, &sys_set2, 57);
+        let rsp_set2 = handle_inbound_luba(&raw_set2, TransportSource::CloudMqtt, &creds, true, &backend).await;
+        assert!(read_sub_msg(&rsp_set2[0], 10, 86).is_some());
+
+        let st2 = backend.lock().await.get_state();
+        assert!(st2.settings.child_protection);
+        assert!(!st2.settings.reverse_safety_mode);
+
+        let mut q_req2 = PbWriter::new();
+        q_req2.int32(1, 2);
+        q_req2.packed_uint32(2, &[10, 11]);
+        let mut sys_q2 = PbWriter::new();
+        sys_q2.message(83, &q_req2);
+        let raw_q2 = wrap_inbound(MSG_TYPE_EMBED_SYS, 10, &sys_q2, 58);
+        let rsp_q2 = handle_inbound_luba(&raw_q2, TransportSource::CloudMqtt, &creds, true, &backend).await;
+        let (_, qbody2) = read_sub_msg(&rsp_q2[0], 10, 84).expect("batch query 10/11 resp");
+        let mut count2 = 0;
+        let mut qr2 = PbReader::new(&qbody2);
+        while let Ok(Some((f, _))) = qr2.next_field() {
+            if f == 2 {
+                count2 += 1;
+            }
+        }
+        assert_eq!(count2, 2);
+
+        // 2.3.35.18 MctlDriver.DrvSessionExitAppNfty (12, 20) -> zero manual drive + (12, 21) ack.
+        let mut exit_req = PbWriter::new();
+        exit_req.string(1, "sess-abc");
+        exit_req.uint32(2, 99);
+        let mut drv_exit = PbWriter::new();
+        drv_exit.message(20, &exit_req);
+        let raw_exit = wrap_inbound(MSG_TYPE_EMBED_DRIVER, 12, &drv_exit, 59);
+        let rsp_exit = handle_inbound_luba(&raw_exit, TransportSource::CloudMqtt, &creds, true, &backend).await;
+        let (echo_exit, ebody) = read_sub_msg(&rsp_exit[0], 12, 21).expect("DrvSessionExitNfty");
+        assert_eq!(echo_exit, 59);
+        let mut er = PbReader::new(&ebody);
+        let mut ack_seq = 0u32;
+        while let Ok(Some((f, v))) = er.next_field() {
+            if f == 1 {
+                ack_seq = v.as_u32().unwrap_or(0);
+            }
+        }
+        assert_eq!(ack_seq, 99);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

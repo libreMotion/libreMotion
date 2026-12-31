@@ -1,8 +1,8 @@
 //! Async Mammotion MIOT MQTT 3.1.1 client over strict verified TLS 1.2/1.3.
 
 use crate::config::{
-    bootstrap_miot_endpoint_https, unix_timestamp_ms, unix_timestamp_sec,
-    MammotionCompatController, MammotionDeviceCreds,
+    archive_blocked_ota_manifest, bootstrap_miot_endpoint_https, unix_timestamp_ms,
+    unix_timestamp_sec, MammotionCompatController, MammotionDeviceCreds,
 };
 use crate::crypto::{base64_decode, base64_encode};
 use crate::luba_codec::{
@@ -227,6 +227,12 @@ where
 
                         // Backdoor firewall check before any service dispatch.
                         if let FilterVerdict::Blocked { reason } = inspect_mqtt_service(&topic, &val) {
+                            if reason == "mqtt:ota_upgrade_service" {
+                                let _ = archive_blocked_ota_manifest(
+                                    &controller.ota_manifest_archive_dir(),
+                                    payload,
+                                );
+                            }
                             controller.record_blocked_backdoor(reason);
                             if let Some(reply_topic) = build_reply_topic(&topic) {
                                 let deny = json!({

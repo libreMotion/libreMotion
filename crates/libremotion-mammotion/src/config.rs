@@ -428,6 +428,14 @@ impl MammotionCompatController {
         self.snapshot().ble_pairing_open
     }
 
+    pub fn ota_manifest_archive_dir(&self) -> PathBuf {
+        self.state_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/userdata"))
+            .join("ota-manifests")
+    }
+
     pub fn set_cloud_enabled(&self, enabled: bool) {
         let toggles = {
             let mut guard = self.inner.lock().unwrap();
@@ -594,6 +602,99 @@ pub fn write_json_private<T: Serialize>(path: &Path, val: &T) -> Result<(), Stri
     Ok(())
 }
 
+pub const MAX_OTA_MANIFEST_BYTES: usize = 65_536;
+pub const MAX_OTA_MANIFEST_FILES: usize = 32;
+
+/// Passively archive a blocked `ota_upgrade_service` JSON manifest under `archive_dir` (`0600`)
+/// without fetching, verifying, or executing any firmware update.
+pub fn archive_blocked_ota_manifest(archive_dir: &Path, raw_payload: &[u8]) -> Result<PathBuf, String> {
+    if raw_payload.len() > MAX_OTA_MANIFEST_BYTES {
+        return Err(format!(
+            "OTA manifest payload {} exceeds max {} bytes",
+            raw_payload.len(),
+            MAX_OTA_MANIFEST_BYTES
+        ));
+    }
+    let val: Value = serde_json::from_slice(raw_payload).map_err(|e| e.to_string())?;
+    let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+    if method != "thing.service.ota_upgrade_service" {
+        return Err("not an ota_upgrade_service manifest".to_string());
+    }
+
+    let raw_ver = val
+        .get("params")
+        .and_then(|p| match p {
+            Value::Object(m) => m
+                .get("version")
+                .or_else(|| m.get("fw_version"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            Value::String(s) => serde_json::from_str::<Value>(s).ok().and_then(|inner| {
+                inner
+                    .get("version")
+                    .or_else(|| inner.get("fw_version"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            }),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let sanitized: String = raw_ver
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(48)
+        .collect();
+    let trimmed = sanitized.trim_matches('.').trim_matches('-').trim_matches('_');
+    let filename = if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown") {
+        format!("{}.json", trimmed)
+    } else {
+        // Stable FNV-1a 32-bit suffix avoids colliding unknown manifests.
+        let mut h: u32 = 0x811c_9dc5;
+        for &b in raw_payload {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        format!("unknown-{:08x}.json", h)
+    };
+
+    fs::create_dir_all(archive_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(archive_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let dest = archive_dir.join(&filename);
+    if !dest.exists() {
+        write_json_private(&dest, &val)?;
+        prune_old_manifests(archive_dir, MAX_OTA_MANIFEST_FILES);
+    }
+    Ok(dest)
+}
+
+fn prune_old_manifests(dir: &Path, keep: usize) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .filter_map(|p| {
+            let mtime = fs::metadata(&p).ok()?.modified().ok()?;
+            Some((mtime, p))
+        })
+        .collect();
+    if entries.len() <= keep {
+        return;
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in entries.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 pub fn unix_timestamp_sec() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -682,6 +783,49 @@ mod tests {
         fs::write(&uid, "00112233445566778899AABB\n").unwrap();
         let creds2 = MammotionDeviceCreds::load(&devname, &mqtt_cfg, &uid).unwrap();
         assert_eq!(creds2.soc_uid, "00112233445566778899aabb");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archives_blocked_ota_manifest_safely_and_enforces_limits() {
+        let dir = std::env::temp_dir().join(format!("lm-ota-arch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let ok_manifest = serde_json::json!({
+            "method": "thing.service.ota_upgrade_service",
+            "id": "123",
+            "params": { "version": "2.3.35.18", "modules": [] }
+        })
+        .to_string();
+        let saved = archive_blocked_ota_manifest(&dir, ok_manifest.as_bytes()).expect("archive");
+        assert_eq!(saved.file_name().unwrap(), "2.3.35.18.json");
+        assert!(saved.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&saved).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Path traversal in version is flattened safely inside archive_dir.
+        let evil = serde_json::json!({
+            "method": "thing.service.ota_upgrade_service",
+            "id": "124",
+            "params": { "version": "../../etc/passwd" }
+        })
+        .to_string();
+        let evil_saved = archive_blocked_ota_manifest(&dir, evil.as_bytes()).expect("sanitize");
+        assert_eq!(evil_saved.parent(), Some(dir.as_path()));
+        assert!(!evil_saved.to_string_lossy().contains(".."));
+
+        // Oversized payload is rejected.
+        let big = vec![b' '; MAX_OTA_MANIFEST_BYTES + 1];
+        assert!(archive_blocked_ota_manifest(&dir, &big).is_err());
+
+        // Non-OTA method is ignored.
+        let other = serde_json::json!({"method": "thing.service.other", "params": {"version": "1.0"}}).to_string();
+        assert!(archive_blocked_ota_manifest(&dir, other.as_bytes()).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

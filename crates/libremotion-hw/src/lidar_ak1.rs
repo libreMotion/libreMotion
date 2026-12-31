@@ -4,9 +4,40 @@ pub const DEFAULT_LIDAR_BAUD: u32 = 4_000_000;
 
 pub const AK1_MSOP_MAGIC: [u8; 4] = [0x5A, 0xFF, 0x55, 0xAA];
 pub const AK1_MSOP_LEN: usize = 104;
+pub const AK1_IMU_LEN: usize = 51;
 pub const AK1_DIFOP_LEN: usize = 337;
+pub const AK1_PKT_TYPE_MSOP: u8 = 0x01;
+pub const AK1_PKT_TYPE_IMU: u8 = 0x02;
+pub const AK1_PKT_TYPE_DIFOP: u8 = 0x03;
 pub const AK1_CHANNEL_COUNT: usize = 24;
 pub const AK1_CMD_PREFIX: [u8; 6] = [0x5A, 0xFF, 0x00, 0x00, 0x00, 0x04];
+
+/// AK1 bracket blind-sector azimuth intervals (deg) in LiDAR frame (`0 = +x_lidar`, CCW),
+/// from Mammotion `2.3.35.18` `lidar_motion_proto.yaml` `fuse_sectors_by_lidar.AK1`.
+pub const AK1_BLIND_SECTORS_DEG: [(f32, f32); 6] = [
+    (10.0, 20.0),
+    (100.0, 109.0),
+    (125.0, 135.0),
+    (-21.0, -13.0),
+    (-114.0, -100.0),
+    (-140.0, -131.0),
+];
+/// Maximum XY range (meters) within which returns in `AK1_BLIND_SECTORS_DEG` are treated as
+/// close-range bracket self-reflections.
+pub const AK1_BRACKET_SELF_HIT_RADIUS_M: f32 = 0.22;
+
+/// Returns `true` when a LiDAR-frame point lies inside the close-range mounting bracket blind
+/// sector zone defined by `AK1_BLIND_SECTORS_DEG`.
+pub fn is_ak1_bracket_self_hit(lidar_pt: [f32; 3]) -> bool {
+    let r_xy = lidar_pt[0].hypot(lidar_pt[1]);
+    if !r_xy.is_finite() || r_xy >= AK1_BRACKET_SELF_HIT_RADIUS_M {
+        return false;
+    }
+    let yaw_deg = lidar_pt[1].atan2(lidar_pt[0]).to_degrees();
+    AK1_BLIND_SECTORS_DEG
+        .iter()
+        .any(|&(lo, hi)| yaw_deg >= lo && yaw_deg <= hi)
+}
 
 /// Verified from `lidar` `.data` (`RSDecoderConstParam` at `0x470758`..`0x470793`).
 pub const AK1_DISTANCE_MIN_M: f32 = 0.1;
@@ -238,6 +269,7 @@ pub struct Ak1ScanAssembler {
     angles: Ak1ChannelAngles,
     last_azimuth_raw: Option<u16>,
     current_scan: Vec<[f32; 3]>,
+    pub filter_bracket_self_hits: bool,
 }
 
 impl Default for Ak1ScanAssembler {
@@ -252,6 +284,7 @@ impl Ak1ScanAssembler {
             angles,
             last_azimuth_raw: None,
             current_scan: Vec::new(),
+            filter_bracket_self_hits: true,
         }
     }
 
@@ -294,7 +327,12 @@ impl Ak1ScanAssembler {
 
         let pts = pkt.to_cartesian_points_with_angles(&self.angles, block_az_delta);
         if !pts.is_empty() {
-            self.current_scan.extend(pts);
+            if self.filter_bracket_self_hits {
+                self.current_scan
+                    .extend(pts.into_iter().filter(|&p| !is_ak1_bracket_self_hit(p)));
+            } else {
+                self.current_scan.extend(pts);
+            }
         }
         self.last_azimuth_raw = Some(pkt.azimuth_raw);
         completed
@@ -349,14 +387,29 @@ pub fn cmd_set_gap_angle(angle: u16) -> Vec<u8> {
     encode_ak1_command(&[0x2E, 0xFD, 0x16, be[0], be[1]])
 }
 
+/// Discriminated AK1 UART packet sharing `[0x5A, 0xFF, 0x55, 0xAA]` magic.
+///
+/// Verified against `sensor/lidar/lidar` (`input_serial_4m.hpp` `0x421ea8..0x421f50` and
+/// `DecoderRS0352` `0x42e180..0x42e440`): byte `5` selects `0x01` MSOP (104 B), `0x02` IMU (51 B),
+/// or `0x03` DIFOP (337 B). Sensor-to-host packets do NOT carry `crc16_x25`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ak1Packet {
+    Msop(Ak1MsopPacket),
+    Imu([u8; AK1_IMU_LEN]),
+    Difop(Ak1ChannelAngles),
+}
+
 #[derive(Default)]
 pub struct Ak1StreamParser {
     buf: Vec<u8>,
     pub packets_ok: u64,
+    pub difop_ok: u64,
+    pub imu_ok: u64,
+    pub sync_drops: u64,
 }
 
 impl Ak1StreamParser {
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<Ak1MsopPacket> {
+    pub fn push_packets(&mut self, bytes: &[u8]) -> Vec<Ak1Packet> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         loop {
@@ -369,16 +422,57 @@ impl Ak1StreamParser {
             if pos > 0 {
                 self.buf.drain(..pos);
             }
-            if self.buf.len() < AK1_MSOP_LEN {
+            if self.buf.len() < 6 {
                 break;
             }
-            if let Ok(pkt) = Ak1MsopPacket::parse(&self.buf[..AK1_MSOP_LEN]) {
-                out.push(pkt);
-                self.packets_ok += 1;
+            let pkt_len = match self.buf[5] {
+                // Accept 0x00 alongside 0x01 for synthetic zero-header MSOP fixtures.
+                0x00 | AK1_PKT_TYPE_MSOP => AK1_MSOP_LEN,
+                AK1_PKT_TYPE_IMU => AK1_IMU_LEN,
+                AK1_PKT_TYPE_DIFOP => AK1_DIFOP_LEN,
+                _ => {
+                    self.sync_drops += 1;
+                    self.buf.drain(..1);
+                    continue;
+                }
+            };
+            if self.buf.len() < pkt_len {
+                break;
             }
-            self.buf.drain(..AK1_MSOP_LEN);
+            match self.buf[5] {
+                0x00 | AK1_PKT_TYPE_MSOP => {
+                    if let Ok(pkt) = Ak1MsopPacket::parse(&self.buf[..AK1_MSOP_LEN]) {
+                        out.push(Ak1Packet::Msop(pkt));
+                        self.packets_ok += 1;
+                    }
+                }
+                AK1_PKT_TYPE_IMU => {
+                    let mut raw = [0u8; AK1_IMU_LEN];
+                    raw.copy_from_slice(&self.buf[..AK1_IMU_LEN]);
+                    out.push(Ak1Packet::Imu(raw));
+                    self.imu_ok += 1;
+                }
+                AK1_PKT_TYPE_DIFOP => {
+                    if let Ok(angles) = Ak1ChannelAngles::from_difop(&self.buf[..AK1_DIFOP_LEN]) {
+                        out.push(Ak1Packet::Difop(angles));
+                        self.difop_ok += 1;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            self.buf.drain(..pkt_len);
         }
         out
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Ak1MsopPacket> {
+        self.push_packets(bytes)
+            .into_iter()
+            .filter_map(|p| match p {
+                Ak1Packet::Msop(m) => Some(m),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -495,5 +589,81 @@ mod tests {
             .expect("wraparound should emit scan");
         assert_eq!(scan.len(), AK1_CHANNEL_COUNT * 2);
         assert_eq!(asm.pending_points(), AK1_CHANNEL_COUNT);
+    }
+
+    #[test]
+    fn stream_parser_discriminates_msop_imu_difop_and_filters_bracket() {
+        let mut stream = Vec::new();
+        // Leading noise.
+        stream.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x5A, 0xFF]);
+
+        // DIFOP (337 B, buf[5] = 0x03) with calibrated ch0 vertical angle = -12.00 deg.
+        let mut difop = [0u8; AK1_DIFOP_LEN];
+        difop[0..4].copy_from_slice(&AK1_MSOP_MAGIC);
+        difop[5] = AK1_PKT_TYPE_DIFOP;
+        difop[0x52..0x54].copy_from_slice(&1200u16.to_be_bytes());
+        difop[0x82] = 0x01;
+        // Put a fake magic inside DIFOP body to confirm parser drains full 337 B.
+        difop[40..44].copy_from_slice(&AK1_MSOP_MAGIC);
+        difop[45] = AK1_PKT_TYPE_MSOP;
+        stream.extend_from_slice(&difop);
+
+        // IMU (51 B, buf[5] = 0x02).
+        let mut imu = [0u8; AK1_IMU_LEN];
+        imu[0..4].copy_from_slice(&AK1_MSOP_MAGIC);
+        imu[5] = AK1_PKT_TYPE_IMU;
+        stream.extend_from_slice(&imu);
+
+        // False sync magic with unknown packet type 0x99 -> must drop 1 byte and resync.
+        stream.extend_from_slice(&[0x5A, 0xFF, 0x55, 0xAA, 0x00, 0x99]);
+
+        // MSOP (104 B, buf[5] = 0x01) with ch0 = 1.0 m at 0 deg.
+        let mut msop = [0u8; AK1_MSOP_LEN];
+        msop[0..4].copy_from_slice(&AK1_MSOP_MAGIC);
+        msop[5] = AK1_PKT_TYPE_MSOP;
+        msop[0x10..0x12].copy_from_slice(&1000u16.to_be_bytes());
+        msop[0x12..0x14].copy_from_slice(&200u16.to_be_bytes());
+        stream.extend_from_slice(&msop);
+
+        let mut parser = Ak1StreamParser::default();
+        let mut asm = Ak1ScanAssembler::default();
+        let mut got_difop = false;
+        let mut got_imu = false;
+        let mut got_msop = false;
+
+        for chunk in stream.chunks(17) {
+            for pkt in parser.push_packets(chunk) {
+                match pkt {
+                    Ak1Packet::Difop(angles) => {
+                        got_difop = true;
+                        assert_eq!(angles.vert_cdeg[0], -1200);
+                        asm.set_angles(angles);
+                    }
+                    Ak1Packet::Imu(raw) => {
+                        got_imu = true;
+                        assert_eq!(raw[5], AK1_PKT_TYPE_IMU);
+                    }
+                    Ak1Packet::Msop(m) => {
+                        got_msop = true;
+                        assert_eq!(m.azimuth_raw, 1000);
+                        assert_eq!(m.channels[0].raw_distance, 200);
+                        asm.push_packet(&m);
+                    }
+                }
+            }
+        }
+        assert!(got_difop && got_imu && got_msop);
+        assert_eq!(parser.difop_ok, 1);
+        assert_eq!(parser.imu_ok, 1);
+        assert_eq!(parser.sync_drops, 1);
+        assert_eq!(parser.packets_ok, 1);
+        assert_eq!(asm.angles().vert_cdeg[0], -1200);
+        assert_eq!(asm.pending_points(), 1);
+
+        // Close-range return inside AK1 blind sector (15 deg, 0.15 m) is filtered; far return kept.
+        let deg15 = 15.0_f32.to_radians();
+        assert!(is_ak1_bracket_self_hit([0.15 * deg15.cos(), 0.15 * deg15.sin(), 0.05]));
+        assert!(!is_ak1_bracket_self_hit([0.80 * deg15.cos(), 0.80 * deg15.sin(), 0.05]));
+        assert!(!is_ak1_bracket_self_hit([0.15, 0.0, 0.05]));
     }
 }

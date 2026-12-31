@@ -26,6 +26,19 @@ impl Mat4 {
         }
     }
 
+    /// Rotation from VINS RFU (`+X` right, `+Y` forward, `+Z` up) to ROS FLU
+    /// (`+X` forward, `+Y` left, `+Z` up): `(x_rfu, y_rfu, z_rfu) -> (y_rfu, -x_rfu, z_rfu)`.
+    pub const fn flu_from_rfu() -> Self {
+        Self {
+            m: [
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
     pub fn from_row_major_slice(vals: &[f64]) -> Result<Self, String> {
         if vals.len() != 16 {
             return Err(format!("expected 16 matrix elements, got {}", vals.len()));
@@ -189,9 +202,16 @@ impl LidarCalibration {
         })
     }
 
-    /// Compute `body_T_lidar = body_T_cam0 * camera_T_lidar`.
+    /// Compute raw RFU `body_T_lidar = body_T_cam0 * camera_T_lidar`.
     pub fn body_t_lidar(&self, body_t_cam0: &Mat4) -> Mat4 {
         body_t_cam0.mul(&self.camera_t_lidar)
+    }
+
+    /// Compute ROS FLU `flu_body_T_lidar = flu_from_rfu * body_T_cam0 * camera_T_lidar`.
+    /// Required for `ObstacleShield`, `EkfPoseEstimator`, and `MultiResNdtMap` (`+X` forward,
+    /// `+Y` left, `+Z` up), matching `GardenMap` and `imu_icm42688.rs`.
+    pub fn flu_body_t_lidar(&self, body_t_cam0: &Mat4) -> Mat4 {
+        Mat4::flu_from_rfu().mul(&self.body_t_lidar(body_t_cam0))
     }
 
     /// Transform a slice of LiDAR-frame points `[x, y, z]` into the body frame using
@@ -292,5 +312,15 @@ mod tests {
         for axis in 0..3 {
             assert!((direct[axis] - chained[axis]).abs() < 1e-12);
         }
+
+        // Verify RFU -> FLU rotation on real factory matrices:
+        // LiDAR +Y (forward in cam0 optical +Z) maps to FLU +X (front sector);
+        // LiDAR +X (right along stereo baseline) maps to FLU -Y (right sector).
+        let flu = lidar.flu_body_t_lidar(&stereo.body_t_cam0);
+        let fwd = flu.transform_point_f64([0.0, 1.0, 0.0]);
+        assert!(fwd[0] > 0.95, "expected +X forward in FLU, got {:?}", fwd);
+        assert!(fwd[1].abs() < 0.10, "expected |Y| < 0.10 in FLU, got {:?}", fwd);
+        let right = flu.transform_point_f64([1.0, 0.0, 0.0]);
+        assert!(right[1] < -0.95, "expected -Y right in FLU, got {:?}", right);
     }
 }

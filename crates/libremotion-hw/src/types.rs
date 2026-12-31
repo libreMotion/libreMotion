@@ -120,6 +120,14 @@ pub struct MowerSettings {
     pub target_zone: String,
     #[serde(default)]
     pub blades_armed: bool,
+    #[serde(default = "default_true")]
+    pub reverse_safety_mode: bool,
+    #[serde(default)]
+    pub child_protection: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for MowerSettings {
@@ -136,6 +144,8 @@ impl Default for MowerSettings {
             headlights: false,
             target_zone: "All Zones".to_string(),
             blades_armed: false,
+            reverse_safety_mode: true,
+            child_protection: false,
         }
     }
 }
@@ -294,4 +304,6 @@ pub enum ParamUpdate {
     Headlights(bool),
     TargetZone(String),
     BladesArmed(bool),
+    ReverseSafetyMode(bool),
+    ChildProtection(bool),
 }

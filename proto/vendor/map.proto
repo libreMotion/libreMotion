@@ -1,0 +1,114 @@
+syntax = "proto3";
+
+// Recovered verbatim from embedded FileDescriptorProto in
+// 2.3.35.18 libmower_lidar_mapping_interface.so (2083 bytes).
+
+enum FactorType {
+  LOOP = 0;
+  ODOMETRY = 1;
+  MANUAL = 2;
+  GNSS = 3;
+}
+
+message ProtoVec3 {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+}
+
+message ProtoQuat {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+  double w = 4;
+}
+
+message ProtoMat3 {
+  repeated double m = 1;
+}
+
+message ProtoPose {
+  ProtoVec3 position = 1;
+  ProtoQuat rotation = 2;
+  ProtoMat3 position_cov = 3;
+  ProtoMat3 rotation_cov = 4;
+  ProtoMat3 position_rotation_var = 5;
+}
+
+message ProtoTimedPose {
+  double timestamp = 1;
+  ProtoPose pose = 2;
+}
+
+message ProtoLocalMap {
+  repeated float resolutions = 1;
+  float yaw_offset_angle_begin = 2;
+  float yaw_offset_angle_end = 3;
+  float horizontal_fov = 4;
+}
+
+message ProtoGnssData {
+  ProtoVec3 pos = 1;
+  ProtoVec3 pos_std = 2;
+  fixed32 status = 3;
+}
+
+message ProtoPattern {
+  message RelativePoseEntry {
+    fixed64 target_hash_id = 1;
+    ProtoVec3 pos = 2;
+    ProtoQuat rot = 3;
+  }
+
+  double timestamp = 1;
+  double hash_id = 2;
+  double region_hash_id = 3;
+  ProtoVec3 pos = 4;
+  ProtoQuat rot = 5;
+  repeated RelativePoseEntry relative_poses = 6;
+}
+
+message ProtoFrame {
+  fixed32 id = 1;
+  fixed32 trip_id = 2;
+  double timestamp = 3;
+  bool is_fixed = 10;
+  fixed32 type = 11;
+  fixed32 type_change = 12;
+  repeated fixed32 factor_frame_ids = 20;
+  repeated ProtoPose factor_poses = 21;
+  repeated FactorType factor_types = 22;
+  ProtoLocalMap local_map = 30;
+  ProtoPose local_pose = 40;
+  ProtoPose global_pose = 41;
+  ProtoGnssData gnss_pose = 42;
+}
+
+message ProtoBoundary {
+  fixed64 hash_id = 1;
+  fixed32 boundary_type = 2;
+  bool is_map_gnss_aligned = 3;
+  fixed64 parent_hash_id = 4;
+  repeated ProtoTimedPose relative_poses = 10;
+  repeated ProtoFrame frames = 11;
+  repeated ProtoTimedPose local_poses = 12;
+}
+
+message ProtoNonBoundary {
+  fixed64 hash_id = 1;
+  fixed64 parent_hash_id = 2;
+  repeated ProtoFrame frames = 11;
+}
+
+message ProtoMap {
+  fixed32 version = 1;
+  repeated ProtoBoundary boundaries = 10;
+  repeated ProtoFrame nonboundary_frames = 11;
+  repeated ProtoPattern patterns = 12;
+  repeated ProtoNonBoundary nonboundaries = 13;
+  ProtoVec3 gnss_origin = 20;
+  ProtoPose enu_to_lio_transform = 21;
+  fixed32 gnss_align_status = 22;
+  bool is_map_optimized = 30;
+  double optimization_time = 31;
+}

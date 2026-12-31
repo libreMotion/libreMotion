@@ -50,3 +50,26 @@ checksum passes, and the sha256 of each unpacked Linux image equals the hash in 
 
 - `firmware/stock/2.3.30.39/` unpacked locally (not stored in git):
   `fs-app_b/pkgs/system_io/system_io` is the central aarch64 binary (IoT, BLE, SSH/password, config).
+
+## Repeatable Release Diff Pipeline
+
+1. **Passive OTA Manifest Capture**: While `security_filter.rs` keeps `ota_upgrade_service` blocked (`403`), `libremotion-mammotion` archives incoming JSON manifests (sanitized filename, `<= 64 KiB`, `0600`) to `/userdata/ota-manifests/<version>.json`.
+2. **Rootless Unpack**:
+   ```sh
+   python3 scripts/unpack-release.py --input firmware/ota/<version> --output /tmp/fw-<version>-unpacked
+   ```
+   Pass `--download` to fetch missing HTTPS `.ota` payloads declared in `manifest.json` (MD5 verified), or `--skip-ext4` to inspect only container headers, MCU binaries, and FIT/FDT DTB hashes.
+3. **Multi-Layer Diff against Stock or Previous Release**:
+   ```sh
+   python3 scripts/diff-firmware.py <old-tree> <new-tree> --proto-dir proto/vendor --format markdown
+   ```
+   Outputs the 9-module version/rollback matrix, config/script unified diffs, pure-Python nanopb/DDS/embedded-`FileDescriptorProto` diffs with `proto/vendor` coverage status, core ELF `.text`/`.rodata` string diffs, and a LibreMotion crate impact summary.
+
+## Key `2.3.30.39 -> 2.3.35.18` Findings Ported to LibreMotion
+
+- `201-MNWheelfG4` rolled back `1.2.0.486 -> 1.2.0.479`; `203-MNCutterfG4` `1.2.0.483 -> 1.2.0.485`; `1-MNGMcuH5` `5.1.2.2889 -> 5.1.2.3056`; `11-YMNX5RBsp` `1.0.0.438 -> 1.0.0.442` (all 9 FIT DTBs byte-identical); `12-YMNX5RMidware` `6.0.0.1429 -> 6.0.0.2687`.
+- `libagl_capi.so`: added `MctlDriver` `18..21` (`DrvSessionCtrlReq`, `DrvSessionCtrlAck`, `DrvSessionExitAppNfty`, `DrvSessionExitNfty`) and `batchcfg` `12..13` (`ChildProtection`, `ReverseMode`).
+- `libmower_lidar_mapping_interface.so`: recovered `map.proto` (added `ProtoFrame.type_change = 12`) and `pointcloud.proto` into `proto/vendor/`.
+- `io_map.json`: `perception_person_result` updated `92 -> 94`.
+- `MN26002_LIDAR.cfg`, `relocalization.yaml`, `lidar_motion_proto.yaml`: `leaveDockDis = 1.3`, `leaveDockSpeed = -0.2`, `angularVelocityNorm = 1.0`, `lookForwardDis = 0.60`, `bumperReleaseBackVel = 0.16`, `overlapCirclePathNumber = 4`, `reverse_safety_mode = 1`, `child_safety = 0`, `dock_relocalization_strategy: on_dock`, `visibility_filter` (`occlusion_depth = 4.0`), and AK1 bracket blind sectors.
+- `agilex_navigation` & `sensor/lidar`: cutter lift-motor stuck detection (`CMotionLiftMotorStuck`), rear-collision debounce, polygon merge area-collapse guard, and `no_point_cloud` liveness check.

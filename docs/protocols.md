@@ -190,7 +190,7 @@ Direction `1` = DDS to MCU, direction `2` = MCU to DDS. All entries have `timeou
 | `ahrs_pos` | 211 | `0xd3` | 1 (DDS -> MCU) |
 | `localization_data_local` | 91 | `0x5b` | 1 (DDS -> MCU) |
 | `chassis_status` | 88 | `0x58` | 1 (DDS -> MCU) |
-| `perception_person_result` | 92 | `0x5c` | 1 (DDS -> MCU) |
+| `perception_person_result` | 94 (92 in `2.3.30.39`) | `0x5e` | 1 (DDS -> MCU) |
 
 Note: `ins_pos` and `ahrs_pos` share both `msg_type = 211` and descriptor `ins_pos_t_desc`.
 
@@ -308,14 +308,20 @@ All multi-byte fields are little-endian. `chassis_state` (`msg_type = 0xa9`, MCU
 - Base per-channel angles are loaded from the 337-byte DIFOP packet (`ChanAngles::loadFromDifop` at `0x429d90`): `0x52..0x81` = 24 BE `uint16_t` vertical angle magnitudes (`0.01` deg), `0x82..0x84` = vertical sign bitmap (bit set => negate), `0x85..0xb4` = 24 BE `uint16_t` horizontal angle magnitudes (`0.01` deg), `0xb5..0xb7` = horizontal sign bitmap.
 - Point projection (`0x435c34..0x435cf0`): `dist = raw14 * 0.005`, `elev = vert_cdeg[ch] + corr[ch]`, `az_base = az_raw + int(time_frac[ch] * block_az_delta)`, `az_ch = az_base + horiz_cdeg[ch]`, `r_xy = dist * cos(elev)`, `x = r_xy * cos(az_ch) + r_off * cos(az_base)`, `y = r_off * sin(az_base) - r_xy * sin(az_ch)`, `z = dist * sin(elev) + RZ`. Channel byte `+2` is verified as intensity (`0x435cc4: ldrb w0, [x2, #0x14]`).
 
-### 7.3 MSOP Packet Layout (104 bytes, `DecoderRS0352` at `0x435710`)
+### 7.3 MSOP / IMU / DIFOP Packet Framing (`input_serial_4m.hpp` at `0x421ea8..0x421f50`, `DecoderRS0352` at `0x42e180`, `0x435710`)
 
-Verified from `0x435710..0x435988`:
+All three sensor-to-host AK1 packet types share the 4-byte sync magic `0x5A 0xFF 0x55 0xAA` and do **not** carry `crc16_x25` (`0x40ff60` is used only on host-to-LiDAR commands). Byte `0x05` discriminates packet type and length:
+
+- `0x01`: MSOP point packet (`104` bytes)
+- `0x02`: AK1 internal IMU packet (`51` bytes)
+- `0x03`: DIFOP calibration angle packet (`337` bytes, angles at `0x52..0xB7`)
+
+Verified MSOP fields (`0x435710..0x435988`):
 
 | Byte offset | Size | Field | Notes |
 | --- | --- | --- | --- |
 | `0x00..0x03` | 4 | Sync header | `0x5A 0xFF 0x55 0xAA` |
-| `0x04..0x05` | 2 | Header (uninspected) | Not read by `0x435710` excerpt |
+| `0x04..0x05` | 2 | Header | `buf[5]` = packet type (`0x01` MSOP, `0x02` IMU, `0x03` DIFOP) |
 | `0x06..0x0B` | 6 | Timestamp seconds | Big-endian 48-bit unsigned |
 | `0x0C..0x0F` | 4 | Timestamp microseconds | Big-endian 32-bit unsigned; `t = (sec * 1e6 + usec) * 1e-6` |
 | `0x10..0x11` | 2 | Azimuth | Big-endian `uint16_t` |
@@ -344,7 +350,7 @@ Observed command payloads:
 ## 8. Stereo Camera Calibration and SC132GS Sensor
 
 - Factory calibration (`garden-backup/usr/factory/cam_parameters.yaml`): dual `KANNALA_BRANDT` equidistant fisheye cameras (`cam0`, `cam1`), calibrated at `640x544`. Euclidean baseline between `body_T_cam0` and `body_T_cam1` translations is `0.070200` m (`70.20` mm).
-- Factory LiDAR extrinsics (`garden-backup/usr/factory/lidar_parameters.yaml`): `camera_T_lidar`, `Lidar_T_IMU`, `Lidar_T_IMU_timelag = 0.005975755593360721` s (`imu_real_ts = imu_sensor_ts - timelag`), and `gyro_bias`. Body-frame LiDAR extrinsic is `body_T_lidar = body_T_cam0 * camera_T_lidar`.
+- Factory LiDAR extrinsics (`garden-backup/usr/factory/lidar_parameters.yaml`): `camera_T_lidar`, `Lidar_T_IMU`, `Lidar_T_IMU_timelag = 0.005975755593360721` s (`imu_real_ts = imu_sensor_ts - timelag`), and `gyro_bias`. The raw camera/body extrinsic is VINS RFU (`+X` right, `+Y` forward, `+Z` up): `body_T_lidar = body_T_cam0 * camera_T_lidar`. LibreMotion rotates this into ROS FLU (`+X` forward, `+Y` left, `+Z` up) via `flu_from_rfu * body_T_lidar` (`(x, y, z) -> (y, -x, z)`) to match `GardenMap`, `imu_icm42688.rs`, `ObstacleShield`, and `AutonomousNavigator`.
 - SC132GS I2C protocol (from upstream D-Robotics `x5-libcam-sensor` commit `8c4159238e5a0db768d273853e4dce0039522cba`): 16-bit big-endian register address, 8-bit value (`A16D8`), stream on `(0x0100, 0x01)`, stream off `(0x0100, 0x00)`, exposure `0x3E00..0x3E02`, digital gain `0x3E06..0x3E07`, analog gain `0x3E08..0x3E09`. Upstream `sc132gs_setting.h` provides `1088x1280` (60 fps master / 30 fps slave) and `896x896` (10 fps) init sequences; no native `640x544` register table is present upstream.
 
 ## 9. Known Gaps / Unverified Items

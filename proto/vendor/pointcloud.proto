@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+// Recovered verbatim from embedded FileDescriptorProto in
+// 2.3.35.18 libmower_lidar_mapping_interface.so (148 bytes).
+
+message ProtoPointCloud {
+  repeated float x = 1;
+  repeated float y = 2;
+  repeated float z = 3;
+  bytes labels_u8 = 4;
+  uint32 point_count = 10;
+  uint32 frame_id = 11;
+}

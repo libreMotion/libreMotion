@@ -271,6 +271,10 @@ fn inset_polygon(poly: &[Point2], offset: f64) -> Vec<Point2> {
     if n < 3 || offset <= 1e-6 {
         return ccw;
     }
+    let orig_signed = polygon_signed_area(&ccw);
+    if !orig_signed.is_finite() || orig_signed <= 1e-6 {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let prev = ccw[(i + n - 1) % n];
@@ -298,12 +302,19 @@ fn inset_polygon(poly: &[Point2], offset: f64) -> Vec<Point2> {
             let scale = (offset / dot).min(offset * 2.5);
             [curr[0] + bx * scale, curr[1] + by * scale]
         };
-        if point_in_polygon(candidate, &ccw) {
+        if candidate[0].is_finite() && candidate[1].is_finite() && point_in_polygon(candidate, &ccw)
+        {
             out.push(candidate);
         }
     }
+    // 2.3.35.18 area-collapse / winding-inversion guard.
     if out.len() >= 3 {
-        out
+        let new_signed = polygon_signed_area(&out);
+        if new_signed.is_finite() && new_signed > 1e-4 && new_signed <= orig_signed {
+            out
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     }
@@ -441,8 +452,18 @@ pub fn inset_polygon_per_edge(poly: &[Point2], edge_offsets_m: &[f64]) -> Vec<Po
             out.push(ccw[i]);
         }
     }
-    if out.len() >= 3 && polygon_area(&out) > 0.2 {
-        out
+    let orig_signed = polygon_signed_area(&ccw);
+    if out.len() >= 3 {
+        let new_signed = polygon_signed_area(&out);
+        if new_signed.is_finite()
+            && new_signed > 0.2
+            && orig_signed > 0.0
+            && new_signed <= orig_signed * 1.001
+        {
+            out
+        } else {
+            ccw
+        }
     } else {
         ccw
     }
@@ -505,7 +526,7 @@ pub fn plan_coverage_with_edge_margins(
     };
     let spacing = options.spacing_m.clamp(0.08, 0.50);
     let speed = options.speed_mps.clamp(0.1, 1.2);
-    let border_laps = options.border_laps.min(3);
+    let border_laps = options.border_laps.min(8);
 
     if outer.len() < 3 {
         return CoveragePlan {
@@ -554,7 +575,30 @@ pub fn plan_coverage_with_edge_margins(
     let inv_cos = (-rad).cos();
     let inv_sin = (-rad).sin();
 
-    let rot_outer: Vec<Point2> = outer.iter().map(|&p| rotate(p, cos_r, sin_r)).collect();
+    // 2.3.35.18 overlapCirclePathNumber = 4: when border_laps > 4, pull stripe endpoints inward
+    // so bow stripes don't redundantly re-mow outer perimeter laps.
+    let stripe_inset_m = if border_laps > 4 {
+        ((border_laps - 4) as f64 * spacing).min(spacing * 3.0)
+    } else {
+        0.0
+    };
+    let stripe_outer_owned: Vec<Point2>;
+    let stripe_outer: &[Point2] = if stripe_inset_m > 1e-6 {
+        let candidate = inset_polygon(outer, stripe_inset_m);
+        if candidate.len() >= 3 && polygon_area(&candidate) >= 0.20 * outer_area {
+            stripe_outer_owned = candidate;
+            &stripe_outer_owned
+        } else {
+            outer
+        }
+    } else {
+        outer
+    };
+
+    let rot_outer: Vec<Point2> = stripe_outer
+        .iter()
+        .map(|&p| rotate(p, cos_r, sin_r))
+        .collect();
     let rot_holes: Vec<Vec<Point2>> = holes
         .iter()
         .filter(|h| h.len() >= 3)
@@ -634,7 +678,9 @@ pub fn plan_coverage_with_edge_margins(
                 let p0 = rotate(a_r, inv_cos, inv_sin);
                 let p1 = rotate(b_r, inv_cos, inv_sin);
                 for piece in split_by_virtual_walls(p0, p1, &wall_segs, 0.05) {
-                    stripes.push(piece);
+                    if dist(piece[0], piece[1]) >= 1e-4 {
+                        stripes.push(piece);
+                    }
                 }
             }
 
@@ -703,5 +749,49 @@ mod tests {
         assert!((inset[2][1] - 10.00).abs() < 1e-6);
         assert!((inset[3][0] - 0.20).abs() < 1e-6);
         assert!((inset[3][1] - 10.00).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inset_collapse_guard_and_overlap_circle_path_inset() {
+        // Tiny polygon cannot be inset by 2.0 m without collapsing.
+        let tiny = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        assert!(inset_polygon(&tiny, 2.0).is_empty());
+
+        // Concave/inverted merge collapse rejects bad inset safely.
+        assert_eq!(inset_polygon_per_edge(&tiny, &[0.6, 0.6, 0.6, 0.6]), tiny);
+
+        // border_laps > 4 insets stripe endpoints (overlapCirclePathNumber = 4).
+        let big = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let p4 = plan_coverage(
+            Some(1),
+            &big,
+            &[],
+            &[],
+            &PlanOptions {
+                angle_deg: 0.0,
+                spacing_m: 0.25,
+                border_laps: 4,
+                speed_mps: 0.4,
+            },
+        );
+        let p6 = plan_coverage(
+            Some(1),
+            &big,
+            &[],
+            &[],
+            &PlanOptions {
+                angle_deg: 0.0,
+                spacing_m: 0.25,
+                border_laps: 6,
+                speed_mps: 0.4,
+            },
+        );
+        let max_len = |p: &CoveragePlan| {
+            p.stripes
+                .iter()
+                .map(|s| dist(s[0], s[1]))
+                .fold(0.0_f64, f64::max)
+        };
+        assert!(max_len(&p6) < max_len(&p4) - 0.5, "p6={} vs p4={}", max_len(&p6), max_len(&p4));
     }
 }

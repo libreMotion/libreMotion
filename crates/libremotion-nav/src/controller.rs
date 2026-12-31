@@ -56,6 +56,9 @@ pub struct NavigatorConfig {
     pub undock_distance_m: f64,
     pub dock_approach_distance_m: f64,
     pub blade_on_turn: bool,
+    pub bumper_backoff_speed_mps: f64,
+    pub bumper_backoff_distance_m: f64,
+    pub max_bumper_retries: u32,
 }
 
 impl Default for NavigatorConfig {
@@ -63,11 +66,14 @@ impl Default for NavigatorConfig {
         Self {
             mowing_speed_mps: 0.40,
             transit_speed_mps: 0.55,
-            docking_speed_mps: 0.15,
-            max_angular_vel_radps: 1.20,
+            // Verified 2.3.35.18 MN26002_LIDAR.cfg values:
+            // leaveDockDis=1.3, leaveDockSpeed=-0.2, angularVelocityNorm=1.0,
+            // lookForwardDis=0.60, chargeFrontDisMin=1.3, bumperReleaseBackVel=0.16.
+            docking_speed_mps: 0.20,
+            max_angular_vel_radps: 1.00,
             blade_rpm: 3000,
             cutting_height_mm: 45,
-            lookahead_m: 0.30,
+            lookahead_m: 0.60,
             stanley_gain: 3.5,
             stanley_softening: 0.12,
             heading_gain: 2.6,
@@ -77,9 +83,12 @@ impl Default for NavigatorConfig {
             turn_exit_deg: 6.0,
             waypoint_tolerance_m: 0.04,
             dock_arrival_tolerance_m: 0.05,
-            undock_distance_m: 0.80,
-            dock_approach_distance_m: 0.60,
+            undock_distance_m: 1.30,
+            dock_approach_distance_m: 1.30,
             blade_on_turn: false,
+            bumper_backoff_speed_mps: 0.16,
+            bumper_backoff_distance_m: 0.25,
+            max_bumper_retries: 3,
         }
     }
 }
@@ -150,6 +159,15 @@ pub struct AutonomousNavigator {
     finished: bool,
     total_mow_len_m: f64,
     last_cte_m: f64,
+    charger_xy: Option<Point2>,
+    bumper_active_prev: bool,
+    bumper_held_s: f64,
+    front_bump_count: u32,
+    rear_bump_count: u32,
+    backoff_remaining_m: f64,
+    backoff_elapsed_s: f64,
+    progress_since_bump_m: f64,
+    last_step_xy: Option<Point2>,
 }
 
 impl Default for AutonomousNavigator {
@@ -170,7 +188,36 @@ impl AutonomousNavigator {
             finished: false,
             total_mow_len_m: 0.0,
             last_cte_m: 0.0,
+            charger_xy: None,
+            bumper_active_prev: false,
+            bumper_held_s: 0.0,
+            front_bump_count: 0,
+            rear_bump_count: 0,
+            backoff_remaining_m: 0.0,
+            backoff_elapsed_s: 0.0,
+            progress_since_bump_m: 0.0,
+            last_step_xy: None,
         }
+    }
+
+    pub fn is_reversing(&self) -> bool {
+        if self.backoff_remaining_m > 0.0 {
+            return true;
+        }
+        self.legs
+            .get(self.leg_idx)
+            .map_or(false, |l| l.reverse && !self.turning_in_place)
+    }
+
+    fn reset_bumper_state(&mut self) {
+        self.bumper_active_prev = false;
+        self.bumper_held_s = 0.0;
+        self.front_bump_count = 0;
+        self.rear_bump_count = 0;
+        self.backoff_remaining_m = 0.0;
+        self.backoff_elapsed_s = 0.0;
+        self.progress_since_bump_m = 0.0;
+        self.last_step_xy = None;
     }
 
     pub fn config(&self) -> &NavigatorConfig {
@@ -199,14 +246,56 @@ impl AutonomousNavigator {
         self.turning_in_place = false;
         self.finished = false;
         self.last_cte_m = 0.0;
+        self.reset_bumper_state();
+        self.charger_xy = charger.map(|c| [c.x, c.y]);
+
+        // Select only ConnectRoad(s) targeting plan.zone_id when specified.
+        let selected_roads: Vec<&ConnectRoad> = match plan.zone_id {
+            Some(zid) => channels
+                .iter()
+                .filter(|r| r.id_pair1 == zid || r.id_pair2 == zid)
+                .collect(),
+            None => channels.iter().collect(),
+        };
+
+        let mut oriented_roads: Vec<Vec<Point2>> = Vec::with_capacity(selected_roads.len());
+        let mut cursor_xy = charger.map(|c| {
+            let (sy, cy) = c.yaw.sin_cos();
+            [
+                c.x + cy * self.config.undock_distance_m,
+                c.y + sy * self.config.undock_distance_m,
+            ]
+        });
+        for road in selected_roads {
+            let mut pts = road.polyline();
+            if pts.len() < 2 {
+                continue;
+            }
+            if let Some(prev) = cursor_xy {
+                if dist2(*pts.last().unwrap(), prev) < dist2(pts[0], prev) {
+                    pts.reverse();
+                }
+            } else if let Some(&plan_start) = plan.execution_path.first() {
+                if dist2(*pts.last().unwrap(), plan_start) < dist2(pts[0], plan_start) {
+                    pts.reverse();
+                }
+            }
+            cursor_xy = pts.last().copied();
+            oriented_roads.push(pts);
+        }
 
         if let Some(ch) = charger {
             let (sy, cy) = ch.yaw.sin_cos();
             let start = [ch.x, ch.y];
-            let end = [
+            let mut end = [
                 ch.x + cy * self.config.undock_distance_m,
                 ch.y + sy * self.config.undock_distance_m,
             ];
+            if let Some(first_pt) = oriented_roads.first().and_then(|r| r.first().copied()) {
+                if dist2(end, first_pt) <= 0.35 {
+                    end = first_pt;
+                }
+            }
             if let Some(leg) = Leg::new(
                 NavPhase::Undocking,
                 vec![start, end],
@@ -217,8 +306,7 @@ impl AutonomousNavigator {
             }
         }
 
-        for road in channels {
-            let pts = road.polyline();
+        for pts in oriented_roads {
             if let Some(leg) = Leg::new(
                 NavPhase::TransitingChannel,
                 pts,
@@ -282,6 +370,8 @@ impl AutonomousNavigator {
         self.turning_in_place = false;
         self.finished = false;
         self.last_cte_m = 0.0;
+        self.reset_bumper_state();
+        self.charger_xy = Some([charger.x, charger.y]);
 
         let (sy, cy) = charger.yaw.sin_cos();
         let approach = [
@@ -290,29 +380,58 @@ impl AutonomousNavigator {
         ];
         let dock = [charger.x, charger.y];
 
-        let mut transit_pts = vec![[current_pose.x, current_pose.y]];
-        for road in channels.iter().rev() {
-            let mut pts = road.polyline();
-            pts.reverse();
-            transit_pts.extend(pts);
-        }
-        transit_pts.push(approach);
-        if let Some(leg) = Leg::new(
-            NavPhase::ReturningToDock,
-            transit_pts,
-            self.config.transit_speed_mps,
-            false,
-        ) {
-            self.legs.push(leg);
-        }
+        // If already aligned inside the dock approach corridor, creep straight backward into dock.
+        let rel_x = current_pose.x - charger.x;
+        let rel_y = current_pose.y - charger.y;
+        let forward_proj = rel_x * cy + rel_y * sy;
+        let lateral_off = (-rel_x * sy + rel_y * cy).abs();
+        let in_dock_corridor =
+            forward_proj >= 0.02 && forward_proj <= self.config.dock_approach_distance_m && lateral_off <= 0.20;
 
-        if let Some(leg) = Leg::new(
-            NavPhase::DockingCreep,
-            vec![approach, dock],
-            self.config.docking_speed_mps,
-            true,
-        ) {
-            self.legs.push(leg);
+        if in_dock_corridor {
+            if let Some(leg) = Leg::new(
+                NavPhase::DockingCreep,
+                vec![[current_pose.x, current_pose.y], dock],
+                self.config.docking_speed_mps,
+                true,
+            ) {
+                self.legs.push(leg);
+            }
+        } else {
+            let cur_xy = [current_pose.x, current_pose.y];
+            let cur_to_approach = dist2(cur_xy, approach);
+            let mut transit_pts = vec![cur_xy];
+            for road in channels.iter().rev() {
+                let mut pts = road.polyline();
+                if pts.len() < 2 {
+                    continue;
+                }
+                if dist2(*pts.last().unwrap(), cur_xy) < dist2(pts[0], cur_xy) {
+                    pts.reverse();
+                }
+                // Only use roads whose entry point is closer to robot than the dock approach point.
+                if dist2(pts[0], cur_xy) < cur_to_approach {
+                    transit_pts.extend(pts);
+                }
+            }
+            transit_pts.push(approach);
+            if let Some(leg) = Leg::new(
+                NavPhase::ReturningToDock,
+                transit_pts,
+                self.config.transit_speed_mps,
+                false,
+            ) {
+                self.legs.push(leg);
+            }
+
+            if let Some(leg) = Leg::new(
+                NavPhase::DockingCreep,
+                vec![approach, dock],
+                self.config.docking_speed_mps,
+                true,
+            ) {
+                self.legs.push(leg);
+            }
         }
 
         if let Some(first) = self.legs.first() {
@@ -347,6 +466,7 @@ impl AutonomousNavigator {
         self.turning_in_place = false;
         self.finished = false;
         self.last_cte_m = 0.0;
+        self.reset_bumper_state();
         if !matches!(self.phase, NavPhase::EmergencyLatched) {
             self.phase = NavPhase::Idle;
             self.pre_hold_phase = NavPhase::Idle;
@@ -358,6 +478,7 @@ impl AutonomousNavigator {
             self.phase = NavPhase::Idle;
             self.pre_hold_phase = NavPhase::Idle;
             self.turning_in_place = false;
+            self.reset_bumper_state();
         }
     }
 
@@ -489,12 +610,10 @@ impl AutonomousNavigator {
         ((done / self.total_mow_len_m) * 100.0).clamp(0.0, 100.0) as f32
     }
 
-    pub fn step(&mut self, _dt: f64, pose: Pose3D, safety: SafetyInputs) -> ControlCommand {
-        // Hard safety conditions latch emergency state immediately.
-        let hard_fault = safety.bumper_active
-            || safety.lifted
-            || safety.tilt_exceeded
-            || safety.estop_active;
+    pub fn step(&mut self, dt: f64, pose: Pose3D, safety: SafetyInputs) -> ControlCommand {
+        let dt = dt.clamp(0.0, 0.25);
+        // Immediate hard safety faults latch emergency state unconditionally.
+        let hard_fault = safety.lifted || safety.tilt_exceeded || safety.estop_active;
         if hard_fault || matches!(self.phase, NavPhase::EmergencyLatched) {
             self.phase = NavPhase::EmergencyLatched;
             return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
@@ -502,6 +621,93 @@ impl AutonomousNavigator {
 
         if matches!(self.phase, NavPhase::Idle) || self.finished {
             return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
+        }
+
+        let pos = [pose.x, pose.y];
+        let step_dist = self
+            .last_step_xy
+            .map_or(0.0, |prev| dist2(prev, pos));
+        self.last_step_xy = Some(pos);
+        if !safety.bumper_active && self.backoff_remaining_m <= 0.0 {
+            self.progress_since_bump_m += step_dist;
+            if self.progress_since_bump_m >= 1.5 {
+                self.rear_bump_count = 0;
+            }
+            if self.progress_since_bump_m >= 2.0 {
+                self.front_bump_count = 0;
+            }
+        }
+
+        // Controlled bumper backoff & 2.3.35.18 rear-collision debounce.
+        if safety.bumper_active {
+            // Contact with charging dock contacts during DockingCreep completes docking.
+            if matches!(self.phase, NavPhase::DockingCreep) {
+                if let Some(ch_xy) = self.charger_xy {
+                    if dist2(pos, ch_xy) <= 0.25 {
+                        self.finished = true;
+                        self.phase = NavPhase::Idle;
+                        self.reset_bumper_state();
+                        return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
+                    }
+                }
+            }
+
+            let rising_edge = !self.bumper_active_prev;
+            self.bumper_active_prev = true;
+            self.bumper_held_s += dt;
+            self.progress_since_bump_m = 0.0;
+
+            if self.bumper_held_s > 2.0 {
+                self.phase = NavPhase::EmergencyLatched;
+                self.backoff_remaining_m = 0.0;
+                return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+            }
+
+            // Only classify as a rear collision when executing a reverse leg (e.g. DockingCreep),
+            // not when the front bumper re-triggers during a forward-motion recovery backoff.
+            let reversing_leg = self
+                .legs
+                .get(self.leg_idx)
+                .map_or(false, |l| l.reverse && !self.turning_in_place);
+            if reversing_leg {
+                if rising_edge {
+                    self.rear_bump_count = self.rear_bump_count.saturating_add(1);
+                }
+                self.backoff_remaining_m = 0.0;
+                if self.rear_bump_count >= self.config.max_bumper_retries {
+                    self.phase = NavPhase::EmergencyLatched;
+                }
+                return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+            }
+
+            if rising_edge {
+                self.front_bump_count = self.front_bump_count.saturating_add(1);
+                if self.front_bump_count > self.config.max_bumper_retries {
+                    self.phase = NavPhase::EmergencyLatched;
+                    self.backoff_remaining_m = 0.0;
+                    return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+                }
+                self.backoff_remaining_m = self.config.bumper_backoff_distance_m;
+                self.backoff_elapsed_s = 0.0;
+            }
+        } else {
+            self.bumper_active_prev = false;
+            self.bumper_held_s = 0.0;
+        }
+
+        if self.backoff_remaining_m > 0.0 {
+            if safety.obstacle.emergency_stop {
+                // Respect rear obstacle emergency stop during backoff.
+                return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+            }
+            let backoff_v = self.config.bumper_backoff_speed_mps.max(0.05);
+            self.backoff_remaining_m -= backoff_v * dt;
+            self.backoff_elapsed_s += dt;
+            if self.backoff_remaining_m <= 0.0 || self.backoff_elapsed_s >= 2.0 {
+                self.backoff_remaining_m = 0.0;
+                self.backoff_elapsed_s = 0.0;
+            }
+            return self.make_cmd(-backoff_v, 0.0, 0, self.last_cte_m, safety);
         }
 
         // Obstacle shield hold / auto-resume.
@@ -520,7 +726,6 @@ impl AutonomousNavigator {
         }
 
         // Advance past completed legs.
-        let pos = [pose.x, pose.y];
         while self.leg_idx < self.legs.len() {
             let tol = if matches!(self.legs[self.leg_idx].phase, NavPhase::DockingCreep) {
                 self.config.dock_arrival_tolerance_m
@@ -948,5 +1153,128 @@ mod tests {
         // Should still have a mowing tail after the detour leg.
         assert!(nav.legs.len() >= 2);
         assert_eq!(nav.legs[1].phase, NavPhase::MowingStripe);
+    }
+
+    #[test]
+    fn bumper_backoff_debounce_and_zone_channel_selection() {
+        let plan = CoveragePlan {
+            zone_id: Some(2),
+            angle_deg: 0.0,
+            spacing_m: 0.25,
+            border_laps: 0,
+            speed_mps: 0.4,
+            border_paths: Vec::new(),
+            stripes: vec![[[2.0, 0.0], [6.0, 0.0]]],
+            execution_path: vec![[2.0, 0.0], [6.0, 0.0]],
+            total_length_m: 4.0,
+            estimated_minutes: 0.2,
+            area_m2: 1.0,
+        };
+        let road_z1 = ConnectRoad {
+            id_pair1: 0,
+            id_pair2: 1,
+            is_iso_lawn: false,
+            origin_points: vec![],
+            points: vec![1.3, 0.0, 10.0, 10.0],
+            road_hash: 1,
+            extra: Default::default(),
+        };
+        let road_z2 = ConnectRoad {
+            id_pair1: 0,
+            id_pair2: 2,
+            is_iso_lawn: false,
+            origin_points: vec![],
+            points: vec![1.31, -0.01, 2.0, 0.0],
+            road_hash: 2,
+            extra: Default::default(),
+        };
+        let garden = GardenMap::load_from_data_dir(garden_dir()).expect("load garden backup");
+        let ch = &garden.charger_pose.charge_pos_0;
+        let mut nav = AutonomousNavigator::default();
+        nav.start_plan(&plan, &[road_z1, road_z2], Some(ch));
+
+        // Only road matching zone_id=2 should be included (undock + road_z2 + mow).
+        assert_eq!(nav.legs.len(), 3);
+        let undock_end = *nav.legs[0].points.last().unwrap();
+        assert!(
+            dist2(undock_end, [1.31, -0.01]) < 0.02,
+            "undock end {:?} should snap to road_z2 start",
+            undock_end
+        );
+
+        // Front bumper tap triggers blades-off reverse backoff at -0.16 m/s, then resumes.
+        let mut nav2 = AutonomousNavigator::default();
+        nav2.start_plan(&plan, &[], None);
+        let p = Pose3D::from_xyz_rpy(2.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let b1 = nav2.step(
+            0.05,
+            p,
+            SafetyInputs {
+                bumper_active: true,
+                ..SafetyInputs::default()
+            },
+        );
+        assert_eq!(b1.blade_rpm_cmd, 0);
+        assert!((b1.linear_vel_mps - (-0.16)).abs() < 1e-6);
+        assert_ne!(b1.phase, NavPhase::EmergencyLatched);
+
+        // Stuck bumper > 2.0 s latches emergency.
+        for _ in 0..45 {
+            nav2.step(
+                0.05,
+                p,
+                SafetyInputs {
+                    bumper_active: true,
+                    ..SafetyInputs::default()
+                },
+            );
+        }
+        assert_eq!(nav2.phase(), NavPhase::EmergencyLatched);
+        nav2.clear_emergency();
+
+        // Repeated bumper taps > max_bumper_retries (3) latch emergency.
+        nav2.start_plan(&plan, &[], None);
+        for _ in 0..4 {
+            nav2.step(
+                0.05,
+                p,
+                SafetyInputs {
+                    bumper_active: true,
+                    ..SafetyInputs::default()
+                },
+            );
+            nav2.step(0.05, p, SafetyInputs::default());
+        }
+        assert_eq!(nav2.phase(), NavPhase::EmergencyLatched);
+        nav2.clear_emergency();
+
+        // Rear-leg bump debounce during DockingCreep latches at max_bumper_retries (3).
+        nav2.start_return_to_dock(
+            Pose3D::from_xyz_rpy(1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            &ChargerPose {
+                x: 0.0,
+                y: 0.0,
+                yaw: 0.0,
+                ..ChargerPose::default()
+            },
+            &[],
+        );
+        assert_eq!(nav2.phase(), NavPhase::DockingCreep);
+        let rp = Pose3D::from_xyz_rpy(1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for i in 0..3 {
+            nav2.step(
+                0.05,
+                rp,
+                SafetyInputs {
+                    bumper_active: true,
+                    ..SafetyInputs::default()
+                },
+            );
+            if i < 2 {
+                assert_ne!(nav2.phase(), NavPhase::EmergencyLatched);
+                nav2.step(0.05, rp, SafetyInputs::default());
+            }
+        }
+        assert_eq!(nav2.phase(), NavPhase::EmergencyLatched);
     }
 }

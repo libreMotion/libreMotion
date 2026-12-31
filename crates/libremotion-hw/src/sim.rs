@@ -63,6 +63,12 @@ impl SimulationBackend {
         if let Some(code) = garden.user_system_param.get_i64("rain_tactics") {
             settings.rain_tactics = RainTactics::from_code(code);
         }
+        if let Some(v) = garden.user_system_param.get_i64("reverse_safety_mode") {
+            settings.reverse_safety_mode = v != 0;
+        }
+        if let Some(v) = garden.user_system_param.get_i64("child_safety") {
+            settings.child_protection = v != 0;
+        }
 
         if let Some(sub0) = garden.task_schedule.subtasks.get("subtask0") {
             if let Some(rcp) = sub0.get("requestCoverageParam") {
@@ -429,7 +435,7 @@ impl HardwareBackend for SimulationBackend {
                 replan = true;
             }
             ParamUpdate::BorderLaps(v) => {
-                self.settings.border_laps = v.min(3);
+                self.settings.border_laps = v.min(8);
                 replan = true;
             }
             ParamUpdate::AnimalFriendlyMode(v) => {
@@ -462,6 +468,20 @@ impl HardwareBackend for SimulationBackend {
             }
             ParamUpdate::BladesArmed(v) => {
                 self.settings.blades_armed = v;
+            }
+            ParamUpdate::ReverseSafetyMode(v) => {
+                self.settings.reverse_safety_mode = v;
+                self.garden
+                    .user_system_param
+                    .set_i64("reverse_safety_mode", if v { 1 } else { 0 });
+                persist_user_params = true;
+            }
+            ParamUpdate::ChildProtection(v) => {
+                self.settings.child_protection = v;
+                self.garden
+                    .user_system_param
+                    .set_i64("child_safety", if v { 1 } else { 0 });
+                persist_user_params = true;
             }
         }
         if replan {

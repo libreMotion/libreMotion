@@ -67,6 +67,8 @@ pub struct ObstacleShieldConfig {
     pub robot_height_m: f64,
     pub stop_distance_m: f64,
     pub slow_distance_m: f64,
+    pub rear_stop_distance_m: f64,
+    pub rear_slow_distance_m: f64,
     pub max_eval_range_m: f64,
 }
 
@@ -76,11 +78,14 @@ impl Default for ObstacleShieldConfig {
             ground_z_m: 0.0,
             ground_band_m: 0.10,
             max_height_m: 1.20,
-            robot_length_m: 0.69,
-            robot_width_m: 0.51,
-            robot_height_m: 0.28,
+            // YUKA mini 2 800 LiDAR dimensions from 2.3.35.18 MN26002_LIDAR.cfg (0.555 x 0.4158 m).
+            robot_length_m: 0.56,
+            robot_width_m: 0.42,
+            robot_height_m: 0.25,
             stop_distance_m: 0.35,
-            slow_distance_m: 0.90,
+            slow_distance_m: 0.65,
+            rear_stop_distance_m: 0.30,
+            rear_slow_distance_m: 0.60,
             max_eval_range_m: 5.0,
         }
     }
@@ -166,38 +171,71 @@ impl ObstacleShield {
     }
 
     pub fn evaluate(&self, body_scan: &[[f32; 3]]) -> SafetyDirective {
-        let sector_d = self.nearest_by_sector(body_scan);
-        let front = sector_d[0] as f64;
+        self.evaluate_directional(body_scan, false, true)
+    }
 
-        let mut overall_min = sector_d[0];
+    pub fn evaluate_directional(
+        &self,
+        body_scan: &[[f32; 3]],
+        reversing: bool,
+        reverse_safety_mode: bool,
+    ) -> SafetyDirective {
+        let sector_d = self.nearest_by_sector(body_scan);
+        self.directive_from_sectors(
+            [
+                sector_d[0] as f64,
+                sector_d[1] as f64,
+                sector_d[2] as f64,
+                sector_d[3] as f64,
+            ],
+            reversing,
+            reverse_safety_mode,
+        )
+    }
+
+    fn directive_from_sectors(
+        &self,
+        nearest: [f64; 4],
+        reversing: bool,
+        reverse_safety_mode: bool,
+    ) -> SafetyDirective {
+        let mut overall_min = nearest[0] as f32;
         let mut overall_sector = Sector::Front;
         for (i, sec) in [Sector::Left, Sector::Right, Sector::Rear].iter().enumerate() {
-            if sector_d[i + 1] < overall_min {
-                overall_min = sector_d[i + 1];
+            let v = nearest[i + 1] as f32;
+            if v < overall_min {
+                overall_min = v;
                 overall_sector = *sec;
             }
         }
 
-        let stop_d = self.config.stop_distance_m;
-        let slow_d = self.config.slow_distance_m.max(stop_d + 1e-3);
+        let (active_sector, active_dist, stop_d, slow_d) = if reversing && reverse_safety_mode {
+            let sd = self.config.rear_stop_distance_m;
+            let sld = self.config.rear_slow_distance_m.max(sd + 1e-3);
+            (Sector::Rear, nearest[3], sd, sld)
+        } else {
+            let sd = self.config.stop_distance_m;
+            let sld = self.config.slow_distance_m.max(sd + 1e-3);
+            (Sector::Front, nearest[0], sd, sld)
+        };
 
-        if front < stop_d {
+        if active_dist < stop_d {
             return SafetyDirective {
                 emergency_stop: true,
                 speed_scale: 0.0,
                 nearest_obstacle_m: overall_min,
-                blocked_sector: Some(Sector::Front),
+                blocked_sector: Some(active_sector),
             };
         }
 
-        let speed_scale = if front < slow_d {
-            ((front - stop_d) / (slow_d - stop_d)).clamp(0.0, 1.0)
+        let speed_scale = if active_dist < slow_d {
+            ((active_dist - stop_d) / (slow_d - stop_d)).clamp(0.0, 1.0)
         } else {
             1.0
         };
 
-        let blocked_sector = if front < slow_d {
-            Some(Sector::Front)
+        let blocked_sector = if active_dist < slow_d {
+            Some(active_sector)
         } else if (overall_min as f64) < slow_d {
             Some(overall_sector)
         } else {
@@ -317,6 +355,28 @@ impl ObstacleShield {
         pass_cells: &[PassThroughCell],
         avoid_zones: &[DynamicAvoidZone],
     ) -> SafetyDirective {
+        self.evaluate_directional_with_world_overrides(
+            body_scan,
+            pose_xy_yaw,
+            now_s,
+            pass_cells,
+            avoid_zones,
+            false,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_directional_with_world_overrides(
+        &self,
+        body_scan: &[[f32; 3]],
+        pose_xy_yaw: (f64, f64, f64),
+        now_s: f64,
+        pass_cells: &[PassThroughCell],
+        avoid_zones: &[DynamicAvoidZone],
+        reversing: bool,
+        reverse_safety_mode: bool,
+    ) -> SafetyDirective {
         let cfg = &self.config;
         let (rx, ry, yaw) = pose_xy_yaw;
         let (sin_y, cos_y) = yaw.sin_cos();
@@ -409,49 +469,7 @@ impl ObstacleShield {
             }
         }
 
-        let front = nearest[0];
-        let mut overall_min = nearest[0] as f32;
-        let mut overall_sector = Sector::Front;
-        for (i, sec) in [Sector::Left, Sector::Right, Sector::Rear].iter().enumerate() {
-            let v = nearest[i + 1] as f32;
-            if v < overall_min {
-                overall_min = v;
-                overall_sector = *sec;
-            }
-        }
-
-        let stop_d = cfg.stop_distance_m;
-        let slow_d = cfg.slow_distance_m.max(stop_d + 1e-3);
-
-        if front < stop_d {
-            return SafetyDirective {
-                emergency_stop: true,
-                speed_scale: 0.0,
-                nearest_obstacle_m: overall_min,
-                blocked_sector: Some(Sector::Front),
-            };
-        }
-
-        let speed_scale = if front < slow_d {
-            ((front - stop_d) / (slow_d - stop_d)).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-
-        let blocked_sector = if front < slow_d {
-            Some(Sector::Front)
-        } else if (overall_min as f64) < slow_d {
-            Some(overall_sector)
-        } else {
-            None
-        };
-
-        SafetyDirective {
-            emergency_stop: false,
-            speed_scale,
-            nearest_obstacle_m: overall_min,
-            blocked_sector,
-        }
+        self.directive_from_sectors(nearest, reversing, reverse_safety_mode)
     }
 }
 
@@ -487,17 +505,39 @@ mod tests {
         assert_eq!(d_close.speed_scale, 0.0);
         assert_eq!(d_close.blocked_sector, Some(Sector::Front));
 
-        // Midpoint of 0.35..0.90 m ramp -> speed_scale ~ 0.5.
-        let mid = [[half_len + 0.625, 0.0, 0.30]];
+        // Midpoint of stop_distance_m..slow_distance_m ramp -> speed_scale ~ 0.5.
+        let mid_dist = 0.5 * (shield.config.stop_distance_m + shield.config.slow_distance_m);
+        let mid = [[half_len + mid_dist as f32, 0.0, 0.30]];
         let d_mid = shield.evaluate(&mid);
         assert!(!d_mid.emergency_stop);
         assert!((d_mid.speed_scale - 0.5).abs() < 0.02, "scale={}", d_mid.speed_scale);
 
-        // Beyond 0.90 m -> full speed.
+        // Beyond slow_distance_m -> full speed.
         let far = [[half_len + 1.5, 0.0, 0.30]];
         let d_far = shield.evaluate(&far);
         assert!(!d_far.emergency_stop);
         assert!((d_far.speed_scale - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rear_obstacle_enforced_when_reversing_with_safety_mode() {
+        let shield = ObstacleShield::default();
+        let half_len = shield.config.robot_length_m as f32 * 0.5;
+        let rear_scan = [[-(half_len + 0.20), 0.0, 0.30]];
+
+        // Forward travel ignores rear close obstacle for stop.
+        let fwd = shield.evaluate_directional(&rear_scan, false, true);
+        assert!(!fwd.emergency_stop);
+
+        // Reversing with reverse_safety_mode enabled stops immediately.
+        let rev_on = shield.evaluate_directional(&rear_scan, true, true);
+        assert!(rev_on.emergency_stop);
+        assert_eq!(rev_on.speed_scale, 0.0);
+        assert_eq!(rev_on.blocked_sector, Some(Sector::Rear));
+
+        // Reversing with reverse_safety_mode disabled ignores rear obstacle.
+        let rev_off = shield.evaluate_directional(&rear_scan, true, false);
+        assert!(!rev_off.emergency_stop);
     }
 
     #[test]

@@ -27,6 +27,6 @@ pub use obstacle::{
     SafetyDirective, Sector,
 };
 pub use scan_context::{
-    ScanContextDb, ScanContextDescriptor, ScanContextEntry, ScanContextMatch, SC_MAX_RANGE_M,
-    SC_NUM_RINGS, SC_NUM_SECTORS,
+    filter_occluded_points, relocalize_on_dock, ScanContextDb, ScanContextDescriptor,
+    ScanContextEntry, ScanContextMatch, SC_MAX_RANGE_M, SC_NUM_RINGS, SC_NUM_SECTORS,
 };

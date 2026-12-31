@@ -7,16 +7,17 @@ use crate::chassis::{
 };
 use crate::imu_icm42688::{ImuCalibration, ImuReading, DEFAULT_IMU_CALIB_PATH, DEFAULT_IMU_DEVICE};
 use crate::lidar_ak1::{
-    Ak1ScanAssembler, Ak1StreamParser, DEFAULT_LIDAR_BAUD, DEFAULT_LIDAR_PORT_PRIMARY,
-    DEFAULT_LIDAR_PORT_SECONDARY,
+    cmd_set_mode, Ak1Packet, Ak1ScanAssembler, Ak1StreamParser, DEFAULT_LIDAR_BAUD,
+    DEFAULT_LIDAR_PORT_PRIMARY, DEFAULT_LIDAR_PORT_SECONDARY,
 };
 use crate::lidar_calib::{LidarCalibration, Mat4};
 use crate::mcu_uart::{
-    build_dev_info_get_frame, build_mcu_pong_frame, open_raw_uart, parse_dev_info_response,
-    McuFrameDecoder, ModuleId, DEFAULT_MCU_BAUD, DEFAULT_MCU_DATA_UART, DEV_INFO_CHIP_UID,
-    DEV_INFO_IOT_DEVICE_NAME, DEV_INFO_IOT_DEVICE_SECRET, DEV_INFO_IOT_PRODUCT_KEY,
-    DEV_INFO_IOT_PRODUCT_SECRET, MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING,
-    MSG_TYPE_MCU_RESET_NOTICE, SUB_CMD_MCU_PING,
+    build_dev_info_get_frame, build_mcu_pong_frame, build_msgbus_heartbeat_ack, open_raw_uart,
+    parse_dev_info_response, McuFrameDecoder, ModuleId, DEFAULT_MCU_BAUD, DEFAULT_MCU_DATA_UART,
+    DEV_INFO_CHIP_UID, DEV_INFO_IOT_DEVICE_NAME, DEV_INFO_IOT_DEVICE_SECRET,
+    DEV_INFO_IOT_PRODUCT_KEY, DEV_INFO_IOT_PRODUCT_SECRET, MCU_PING_MAGIC_BYTE,
+    MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING, MSG_TYPE_MCU_RESET_NOTICE,
+    MSG_TYPE_MSGBUS_HEARTBEAT, SUB_CMD_HEARTBEAT_REQ, SUB_CMD_MCU_PING,
 };
 use crate::sim::SimulationBackend;
 use crate::types::{
@@ -25,9 +26,9 @@ use crate::types::{
 };
 use libremotion_map::{CoveragePlan, GardenMap, PlanOptions, Point2};
 use libremotion_nav::{
-    AutonomousNavigator, DynamicAvoidZone, EkfPoseEstimator, MultiResNdtMap, NavPhase,
-    NavigatorConfig, ObstacleCluster, ObstacleShield, ObstacleShieldConfig, PassThroughCell,
-    Pose3D, SafetyInputs, ScanContextDb,
+    relocalize_on_dock, AutonomousNavigator, DynamicAvoidZone, EkfPoseEstimator, MultiResNdtMap,
+    NavPhase, NavigatorConfig, ObstacleCluster, ObstacleShield, ObstacleShieldConfig,
+    PassThroughCell, Pose3D, SafetyInputs, ScanContextDb,
 };
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -105,13 +106,19 @@ impl RecoveredDevCreds {
     }
 }
 
+struct LidarPortChannel {
+    file: File,
+    parser: Ak1StreamParser,
+    assembler: Ak1ScanAssembler,
+}
+
 /// Pure-source hardware backend speaking directly to STM32H5 UART (`/dev/ttyS2`),
 /// RoboSense AiryLite AK1 (`/dev/ttyS1`, `/dev/ttyS7`), ICM-42688 (`/dev/imu_icm42688`),
 /// and Horizon X5 V4L2 (`/dev/vin0_cap`) with zero reliance on vendor binaries.
 pub struct NativeHardwareBackend {
     shadow: SimulationBackend,
     mcu_port: Option<File>,
-    lidar_ports: Vec<File>,
+    lidar_channels: Vec<LidarPortChannel>,
     imu_present: bool,
     imu_rx: Option<Receiver<ImuReading>>,
     imu_samples_rx: u64,
@@ -122,9 +129,12 @@ pub struct NativeHardwareBackend {
     cam_calib: Option<StereoCameraCalibration>,
     body_t_lidar: Option<Mat4>,
     mcu_decoder: McuFrameDecoder,
-    lidar_parser: Ak1StreamParser,
-    scan_assembler: Ak1ScanAssembler,
     last_chassis_state: ChassisState,
+    last_chassis_rx_at: Option<Instant>,
+    last_lidar_scan_at: Option<Instant>,
+    sensor_stale_reason: Option<&'static str>,
+    lift_stuck_elapsed_s: f64,
+    lift_motor_stuck: bool,
     last_wheel_odom: Option<WheelOdomSample>,
     last_maintain: Option<MaintainData>,
     ekf: EkfPoseEstimator,
@@ -175,11 +185,18 @@ impl NativeHardwareBackend {
             None
         };
 
-        let mut lidar_ports = Vec::new();
+        let mut lidar_channels = Vec::new();
         for p in [&cfg.lidar_primary, &cfg.lidar_secondary] {
             if p.exists() {
                 match open_raw_uart(p, cfg.lidar_baud) {
-                    Ok(f) => lidar_ports.push(f),
+                    Ok(mut f) => {
+                        let _ = f.write_all(&cmd_set_mode(true));
+                        lidar_channels.push(LidarPortChannel {
+                            file: f,
+                            parser: Ak1StreamParser::default(),
+                            assembler: Ak1ScanAssembler::default(),
+                        });
+                    }
                     Err(e) => missing.push(format!("LiDAR {}: {}", p.display(), e)),
                 }
             } else {
@@ -199,8 +216,9 @@ impl NativeHardwareBackend {
 
         let lidar_calib = LidarCalibration::from_file(&cfg.lidar_calib).ok();
         let cam_calib = StereoCameraCalibration::from_file(&cfg.cam_calib).ok();
+        // Convert VINS RFU extrinsic chain into ROS FLU (+X forward, +Y left, +Z up).
         let body_t_lidar = match (&cam_calib, &lidar_calib) {
-            (Some(c), Some(l)) => Some(l.body_t_lidar(&c.body_t_cam0)),
+            (Some(c), Some(l)) => Some(l.flu_body_t_lidar(&c.body_t_cam0)),
             _ => None,
         };
 
@@ -223,7 +241,7 @@ impl NativeHardwareBackend {
         let mut backend = Self {
             shadow: SimulationBackend::new(garden),
             mcu_port,
-            lidar_ports,
+            lidar_channels,
             imu_present,
             imu_rx,
             imu_samples_rx: 0,
@@ -234,9 +252,12 @@ impl NativeHardwareBackend {
             cam_calib,
             body_t_lidar,
             mcu_decoder: McuFrameDecoder::default(),
-            lidar_parser: Ak1StreamParser::default(),
-            scan_assembler: Ak1ScanAssembler::default(),
             last_chassis_state: ChassisState::default(),
+            last_chassis_rx_at: None,
+            last_lidar_scan_at: None,
+            sensor_stale_reason: None,
+            lift_stuck_elapsed_s: 0.0,
+            lift_motor_stuck: false,
             last_wheel_odom: None,
             last_maintain: None,
             ekf: EkfPoseEstimator::new(init_pose),
@@ -274,7 +295,19 @@ impl NativeHardwareBackend {
     }
 
     pub fn devices_ready(&self) -> bool {
-        self.mcu_port.is_some() && !self.lidar_ports.is_empty() && self.imu_present
+        self.mcu_port.is_some() && !self.lidar_channels.is_empty() && self.imu_present
+    }
+
+    fn lidar_packets_ok(&self) -> u64 {
+        self.lidar_channels.iter().map(|c| c.parser.packets_ok).sum()
+    }
+
+    fn lidar_difop_ok(&self) -> u64 {
+        self.lidar_channels.iter().map(|c| c.parser.difop_ok).sum()
+    }
+
+    fn lidar_imu_ok(&self) -> u64 {
+        self.lidar_channels.iter().map(|c| c.parser.imu_ok).sum()
     }
 
     fn next_seq(&mut self) -> u16 {
@@ -350,6 +383,16 @@ impl NativeHardwareBackend {
                         }
                     }
                 }
+                MSG_TYPE_MSGBUS_HEARTBEAT if frame.sub_cmd == SUB_CMD_HEARTBEAT_REQ => {
+                    if let Ok(wire) = build_msgbus_heartbeat_ack(&frame).encode() {
+                        if let Some(ref mut port) = self.mcu_port {
+                            if port.write_all(&wire).is_ok() {
+                                self.mcu_frames_tx += 1;
+                                self.mcu_pongs_tx += 1;
+                            }
+                        }
+                    }
+                }
                 MSG_TYPE_DEV_INFO_GET => {
                     if let Some(val) = parse_dev_info_response(frame.sub_cmd, &frame.payload) {
                         match frame.sub_cmd {
@@ -384,6 +427,7 @@ impl NativeHardwareBackend {
                 MSG_TYPE_CHASSIS_STATE if frame.payload.len() >= CHASSIS_STATE_LEN => {
                     if let Ok(st) = ChassisState::decode(&frame.payload[..CHASSIS_STATE_LEN]) {
                         self.last_chassis_state = st;
+                        self.last_chassis_rx_at = Some(Instant::now());
                         self.chassis_states_rx += 1;
                     }
                 }
@@ -414,13 +458,17 @@ impl NativeHardwareBackend {
         for _ in 0..128 {
             match rx.try_recv() {
                 Ok(r) => {
+                    let real_stamp = self
+                        .lidar_calib
+                        .as_ref()
+                        .map_or(r.stamp_s, |c| c.corrected_imu_timestamp(r.stamp_s));
                     let imu_dt = match self.last_imu_stamp_s {
-                        Some(prev) if r.stamp_s > prev && (r.stamp_s - prev) < 0.2 => {
-                            r.stamp_s - prev
+                        Some(prev) if real_stamp > prev && (real_stamp - prev) < 0.2 => {
+                            real_stamp - prev
                         }
                         _ => 0.005,
                     };
-                    self.last_imu_stamp_s = Some(r.stamp_s);
+                    self.last_imu_stamp_s = Some(real_stamp);
                     self.imu_samples_rx += 1;
                     self.ekf.update_imu(imu_dt, r.accel_mps2, r.gyro_rads);
                 }
@@ -448,13 +496,22 @@ impl NativeHardwareBackend {
         }
 
         let mut completed_scans = Vec::new();
-        for port in &mut self.lidar_ports {
-            for _ in 0..4 {
-                match port.read(&mut buf) {
+        let mut lidar_buf = [0u8; 4096];
+        for ch in &mut self.lidar_channels {
+            // Drain up to 256 KiB per port per tick so 4 Mbaud streams (~20.8 KiB / 100 ms)
+            // never overflow the kernel TTY buffer.
+            for _ in 0..64 {
+                match ch.file.read(&mut lidar_buf) {
                     Ok(n) if n > 0 => {
-                        for pkt in self.lidar_parser.push(&buf[..n]) {
-                            if let Some(scan) = self.scan_assembler.push_packet(&pkt) {
-                                completed_scans.push(scan);
+                        for pkt in ch.parser.push_packets(&lidar_buf[..n]) {
+                            match pkt {
+                                Ak1Packet::Difop(angles) => ch.assembler.set_angles(angles),
+                                Ak1Packet::Msop(msop) => {
+                                    if let Some(scan) = ch.assembler.push_packet(&msop) {
+                                        completed_scans.push(scan);
+                                    }
+                                }
+                                Ak1Packet::Imu(_) => {}
                             }
                         }
                     }
@@ -464,6 +521,9 @@ impl NativeHardwareBackend {
         }
 
         for raw_scan in completed_scans {
+            if !raw_scan.is_empty() {
+                self.last_lidar_scan_at = Some(Instant::now());
+            }
             let body_scan = if let Some(ref t) = self.body_t_lidar {
                 raw_scan.into_iter().map(|p| t.transform_point(p)).collect()
             } else {
@@ -598,7 +658,7 @@ impl HardwareBackend for NativeHardwareBackend {
                 "native (mcu_rx={}, mcu_tx={}, lidar_rx={}, imu_rx={})",
                 self.mcu_frames_rx,
                 self.mcu_frames_tx,
-                self.lidar_parser.packets_ok,
+                self.lidar_packets_ok(),
                 self.imu_samples_rx
             )
         } else {
@@ -626,6 +686,13 @@ impl HardwareBackend for NativeHardwareBackend {
                 st.nearest_obstacle_m = (self.last_nearest_obstacle_m * 100.0).round() / 100.0;
             }
             st.nav_phase = format!("{:?}", self.last_nav_phase);
+            if st.error_code == 0 {
+                if let Some(reason) = self.sensor_stale_reason {
+                    st.error_message = format!("sensor hold: {}", reason);
+                } else if self.lift_motor_stuck {
+                    st.error_message = "cutter lift motor stuck".to_string();
+                }
+            }
         } else if st.error_code == 0 {
             st.error_message = self.diagnostic.clone();
         }
@@ -694,6 +761,10 @@ impl HardwareBackend for NativeHardwareBackend {
     }
 
     fn set_param(&mut self, update: ParamUpdate) -> Result<(), HardwareError> {
+        if matches!(update, ParamUpdate::CuttingHeightMm(_)) {
+            self.lift_stuck_elapsed_s = 0.0;
+            self.lift_motor_stuck = false;
+        }
         self.shadow.set_param(update)
     }
 
@@ -708,16 +779,39 @@ impl HardwareBackend for NativeHardwareBackend {
             self.pass_cells.retain(|c| now_s < c.expires_at_s);
             self.avoid_zones.retain(|z| now_s < z.expires_at_s);
             let p = self.ekf.pose();
-            let obstacle = self.shield.evaluate_with_world_overrides(
+            let st = self.shadow.get_state();
+            let mode = st.mode;
+
+            // 2.3.35.18 cutter lift-motor stuck detection (`CMotionLiftMotorStuck`).
+            if mode == MowerMode::Mowing && self.last_chassis_state.cut_height > 0 {
+                let err_mm = (self.last_chassis_state.cut_height as i32
+                    - st.settings.cutting_height_mm as i32)
+                    .abs();
+                if err_mm > 5 {
+                    self.lift_stuck_elapsed_s += dt_secs.max(0.0);
+                    if self.lift_stuck_elapsed_s >= 8.0 {
+                        self.lift_motor_stuck = true;
+                    }
+                } else {
+                    self.lift_stuck_elapsed_s = 0.0;
+                    self.lift_motor_stuck = false;
+                }
+            } else {
+                self.lift_stuck_elapsed_s = 0.0;
+            }
+
+            let obstacle = self.shield.evaluate_directional_with_world_overrides(
                 &self.last_body_scan,
                 (p.x, p.y, p.yaw),
                 now_s,
                 &self.pass_cells,
                 &self.avoid_zones,
+                self.navigator.is_reversing(),
+                st.settings.reverse_safety_mode,
             );
             self.last_nearest_obstacle_m = obstacle.nearest_obstacle_m;
             if obstacle.emergency_stop
-                && matches!(self.shadow.get_state().mode, MowerMode::Mowing | MowerMode::Returning)
+                && matches!(mode, MowerMode::Mowing | MowerMode::Returning)
             {
                 if self.front_hold_since.is_none() {
                     self.front_hold_since = Some(Instant::now());
@@ -730,11 +824,30 @@ impl HardwareBackend for NativeHardwareBackend {
                 lifted: self.last_chassis_state.lock_state.lifted(),
                 tilt_exceeded: self.last_chassis_state.lock_state.tilted()
                     || self.last_chassis_state.lock_state.rollover(),
-                estop_active: self.last_chassis_state.lock_state.e_stop(),
+                estop_active: self.last_chassis_state.lock_state.e_stop()
+                    || self.last_chassis_state.lock_state.safe_key_missing()
+                    || self.last_chassis_state.lock_state.safe_bracket_uninstalled(),
                 obstacle,
             };
-            let mode = self.shadow.get_state().mode;
             if matches!(mode, MowerMode::Mowing | MowerMode::Returning) {
+                // 2.3.35.18 sensor liveness watchdogs (`no_point_cloud` + MCU chassis timeout).
+                let mcu_stale = self
+                    .last_chassis_rx_at
+                    .map_or(true, |t| t.elapsed() > Duration::from_millis(1000));
+                let lidar_stale = self
+                    .last_lidar_scan_at
+                    .map_or(true, |t| t.elapsed() > Duration::from_millis(1500));
+                if mcu_stale || lidar_stale {
+                    self.sensor_stale_reason = Some(if mcu_stale {
+                        "mcu_chassis_timeout"
+                    } else {
+                        "no_point_cloud"
+                    });
+                    self.send_chassis_cmd(0.0, 0.0, false);
+                    return;
+                }
+                self.sensor_stale_reason = None;
+
                 let out = self.navigator.step(dt_secs, self.ekf.pose(), safety);
                 self.last_cte_m = out.cross_track_error_m as f32;
                 self.last_nav_phase = out.phase;
@@ -753,6 +866,8 @@ impl HardwareBackend for NativeHardwareBackend {
                         self.last_nav_phase = NavPhase::Idle;
                     }
                 }
+            } else {
+                self.sensor_stale_reason = None;
             }
         }
 
@@ -825,7 +940,11 @@ impl HardwareBackend for NativeHardwareBackend {
                     "last_rx_msg_type": self.last_rx_msg_type,
                     "mcu_uid_ready": self.mcu_uid.is_some(),
                     "imu_samples_rx": self.imu_samples_rx,
-                    "lidar_packets_ok": self.lidar_parser.packets_ok,
+                    "lidar_packets_ok": self.lidar_packets_ok(),
+                    "lidar_difop_ok": self.lidar_difop_ok(),
+                    "lidar_imu_ok": self.lidar_imu_ok(),
+                    "sensor_stale_reason": self.sensor_stale_reason,
+                    "lift_motor_stuck": self.lift_motor_stuck,
                     "bumper_active": self.last_chassis_state.bumper_flags.any_triggered(),
                     "lock_state_raw": self.last_chassis_state.lock_state.0,
                     "has_wheel_odom": self.last_wheel_odom.is_some(),
@@ -843,6 +962,27 @@ impl HardwareBackend for NativeHardwareBackend {
                 .ndt_map
                 .as_ref()
                 .ok_or_else(|| HardwareError("global_map.pcd missing".to_string()))?;
+            let ch = &self.shadow.garden().charger_pose.charge_pos_0;
+            let dock_pose = libremotion_nav::Pose2D::new(ch.x, ch.y, ch.yaw);
+            let ep = self.ekf.pose();
+            let near_dock = self.shadow.get_state().mode == MowerMode::Docked
+                || self.last_chassis_state.charge_state != 0
+                || (ep.x - ch.x).hypot(ep.y - ch.y) <= 1.5;
+            if near_dock {
+                if let Some(res) = relocalize_on_dock(ndt, &self.last_body_scan, dock_pose) {
+                    let accepted = self.ekf.update_ndt(&res);
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "mode": "on_dock_ndt",
+                        "converged": res.converged,
+                        "ekf_accepted": accepted,
+                        "score": res.score,
+                        "correspondence_ratio": res.correspondence_ratio,
+                        "iterations": res.iterations,
+                        "confidence": self.ekf.confidence(),
+                    }));
+                }
+            }
             let sc = self.sc_db.as_ref().unwrap();
             let res = sc
                 .relocalize_global(ndt, &self.last_body_scan)

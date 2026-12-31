@@ -229,7 +229,13 @@ impl ScanContextDb {
             }
 
             if local_pts.len() >= 16 {
-                let descriptor = ScanContextDescriptor::from_body_scan(&local_pts);
+                let visible_pts = filter_occluded_points(&local_pts, 4.0);
+                let desc_pts = if visible_pts.len() >= 16 {
+                    visible_pts.as_slice()
+                } else {
+                    local_pts.as_slice()
+                };
+                let descriptor = ScanContextDescriptor::from_body_scan(desc_pts);
                 entries.push(ScanContextEntry {
                     pose,
                     ground_z,
@@ -319,6 +325,103 @@ impl ScanContextDb {
         }
         best
     }
+}
+
+/// Filter background points occluded behind a dense foreground obstacle within each azimuthal
+/// sector, matching Mammotion `2.3.35.18` `base/relocalization.yaml` `visibility_filter`
+/// (`occlusion_depth: 4.0`).
+pub fn filter_occluded_points(body_pts: &[[f32; 3]], occlusion_depth_m: f64) -> Vec<[f32; 3]> {
+    const MIN_OBSTACLE_CELL_POINTS: u32 = 4;
+    const RADIAL_BIN_M: f64 = 1.0;
+    let num_radial = (SC_MAX_RANGE_M / RADIAL_BIN_M).ceil() as usize;
+    let sector_inv = SC_NUM_SECTORS as f64 / (2.0 * PI);
+
+    let mut counts = vec![0u32; SC_NUM_SECTORS * num_radial];
+    for &p in body_pts {
+        let x = p[0] as f64;
+        let y = p[1] as f64;
+        let z = p[2] as f64;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !(0.25..=2.5).contains(&z) {
+            continue;
+        }
+        let r = x.hypot(y);
+        if r < 0.05 || r >= SC_MAX_RANGE_M {
+            continue;
+        }
+        let mut angle = y.atan2(x);
+        if angle < 0.0 {
+            angle += 2.0 * PI;
+        }
+        let sec = ((angle * sector_inv).floor() as usize).min(SC_NUM_SECTORS - 1);
+        let rbin = ((r / RADIAL_BIN_M).floor() as usize).min(num_radial - 1);
+        counts[sec * num_radial + rbin] += 1;
+    }
+
+    let mut occluder_r = vec![f64::INFINITY; SC_NUM_SECTORS];
+    for sec in 0..SC_NUM_SECTORS {
+        let row = &counts[sec * num_radial..(sec + 1) * num_radial];
+        for (rbin, &cnt) in row.iter().enumerate() {
+            if cnt >= MIN_OBSTACLE_CELL_POINTS {
+                occluder_r[sec] = (rbin as f64 + 1.0) * RADIAL_BIN_M;
+                break;
+            }
+        }
+    }
+
+    body_pts
+        .iter()
+        .copied()
+        .filter(|&p| {
+            let x = p[0] as f64;
+            let y = p[1] as f64;
+            let r = x.hypot(y);
+            if !r.is_finite() || r < 0.05 {
+                return true;
+            }
+            let mut angle = y.atan2(x);
+            if angle < 0.0 {
+                angle += 2.0 * PI;
+            }
+            let sec = ((angle * sector_inv).floor() as usize).min(SC_NUM_SECTORS - 1);
+            r <= occluder_r[sec] + occlusion_depth_m
+        })
+        .collect()
+}
+
+/// On-dock relocalization matching `2.3.35.18` `MN260/relocalization.yaml`
+/// (`dock_relocalization_strategy: on_dock`). Tries `charger` with small yaw offsets and accepts
+/// the highest-scoring converged alignment meeting `correspondence_ratio >= 0.50`.
+pub fn relocalize_on_dock(
+    ndt: &MultiResNdtMap,
+    body_scan: &[[f32; 3]],
+    charger: Pose2D,
+) -> Option<NdtAlignmentResult> {
+    if body_scan.is_empty() {
+        return None;
+    }
+    let mut best: Option<NdtAlignmentResult> = None;
+    for dyaw in [0.0_f64, 0.15, -0.15] {
+        let guess = Pose3D::from_xyz_rpy(
+            charger.x,
+            charger.y,
+            0.0,
+            0.0,
+            0.0,
+            normalize_angle(charger.yaw + dyaw),
+        );
+        let res = ndt.align_scan(body_scan, guess);
+        if !res.converged || res.correspondence_ratio < 0.50 {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some(prev) => res.score > prev.score,
+        };
+        if replace {
+            best = Some(res);
+        }
+    }
+    best
 }
 
 fn generate_ground_poses(cloud: &PointCloud, spacing_m: f64) -> Vec<(Pose2D, f64)> {
@@ -471,5 +574,28 @@ mod tests {
         assert!(res.converged);
         assert!(xy_err < 0.10, "xy_err={:.4}m >= 0.10m", xy_err);
         assert!(yaw_err_deg < 2.0, "yaw_err={:.3}deg >= 2.0deg", yaw_err_deg);
+
+        // Verify on-dock relocalization around charger prior.
+        let dock_pose = Pose2D::new(gt.x, gt.y, gt.yaw + 0.05);
+        let dock_res =
+            relocalize_on_dock(&ndt, &scan, dock_pose).expect("on-dock relocalization failed");
+        assert!(dock_res.converged && dock_res.correspondence_ratio >= 0.50);
+    }
+
+    #[test]
+    fn visibility_filter_culls_occluded_background_points() {
+        let mut pts = Vec::new();
+        // Dense foreground wall at x = 3.2 m (angle ~ 0 deg, sector 0).
+        for i in 0..5 {
+            pts.push([3.2, 0.02 * i as f32, 0.8]);
+        }
+        // Background point 8 m behind wall (> 4.0 + 4.0 = 8.0 m) -> culled.
+        pts.push([12.0, 0.05, 1.0]);
+        // Unoccluded point in opposite sector (180 deg) -> retained.
+        pts.push([-12.0, 0.0, 1.0]);
+        let kept = filter_occluded_points(&pts, 4.0);
+        assert!(kept.iter().any(|p| p[0] < -11.0));
+        assert!(!kept.iter().any(|p| p[0] > 11.0));
+        assert_eq!(kept.len(), 6);
     }
 }

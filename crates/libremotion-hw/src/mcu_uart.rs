@@ -17,8 +17,13 @@ pub const MAX_PAYLOAD_LEN: usize = 5120;
 pub const MSG_TYPE_MCU_RESET_NOTICE: u8 = 0x03;
 pub const MSG_TYPE_DEV_INFO_GET: u8 = 0x26;
 pub const MSG_TYPE_MCU_PING: u8 = 0x2B;
+pub const MSG_TYPE_MSGBUS_HEARTBEAT: u8 = 0xCE;
 pub const SUB_CMD_MCU_PING: u8 = 0x01;
+pub const SUB_CMD_HEARTBEAT_REQ: u8 = 0x00;
+pub const SUB_CMD_HEARTBEAT_ACK: u8 = 0x01;
 pub const MCU_PING_MAGIC_BYTE: u8 = 0x23;
+/// Updated from 92 -> 94 in Mammotion `2.3.35.18` `io_map.json`.
+pub const MSG_TYPE_PERCEPTION_PERSON_RESULT: u8 = 94;
 
 pub const DEV_INFO_IOT_PRODUCT_KEY: u8 = 0x10;
 pub const DEV_INFO_IOT_PRODUCT_SECRET: u8 = 0x11;
@@ -194,6 +199,19 @@ pub fn build_mcu_pong_frame(seq: u16) -> McuFrame {
         sub_cmd: SUB_CMD_MCU_PING,
         seq,
         payload: vec![MCU_PING_MAGIC_BYTE],
+    }
+}
+
+/// Build an ack frame for `MSG_TYPE_MSGBUS_HEARTBEAT` (`0xCE`, sub_cmd `0x00` -> `0x01`),
+/// matching `mcuproxy` handler at `0x4031a0`.
+pub fn build_msgbus_heartbeat_ack(req: &McuFrame) -> McuFrame {
+    McuFrame {
+        src: req.dst,
+        dst: req.src,
+        msg_type: MSG_TYPE_MSGBUS_HEARTBEAT,
+        sub_cmd: SUB_CMD_HEARTBEAT_ACK,
+        seq: req.seq,
+        payload: Vec::new(),
     }
 }
 
@@ -396,5 +414,21 @@ mod tests {
         let pong_wire = pong.encode().expect("encode pong");
         assert_eq!(&pong_wire[2..6], &[ModuleId::SocProxyData as u8, ModuleId::McMcu as u8, 0x2B, 0x01]);
         assert_eq!(pong.payload, vec![MCU_PING_MAGIC_BYTE]);
+
+        let hb_req = McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::SocProxyData as u8,
+            msg_type: MSG_TYPE_MSGBUS_HEARTBEAT,
+            sub_cmd: SUB_CMD_HEARTBEAT_REQ,
+            seq: 77,
+            payload: vec![],
+        };
+        let hb_ack = build_msgbus_heartbeat_ack(&hb_req);
+        assert_eq!(hb_ack.src, ModuleId::SocProxyData as u8);
+        assert_eq!(hb_ack.dst, ModuleId::McMcu as u8);
+        assert_eq!(hb_ack.msg_type, MSG_TYPE_MSGBUS_HEARTBEAT);
+        assert_eq!(hb_ack.sub_cmd, SUB_CMD_HEARTBEAT_ACK);
+        assert_eq!(hb_ack.seq, 77);
+        assert!(hb_ack.payload.is_empty());
     }
 }
