@@ -31,8 +31,8 @@ use crate::types::{
 };
 use libremotion_map::{point_in_polygon, CoveragePlan, GardenMap, PlanOptions, Point2};
 use libremotion_nav::{
-    relocalize_on_dock, relocalize_pinned_on_dock, AutonomousNavigator, DynamicAvoidZone,
-    EkfPoseEstimator, MultiResNdtMap, NavPhase, NdtAlignOptions, ObstacleCluster,
+    relocalize_in_dock_ir_cone, relocalize_on_dock, relocalize_pinned_on_dock, AutonomousNavigator,
+    DynamicAvoidZone, EkfPoseEstimator, MultiResNdtMap, NavPhase, NdtAlignOptions, ObstacleCluster,
     ObstacleShield, PassThroughCell, Pose3D, SafetyInputs, ScanContextDb,
 };
 use std::fs::{self, File};
@@ -616,34 +616,48 @@ impl NativeHardwareBackend {
                 ("on_dock_anchor_ndt", res)
             }
         } else {
-            let dock_cand = relocalize_on_dock(ndt, body_scan, dock_pose);
-            let global_cand = self
-                .sc_db
-                .as_ref()
-                .and_then(|sc| sc.relocalize_global(ndt, body_scan))
-                .filter(|g| {
-                    g.converged
-                        && g.correspondence_ratio >= 0.35
-                        && self.is_valid_garden_pose(g.pose.x, g.pose.y)
-                });
+            let seeing_dock_ir = self.last_chassis_state.sensor_pair != [0, 0];
+            let ir_cand = if seeing_dock_ir {
+                relocalize_in_dock_ir_cone(ndt, body_scan, dock_pose)
+                    .filter(|r| self.is_valid_garden_pose(r.pose.x, r.pose.y))
+            } else {
+                None
+            };
+            if let Some(ir_res) = ir_cand {
+                ("dock_ir_cone_ndt", ir_res)
+            } else {
+                let dock_cand = relocalize_on_dock(ndt, body_scan, dock_pose);
+                let global_cand = self
+                    .sc_db
+                    .as_ref()
+                    .and_then(|sc| sc.relocalize_global(ndt, body_scan))
+                    .filter(|g| {
+                        g.converged
+                            && g.correspondence_ratio >= 0.35
+                            && self.is_valid_garden_pose(g.pose.x, g.pose.y)
+                    });
 
-            match (dock_cand, global_cand) {
-                (Some(d), Some(g)) => {
-                    if score_rank(&d) >= score_rank(&g) {
-                        ("on_dock_ndt_360", d)
-                    } else {
-                        ("live_ak1_scan_context_plus_ndt", g)
+                match (dock_cand, global_cand) {
+                    (Some(d), Some(g)) => {
+                        if d.correspondence_ratio >= g.correspondence_ratio + 0.05
+                            || score_rank(&d) >= score_rank(&g)
+                        {
+                            ("on_dock_ndt_360", d)
+                        } else {
+                            ("live_ak1_scan_context_plus_ndt", g)
+                        }
                     }
+                    (Some(d), None) => ("on_dock_ndt_360", d),
+                    (None, Some(g)) => ("live_ak1_scan_context_plus_ndt", g),
+                    (None, None) => return None,
                 }
-                (Some(d), None) => ("on_dock_ndt_360", d),
-                (None, Some(g)) => ("live_ak1_scan_context_plus_ndt", g),
-                (None, None) => return None,
             }
         };
 
         self.ekf.reset(winner.1.pose);
         let _ = self.ekf.update_ndt(&winner.1);
         self.ndt_reject_streak = 0;
+        self.stationary_ndt_settled = false;
         self.initial_reloc_done = true;
         Some(winner)
     }
@@ -1010,7 +1024,22 @@ impl NativeHardwareBackend {
                             self.stationary_ndt_settled = false;
                         }
                         if !(stationary && self.stationary_ndt_settled) {
-                            let aligned = ndt.align_scan_tracking(&body_scan, guess);
+                            let pure_spin = self
+                                .current_wheel_vel()
+                                .map_or(false, |(vl, va)| vl.abs() < 0.02 && va.abs() >= 0.06);
+                            let aligned = if pure_spin {
+                                let opts = NdtAlignOptions {
+                                    max_grid_resolution_m: Some(1.25),
+                                    max_iterations_per_level: 10,
+                                    max_step_translation_m: 0.02,
+                                    max_translation_drift_m: Some(0.03),
+                                    max_z_drift_m: Some(0.02),
+                                    ..NdtAlignOptions::default()
+                                };
+                                ndt.align_scan_with_options(&body_scan, guess, &opts)
+                            } else {
+                                ndt.align_scan_tracking(&body_scan, guess)
+                            };
                             if self.is_valid_garden_pose(aligned.pose.x, aligned.pose.y)
                                 && self.ekf.update_ndt(&aligned)
                             {

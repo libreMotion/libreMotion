@@ -406,36 +406,100 @@ pub fn relocalize_on_dock(
     if body_scan.is_empty() {
         return None;
     }
+    let (sy, cy) = charger.yaw.sin_cos();
     let mut best: Option<(f64, NdtAlignmentResult)> = None;
-    for k in 0..12 {
-        let dyaw = k as f64 * (PI / 6.0);
-        let guess = Pose3D::from_xyz_rpy(
-            charger.x,
-            charger.y,
-            0.0,
-            0.0,
-            0.0,
-            normalize_angle(charger.yaw + dyaw),
-        );
-        let res = ndt.align_scan(body_scan, guess);
-        if !res.converged
-            || res.correspondence_ratio < 0.45
-            || (res.pose.x - charger.x).hypot(res.pose.y - charger.y) > 2.0
-        {
-            continue;
+    for &fwd_m in &[0.0_f64, 0.75] {
+        let seed_x = charger.x + fwd_m * cy;
+        let seed_y = charger.y + fwd_m * sy;
+        for k in 0..12 {
+            let dyaw = k as f64 * (PI / 6.0);
+            let guess = Pose3D::from_xyz_rpy(
+                seed_x,
+                seed_y,
+                0.0,
+                0.0,
+                0.0,
+                normalize_angle(charger.yaw + dyaw),
+            );
+            let res = ndt.align_scan(body_scan, guess);
+            if !res.converged
+                || res.correspondence_ratio < 0.45
+                || (res.pose.x - charger.x).hypot(res.pose.y - charger.y) > 2.2
+            {
+                continue;
+            }
+            let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.28);
+            let rank = if elev_n >= 20 {
+                elev_score + 0.15 * res.score
+            } else {
+                res.score
+            };
+            let replace = match &best {
+                None => true,
+                Some((prev_rank, _)) => rank > *prev_rank,
+            };
+            if replace {
+                best = Some((rank, res));
+            }
         }
-        let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.28);
-        let rank = if elev_n >= 20 {
-            elev_score + 0.15 * res.score
-        } else {
-            res.score
-        };
-        let replace = match &best {
-            None => true,
-            Some((prev_rank, _)) => rank > *prev_rank,
-        };
-        if replace {
-            best = Some((rank, res));
+    }
+    best.map(|(_, res)| res)
+}
+
+/// Constrained apron relocalization used when the rear IR sensors actively receive
+/// the charging station beacon (`sensor_pair != [0, 0]`), preventing global ScanContext
+/// from flipping heading by 140..180 deg or jumping far down the lawn.
+pub fn relocalize_in_dock_ir_cone(
+    ndt: &MultiResNdtMap,
+    body_scan: &[[f32; 3]],
+    charger: Pose2D,
+) -> Option<NdtAlignmentResult> {
+    if body_scan.is_empty() {
+        return None;
+    }
+    let opts = NdtAlignOptions {
+        max_translation_drift_m: Some(0.55),
+        max_z_drift_m: Some(0.20),
+        ..NdtAlignOptions::default()
+    };
+    let (sy, cy) = charger.yaw.sin_cos();
+    let max_yaw = 80.0_f64.to_radians();
+    let mut best: Option<(f64, NdtAlignmentResult)> = None;
+    for &fwd_m in &[0.35_f64, 0.75, 1.15] {
+        let seed_x = charger.x + fwd_m * cy;
+        let seed_y = charger.y + fwd_m * sy;
+        for &dyaw_deg in &[-60.0_f64, -30.0, -15.0, 0.0, 15.0, 30.0, 60.0] {
+            let guess = Pose3D::from_xyz_rpy(
+                seed_x,
+                seed_y,
+                0.0,
+                0.0,
+                0.0,
+                normalize_angle(charger.yaw + dyaw_deg.to_radians()),
+            );
+            let res = ndt.align_scan_with_options(body_scan, guess, &opts);
+            let dist = (res.pose.x - charger.x).hypot(res.pose.y - charger.y);
+            let yaw_diff = normalize_angle(res.pose.yaw - charger.yaw).abs();
+            if !res.converged
+                || res.correspondence_ratio < 0.40
+                || dist > 2.20
+                || yaw_diff > max_yaw
+            {
+                continue;
+            }
+            let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.28);
+            let rank = if elev_n >= 20 {
+                elev_score + 0.15 * res.score
+            } else {
+                res.score
+            };
+            let replace = match &best {
+                None => true,
+                Some((prev_rank, _)) => rank > *prev_rank,
+            };
+            if replace {
+                best = Some((rank, res));
+            }
         }
     }
     best.map(|(_, res)| res)
@@ -735,5 +799,40 @@ mod tests {
                     <= 25.0
             );
         }
+    }
+
+    #[test]
+    fn dock_ir_cone_relocalize_recovers_apron_pose_without_180_flip() {
+        let mut cloud = PointCloud::from_file(&map_pcd_path()).expect("load global_map.pcd");
+        cloud.transform_mn260_w_imu_to_w_body();
+        let ndt = MultiResNdtMap::from_point_cloud(&cloud);
+        let charger = Pose2D::new(0.009, -0.011, 0.0);
+
+        let gt = Pose3D::from_xyz_rpy(0.75, -0.02, 0.0, 0.0, 0.0, -4.0_f64.to_radians());
+        let scan = extract_local_body_scan(&cloud, gt, 18.0);
+        let res = relocalize_in_dock_ir_cone(&ndt, &scan, charger)
+            .expect("dock IR cone relocalization failed");
+        let xy_err = (res.pose.x - gt.x).hypot(res.pose.y - gt.y);
+        let yaw_err_deg = yaw_error_rad(&res.pose, &gt).to_degrees();
+        assert!(
+            xy_err < 0.25,
+            "xy_err={:.3}m got=({:.3},{:.3},{:.1}deg)",
+            xy_err,
+            res.pose.x,
+            res.pose.y,
+            res.pose.yaw.to_degrees()
+        );
+        assert!(
+            yaw_err_deg < 8.0,
+            "yaw_err={:.2}deg got={:.1}deg",
+            yaw_err_deg,
+            res.pose.yaw.to_degrees()
+        );
+        assert!(
+            normalize_angle(res.pose.yaw - charger.yaw)
+                .abs()
+                .to_degrees()
+                <= 80.0
+        );
     }
 }

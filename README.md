@@ -11,6 +11,7 @@
   <a href="#libremotionctl-cli-human--ai-agent">libremotionctl CLI</a> •
   <a href="#i-have-a-mammotion-thats-not-listed-as-supported-what-can-i-do">Add Your Mower with AI</a> •
   <a href="#architecture">Architecture</a> •
+  <a href="#bring-your-own-ai-openai-compatible-vision--automap">OpenAI-Compatible AI</a> •
   <a href="#home-assistant">Home Assistant</a> •
   <a href="#6-layer-dual-slot-ab-failsafe--stock-rollback">Safety &amp; Stock Rollback</a> •
   <a href="#quick-start">Quick Start</a> •
@@ -29,6 +30,7 @@ Just as *de-googling* reclaims phones from cloud lock-in, **de-chinesing** and *
 - **Full local ownership:** your lawn maps, LiDAR point clouds, live camera feed, schedules, and logs stay on the mower and inside your home network.
 - **Pure-source bootable firmware:** Linux kernel (`x5-kernel`), out-of-tree compatibility drivers (`agilex-compat`, `rtl8733bu`, `rtk-btusb`), `systemd`, and `libremotiond` built reproducibly from source with Nix.
 - **Local-first smart home:** built-in brokerless **ESPHome Native API** (`:6053`), companion Home Assistant integration, custom Lovelace card, and HTTP/Web Studio (`:8080`) with automatic headlights in darkness.
+- **Bring Your Own Vision AI (OpenAI-compatible):** opt-in multimodal obstacle triage and Bird's-Eye-View (BEV) semantic auto-mapping through any OpenAI-compatible `/v1/chat/completions` endpoint, from 100% local LAN servers (**Ollama**, **vLLM**, **LM Studio**, **llama.cpp**, **LiteLLM**) to cloud gateways (**OpenRouter**, **OpenAI**).
 - **Dual-slot A/B with minimal bricking risk:** your first flash installs `libreMotion` only on the inactive partition (`_a` or `_b`), leaving stock Mammotion untouched for automatic failover autoboot and 1-command rollback. Once satisfied, a second flash puts `libreMotion` symmetrically on both slots (`slot_a <-> slot_b`) for single-reboot upgrades and instant downgrades with zero dormant vendor OTAs.
 
 > [!IMPORTANT]
@@ -52,6 +54,7 @@ Just as *de-googling* reclaims phones from cloud lock-in, **de-chinesing** and *
 | Forced OTA Updates | Cloud-pushed | Unchanged | **Blocked (`403`); passive manifest diffing** |
 | On-Mower Web Studio & REST API | No | No | **Yes (`http://<mower-ip>:8080`)** |
 | Live Camera + LiDAR Overlay | Cloud stream | Cloud / limited | **Yes (local `GET /api/snapshot.png`)** |
+| Real Vision AI (BYO Endpoint) | Fixed closed heuristics | None | **Opt-in OpenAI-compatible `/v1/chat/completions` (Ollama, vLLM, LiteLLM, OpenRouter, OpenAI) for live obstacle triage & BEV auto-mapping** |
 | Home Assistant Integration | None natively | Community cloud/BLE bridge | **Brokerless ESPHome `:6053` + custom card** |
 | Initial Flash Risk & Stock Rollback | Closed vendor updater | N/A | **Minimal bricking risk: untouched stock slot kept for automatic failover autoboot + 1-command rollback to stock** |
 | Dual-Slot A/B Upgrades & Downgrades | Closed vendor updater | N/A | **Native `libreMotion` on both `_a` & `_b` once promoted (1-reboot upgrade/downgrade)** |
@@ -182,11 +185,13 @@ flowchart LR
   subgraph LAN["Your Local Network (Zero Cloud)"]
     WEB["Web Studio &amp; REST API<br/>:8080"]
     HA["Home Assistant<br/>ESPHome :6053 + custom card"]
+    AI["Optional OpenAI-Compatible VLM<br/>Ollama • vLLM • LiteLLM • OpenRouter"]
     OTA["Passive OTA Manifest Archive<br/>/userdata/ota-manifests/"]
   end
 
   DAEMON <--> WEB
   DAEMON <--> HA
+  DAEMON -. "opt-in /v1/chat/completions" .- AI
   DAEMON -. "403 blocked, logged for diffing" .- OTA
 ```
 
@@ -201,6 +206,57 @@ flowchart LR
 | [`crates/libremotion-mammotion`](crates/libremotion-mammotion) | Optional firewall (`--mammotion-compat`) for local BLE/cloud compat while blocking forced OTAs (`403`) |
 | [`crates/libremotiond`](crates/libremotiond) | Main daemon: HTTP API & Web Studio (`:8080`), CLI subcommands (`models`, `slot`, `wifi`, `healthcheck`), AI triage hook |
 | [`crates/libremotion-cli`](crates/libremotion-cli) | `libremotionctl`: cross-platform human & AI-agent CLI for `ota`, `diag`, `bench`, `rtk`, `errors`, `recon`, and `api` |
+
+---
+
+## Bring Your Own AI (OpenAI-Compatible Vision & Auto-Map)
+
+**libreMotion** supports real multimodal Vision AI through any **OpenAI-compatible `/v1/chat/completions` endpoint**. Keep inference 100% on your home LAN with **Ollama**, **vLLM**, **LM Studio**, **llama.cpp**, or **LiteLLM**, or point it at a cloud gateway such as **OpenRouter** or **OpenAI** with an API key file.
+
+AI stays strictly **opt-in**, and the deterministic LiDAR `ObstacleShield` always enforces zero-latency hardware safety stops first.
+
+### What Your Vision Model Can Do
+
+- **Live Multimodal Obstacle Triage (`POST /api/ai/triage-now` & automatic triage worker):** sends the fused `SC132GS` grayscale camera frame and projected 3D LiDAR cluster overlay (`GET /api/snapshot.png`) to your VLM and classifies detections into `tall_weed_or_grass` (mow through), `bypassable_clutter` (local bypass), `animal_or_person` (safe pause), or `entanglement_or_trap` (hard stop). Every event is saved with its annotated PNG under `/userdata/ai-events` and exposed via `GET /api/ai` and `GET /api/ai/event.png?id=<event-id>`.
+- **Metric Bird's-Eye-View (BEV) Semantic Auto-Mapper (`POST /api/ai/automap/propose`, `GET /api/ai/automap/bev.png`, `POST /api/ai/automap/apply`):** renders an annotated top-down map labeling outer edges (`E0..En`), interior obstacle candidates (`O0..Om`), and the dock (`D`). Your VLM proposes surface-specific edge margins (`flush_pavers`, `lawn_edge`, `mulch_bed`, `wall_or_fence`, `gravel`, `dropoff_or_water`) and `no_go_zones` as a previewable diff in Web Studio before anything is applied.
+- **Independent Fast vs. Reasoning Model Slots:** assign a fast model to live obstacle triage (`--ai-triage-model`) and a stronger reasoning VLM to BEV auto-mapping (`--ai-automap-model`).
+
+### Local LAN Example (Ollama / vLLM / LM Studio)
+
+No API key is required when running a local OpenAI-compatible server on your LAN:
+
+```sh
+libremotiond \
+  --ai-enable \
+  --ai-base-url http://192.168.1.50:11434/v1 \
+  --ai-triage-model qwen2.5-vl:7b \
+  --ai-automap-model qwen2.5-vl:32b
+```
+
+### Cloud Gateway Example (OpenRouter / OpenAI)
+
+```sh
+libremotiond \
+  --ai-enable \
+  --ai-base-url https://openrouter.ai/api/v1 \
+  --ai-key-file /run/secrets/ai_api_key \
+  --ai-triage-model google/gemini-2.5-flash \
+  --ai-automap-model anthropic/claude-sonnet-4
+```
+
+### Declarative NixOS Configuration
+
+```nix
+libremotion.ai = {
+  enable = true;
+  baseUrl = "http://192.168.1.50:11434/v1"; # or https://api.openai.com/v1
+  apiKeyFile = null; # or config.sops.secrets.ai_api_key.path
+  triageModel = "qwen2.5-vl:7b";
+  autoMapModel = "qwen2.5-vl:32b";
+};
+```
+
+Toggle triage on or off anytime from Web Studio, Home Assistant, or `POST /api/ai {"triage_enabled": false}`.
 
 ---
 
