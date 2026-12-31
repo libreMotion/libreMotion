@@ -96,6 +96,30 @@ async fn rest_api_smoke_test() {
     assert_eq!(st, 200);
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
+    // /api/snapshot.png
+    let (st, snap_png) = http_req(addr, "GET", "/api/snapshot.png", "").await;
+    assert_eq!(st, 200);
+    assert!(snap_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // PUT /api/settings roundtrip for 2.3.35.18 flags
+    let (st, set_bytes) = http_req(
+        addr,
+        "PUT",
+        "/api/settings",
+        r#"{"reverse_safety_mode":false,"child_protection":true}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let set_val: Value = serde_json::from_slice(&set_bytes).unwrap();
+    assert_eq!(
+        set_val["state"]["settings"]["reverse_safety_mode"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        set_val["state"]["settings"]["child_protection"].as_bool(),
+        Some(true)
+    );
+
     // /api/plan
     let (st, plan_bytes) = http_req(
         addr,

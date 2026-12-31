@@ -704,6 +704,34 @@ async fn handle_connection(
             )
             .await
         }
+        ("GET", "/api/snapshot.png") => {
+            let ctx = backend.lock().await.prepare_triage_capture();
+            let live_gray = ctx.cam0_device.as_ref().and_then(|dev| {
+                libremotion_hw::capture_single_cam0_gray(
+                    dev,
+                    std::path::Path::new(libremotion_hw::SC132GS_I2C_BUS),
+                )
+                .ok()
+            });
+            let (bytes, source) = libremotion_hw::render_triage_snapshot_png(
+                &ctx,
+                live_gray
+                    .as_ref()
+                    .map(|(w, h, g)| (*w, *h, g.as_slice())),
+            );
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "image/png",
+                &bytes,
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("X-Snapshot-Source", source.as_str()),
+                ],
+            )
+            .await
+        }
         ("POST", "/api/plan") => {
             let v: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
@@ -866,6 +894,12 @@ async fn handle_connection(
                 }
                 if let Some(x) = v.get("blades_armed").and_then(|x| x.as_bool()) {
                     let _ = guard.set_param(ParamUpdate::BladesArmed(x));
+                }
+                if let Some(x) = v.get("reverse_safety_mode").and_then(|x| x.as_bool()) {
+                    let _ = guard.set_param(ParamUpdate::ReverseSafetyMode(x));
+                }
+                if let Some(x) = v.get("child_protection").and_then(|x| x.as_bool()) {
+                    let _ = guard.set_param(ParamUpdate::ChildProtection(x));
                 }
                 if let Some(x) = v.get("target_zone").and_then(|x| x.as_str()) {
                     let _ = guard.set_param(ParamUpdate::TargetZone(x.to_string()));

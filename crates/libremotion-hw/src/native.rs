@@ -166,6 +166,8 @@ pub struct NativeHardwareBackend {
     last_triage_spot: Option<(Point2, Instant)>,
     pass_cells: Vec<PassThroughCell>,
     avoid_zones: Vec<DynamicAvoidZone>,
+    live_trail: Vec<Point2>,
+    manual_drive_cmd: Option<(f64, f64, bool, f64)>,
 }
 
 impl NativeHardwareBackend {
@@ -289,6 +291,8 @@ impl NativeHardwareBackend {
             last_triage_spot: None,
             pass_cells: Vec::new(),
             avoid_zones: Vec::new(),
+            live_trail: Vec::new(),
+            manual_drive_cmd: None,
         };
         backend.maybe_query_mcu_dev_info();
         backend
@@ -668,11 +672,23 @@ impl HardwareBackend for NativeHardwareBackend {
         st.bumper_active = self.last_chassis_state.bumper_flags.any_triggered();
         st.lifted = self.last_chassis_state.lock_state.lifted();
         if self.devices_ready() {
+            st.pose = self.snapshot_pose();
+            st.progress_pct = (self.navigator.progress_pct() * 10.0).round() / 10.0;
+            let trail_step = (self.live_trail.len() / 500).max(1);
+            st.completed_trail_sample = self
+                .live_trail
+                .iter()
+                .step_by(trail_step)
+                .copied()
+                .collect();
             if self.chassis_states_rx > 0 {
                 if self.last_chassis_state.battery_val > 0 {
                     st.battery_pct = self.last_chassis_state.battery_val as f32;
                 }
                 st.charging = self.last_chassis_state.charge_state != 0;
+                if self.last_chassis_state.charge_state != 0 {
+                    st.docked = true;
+                }
                 st.blade_rpm = if self.last_chassis_state.blade_motor_state != 0 {
                     2800.0
                 } else {
@@ -704,6 +720,8 @@ impl HardwareBackend for NativeHardwareBackend {
         if self.devices_ready() {
             match cmd {
                 MowerCommand::StartMowing | MowerCommand::MowZone { .. } => {
+                    self.live_trail.clear();
+                    self.manual_drive_cmd = None;
                     let settings = self.shadow.get_state().settings;
                     let mut nav_cfg = self.navigator.config().clone();
                     nav_cfg.mowing_speed_mps = settings.mowing_speed_mps;
@@ -717,17 +735,20 @@ impl HardwareBackend for NativeHardwareBackend {
                     }
                 }
                 MowerCommand::Pause => {
+                    self.manual_drive_cmd = None;
                     self.navigator.pause();
                     self.last_nav_phase = self.navigator.phase();
                     self.send_chassis_cmd(0.0, 0.0, false);
                 }
                 MowerCommand::Stop => {
+                    self.manual_drive_cmd = None;
                     self.navigator.stop();
                     self.navigator.clear_emergency();
                     self.last_nav_phase = self.navigator.phase();
                     self.send_chassis_cmd(0.0, 0.0, false);
                 }
                 MowerCommand::ReturnToDock => {
+                    self.manual_drive_cmd = None;
                     let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
                     let roads = self.shadow.garden().connect_road.roads.clone();
                     self.navigator
@@ -735,6 +756,7 @@ impl HardwareBackend for NativeHardwareBackend {
                     self.last_nav_phase = self.navigator.phase();
                 }
                 MowerCommand::ResumeInterrupted => {
+                    self.manual_drive_cmd = None;
                     if self.navigator.phase() == NavPhase::Idle {
                         if let Some(plan) = self.shadow.active_plan().cloned() {
                             let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
@@ -751,9 +773,18 @@ impl HardwareBackend for NativeHardwareBackend {
                     angular,
                     blades,
                 } => {
+                    let lin = linear.clamp(-0.6, 0.6);
+                    let ang = angular.clamp(-1.8, 1.8);
+                    let bl = blades && lin >= 0.0;
                     self.navigator.pause();
                     self.last_nav_phase = self.navigator.phase();
-                    self.send_chassis_cmd(linear, angular, blades);
+                    if lin.abs() < 1e-4 && ang.abs() < 1e-4 && !bl {
+                        self.manual_drive_cmd = None;
+                        self.send_chassis_cmd(0.0, 0.0, false);
+                    } else {
+                        self.manual_drive_cmd = Some((lin, ang, bl, 0.6));
+                        self.send_chassis_cmd(lin, ang, bl);
+                    }
                 }
             }
         }
@@ -829,6 +860,21 @@ impl HardwareBackend for NativeHardwareBackend {
                     || self.last_chassis_state.lock_state.safe_bracket_uninstalled(),
                 obstacle,
             };
+            if matches!(mode, MowerMode::Mowing | MowerMode::Returning)
+                || self.manual_drive_cmd.is_some()
+            {
+                let xy = [p.x, p.y];
+                let moved = self
+                    .live_trail
+                    .last()
+                    .map_or(true, |last| (last[0] - xy[0]).hypot(last[1] - xy[1]) >= 0.08);
+                if moved {
+                    if self.live_trail.len() >= 4000 {
+                        self.live_trail.drain(..500);
+                    }
+                    self.live_trail.push(xy);
+                }
+            }
             if matches!(mode, MowerMode::Mowing | MowerMode::Returning) {
                 // 2.3.35.18 sensor liveness watchdogs (`no_point_cloud` + MCU chassis timeout).
                 let mcu_stale = self
@@ -868,6 +914,19 @@ impl HardwareBackend for NativeHardwareBackend {
                 }
             } else {
                 self.sensor_stale_reason = None;
+                if let Some((lin, ang, bl, mut rem)) = self.manual_drive_cmd.take() {
+                    rem -= dt_secs.max(0.0);
+                    let hard_fault = safety.lifted || safety.tilt_exceeded || safety.estop_active;
+                    let rev_blocked = lin < 0.0
+                        && st.settings.reverse_safety_mode
+                        && safety.obstacle.emergency_stop;
+                    if rem <= 0.0 || hard_fault || rev_blocked {
+                        self.send_chassis_cmd(0.0, 0.0, false);
+                    } else {
+                        self.manual_drive_cmd = Some((lin, ang, bl, rem));
+                        self.send_chassis_cmd(lin, ang, bl);
+                    }
+                }
             }
         }
 
@@ -902,7 +961,11 @@ impl HardwareBackend for NativeHardwareBackend {
     }
 
     fn completed_trail(&self) -> &[Point2] {
-        self.shadow.completed_trail()
+        if self.devices_ready() {
+            &self.live_trail
+        } else {
+            self.shadow.completed_trail()
+        }
     }
 
     fn compute_plan(&self, zone_id: Option<i64>, options: &PlanOptions) -> CoveragePlan {
@@ -918,6 +981,64 @@ impl HardwareBackend for NativeHardwareBackend {
     fn localization_summary(&self) -> serde_json::Value {
         let mut base = self.shadow.localization_summary();
         if let Some(obj) = base.as_object_mut() {
+            if self.devices_ready() {
+                let ep = self.ekf.pose();
+                let grid_stats: Vec<serde_json::Value> = self
+                    .ndt_map
+                    .as_ref()
+                    .map(|m| {
+                        m.grids()
+                            .iter()
+                            .map(|g| {
+                                serde_json::json!({
+                                    "resolution_m": g.resolution(),
+                                    "voxels": g.len(),
+                                    "points": g.total_points(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                obj.insert("ndt_loaded".to_string(), serde_json::json!(self.ndt_map.is_some()));
+                obj.insert("ndt_grids".to_string(), serde_json::json!(grid_stats));
+                obj.insert(
+                    "scan_context_entries".to_string(),
+                    serde_json::json!(self.sc_db.as_ref().map(|d| d.len()).unwrap_or(0)),
+                );
+                obj.insert(
+                    "live_scan_points".to_string(),
+                    serde_json::json!(self.last_body_scan.len()),
+                );
+                obj.insert(
+                    "nav_phase".to_string(),
+                    serde_json::json!(format!("{:?}", self.last_nav_phase)),
+                );
+                obj.insert(
+                    "cross_track_error_m".to_string(),
+                    serde_json::json!(self.last_cte_m),
+                );
+                obj.insert(
+                    "nearest_obstacle_m".to_string(),
+                    serde_json::json!(if self.last_nearest_obstacle_m.is_finite() {
+                        self.last_nearest_obstacle_m
+                    } else {
+                        99.9
+                    }),
+                );
+                obj.insert(
+                    "ekf".to_string(),
+                    serde_json::json!({
+                        "x": ep.x,
+                        "y": ep.y,
+                        "z": ep.z,
+                        "roll_deg": ep.roll.to_degrees(),
+                        "pitch_deg": ep.pitch.to_degrees(),
+                        "yaw_deg": ep.yaw.to_degrees(),
+                        "gyro_z_bias_radps": self.ekf.gyro_z_bias(),
+                        "confidence": self.ekf.confidence(),
+                    }),
+                );
+            }
             obj.insert("camera_ready".to_string(), serde_json::json!(self.camera_ready));
             obj.insert(
                 "calibration".to_string(),
@@ -1234,6 +1355,19 @@ mod tests {
         be.process_mcu_bytes(&rst.encode().unwrap(), 0.1);
         assert!(be.take_hardware_reset_request());
         assert!(!be.take_hardware_reset_request());
+
+        // Verify 2.3.35.18 settings updates and localization_summary hardware keys.
+        assert!(be.get_state().settings.reverse_safety_mode);
+        assert!(!be.get_state().settings.child_protection);
+        be.set_param(ParamUpdate::ReverseSafetyMode(false)).unwrap();
+        be.set_param(ParamUpdate::ChildProtection(true)).unwrap();
+        assert!(!be.get_state().settings.reverse_safety_mode);
+        assert!(be.get_state().settings.child_protection);
+        let loc = be.localization_summary();
+        assert!(loc.get("hardware").is_some());
+        assert_eq!(loc["hardware"]["devices_ready"].as_bool(), Some(false));
+        assert!(loc["hardware"].get("lidar_difop_ok").is_some());
+        assert!(loc["hardware"].get("lidar_imu_ok").is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }
