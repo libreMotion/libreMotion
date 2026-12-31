@@ -167,6 +167,81 @@ impl Leg {
     }
 }
 
+/// Exact transcription of stock `CActionDockIR::run()` (VA `0x6b87ec..0x6b8850`,
+/// `robot_type == 4` `yukaMini`) for inner IR center beams (`0x2` or `0x4`).
+/// Returns `None` when only outer beams (`0x1` or `0x8`) or no IR signal are present.
+pub fn stock_yukamini_caction_dock_ir(ir: [u8; 2]) -> Option<(f64, f64)> {
+    let ir0 = ir[0];
+    let ir1 = ir[1];
+    if ((ir0 | ir1) & 0x6) == 0 {
+        return None;
+    }
+    let w26 = ir0 & 0x6;
+    let w21 = ir1 & 0x6;
+    let step: i32 = if w26 == 6 {
+        if w21 == 6 {
+            0
+        } else if (ir1 & 2) != 0 {
+            -4
+        } else if (ir1 & 4) != 0 {
+            -3
+        } else {
+            -5
+        }
+    } else if (ir0 & 4) != 0 {
+        if w21 == 6 {
+            4
+        } else if (ir1 & 2) != 0 {
+            0
+        } else if (ir1 & 4) != 0 {
+            4
+        } else {
+            -2
+        }
+    } else if (ir0 & 2) != 0 {
+        if w21 == 6 {
+            3
+        } else if (ir1 & 2) != 0 {
+            -4
+        } else if (ir1 & 4) != 0 {
+            0
+        } else {
+            -6
+        }
+    } else if w21 == 6 {
+        5
+    } else if (ir1 & 2) != 0 {
+        2
+    } else if (ir1 & 4) != 0 {
+        6
+    } else {
+        0
+    };
+    // Rodata 0x892068 (-0.06 m/s) and 0x892060 (0.078 rad/s per step).
+    Some((-0.06, (step as f64) * 0.078))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DockIrState {
+    SearchSignal,
+    RotateToMiddleL {
+        cleared_beam: bool,
+        post_clear_rad: f64,
+    },
+    BackwardToMiddleL {
+        remaining_m: f64,
+    },
+    RotateToMiddleR {
+        cleared_beam: bool,
+        post_clear_rad: f64,
+    },
+    BackwardToMiddleR {
+        remaining_m: f64,
+    },
+    RealignToDock,
+    AlignInner,
+}
+
 /// Autonomous mower path tracker combining Pure-Pursuit and Stanley cross-track control
 /// with strict safety latching and `BackwardCloseBlade` enforcement.
 #[derive(Debug, Clone)]
@@ -189,6 +264,10 @@ pub struct AutonomousNavigator {
     dock_ir_aligned_once: bool,
     dock_creep_elapsed_s: f64,
     dock_ir_lost_s: f64,
+    dock_outer_only_s: f64,
+    dock_stall_timer_s: f64,
+    dock_stall_anchor: Option<Point2>,
+    dock_ir_state: DockIrState,
     dock_retry_fwd_m: f64,
     dock_retries: u8,
     dock_search_dir: f64,
@@ -237,6 +316,10 @@ impl AutonomousNavigator {
             dock_ir_aligned_once: false,
             dock_creep_elapsed_s: 0.0,
             dock_ir_lost_s: 0.0,
+            dock_outer_only_s: 0.0,
+            dock_stall_timer_s: 0.0,
+            dock_stall_anchor: None,
+            dock_ir_state: DockIrState::SearchSignal,
             dock_retry_fwd_m: 0.0,
             dock_retries: 0,
             dock_search_dir: 1.0,
@@ -346,6 +429,10 @@ impl AutonomousNavigator {
         self.dock_ir_aligned_once = false;
         self.dock_creep_elapsed_s = 0.0;
         self.dock_ir_lost_s = 0.0;
+        self.dock_outer_only_s = 0.0;
+        self.dock_stall_timer_s = 0.0;
+        self.dock_stall_anchor = None;
+        self.dock_ir_state = DockIrState::SearchSignal;
         self.dock_retry_fwd_m = 0.0;
         self.dock_retries = 0;
         self.dock_search_dir = 1.0;
@@ -1059,7 +1146,7 @@ impl AutonomousNavigator {
             return self.make_cmd(-backoff_v, 0.0, 0, self.last_cte_m, safety);
         }
 
-        // Native 50 Hz stock `CMotionDockIR` guidance during DockingCreep.
+        // Native 50 Hz stock `CMotionDockIR` + `CActionDockIR` guidance during DockingCreep.
         let in_dock_creep = matches!(
             self.legs.get(self.leg_idx).map(|l| l.phase),
             Some(NavPhase::DockingCreep)
@@ -1073,21 +1160,43 @@ impl AutonomousNavigator {
                 self.reset_dock_ir_state();
                 return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
             }
+            let dock_yaw = self.charger_yaw.unwrap_or(pose.yaw);
+            let yaw_err = normalize_angle(dock_yaw - pose.yaw);
+            let rel_yaw = normalize_angle(pose.yaw - dock_yaw);
+            let forward_proj = self.charger_xy.map_or(f64::INFINITY, |ch| {
+                let (sy, cy) = dock_yaw.sin_cos();
+                (pos[0] - ch[0]) * cy + (pos[1] - ch[1]) * sy
+            });
             if safety.ir_sensor_pair != [0, 0] {
                 self.dock_ir_seen = true;
+            }
+            if !self.dock_ir_seen && forward_proj <= 0.12 {
+                self.dock_ir_seen = true;
+                if self.dock_retries < 3 {
+                    self.dock_retries = self.dock_retries.saturating_add(1);
+                    self.dock_retry_fwd_m = 0.50;
+                    self.dock_ir_lost_s = 0.0;
+                    self.dock_outer_only_s = 0.0;
+                    self.dock_stall_timer_s = 0.0;
+                    self.dock_stall_anchor = None;
+                    self.dock_ir_state = DockIrState::SearchSignal;
+                    return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+                }
+                self.finished = true;
+                self.phase = NavPhase::Idle;
+                self.reset_dock_ir_state();
+                return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
             }
             if self.dock_ir_seen {
                 self.phase = NavPhase::DockingCreep;
                 self.dock_creep_elapsed_s += dt;
-                if self.dock_creep_elapsed_s >= 40.0 {
+                if self.dock_creep_elapsed_s >= 45.0 {
                     self.finished = true;
                     self.phase = NavPhase::Idle;
                     self.reset_dock_ir_state();
                     return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
                 }
-                let dock_yaw = self.charger_yaw.unwrap_or(pose.yaw);
-                let yaw_err = normalize_angle(dock_yaw - pose.yaw);
-                // Stock 0x68b2b0 pull-forward retry when IR drops or dock backstop is overshot.
+                // Pull-forward retry when IR drops, stall occurs, or outer lobe is seen close-in.
                 if self.dock_retry_fwd_m > 0.0 {
                     let front_clear = !safety.obstacle_sectors_m[0].is_finite()
                         || safety.obstacle_sectors_m[0] > 0.25;
@@ -1098,12 +1207,20 @@ impl AutonomousNavigator {
                             self.dock_retry_fwd_m = 0.0;
                             self.dock_ir_aligned_once = false;
                             self.dock_ir_lost_s = 0.0;
+                            self.dock_outer_only_s = 0.0;
+                            self.dock_stall_timer_s = 0.0;
+                            self.dock_stall_anchor = None;
+                            self.dock_ir_state = DockIrState::SearchSignal;
                         }
                         return self.make_cmd(0.11, w, 0, self.last_cte_m, safety);
                     }
                     self.dock_retry_fwd_m = 0.0;
                     self.dock_ir_aligned_once = false;
                     self.dock_ir_lost_s = 0.0;
+                    self.dock_outer_only_s = 0.0;
+                    self.dock_stall_timer_s = 0.0;
+                    self.dock_stall_anchor = None;
+                    self.dock_ir_state = DockIrState::SearchSignal;
                     return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
                 }
                 if !self.dock_ir_aligned_once {
@@ -1113,56 +1230,192 @@ impl AutonomousNavigator {
                     }
                     self.dock_ir_aligned_once = true;
                 }
-                let dist_to_charger = self
-                    .charger_xy
-                    .map_or(f64::INFINITY, |ch| dist2(pos, ch));
-                let forward_proj = self.charger_xy.map_or(f64::INFINITY, |ch| {
-                    let (sy, cy) = dock_yaw.sin_cos();
-                    (pos[0] - ch[0]) * cy + (pos[1] - ch[1]) * sy
-                });
+
                 let ir = safety.ir_sensor_pair;
-                let (v, w) = match ir {
-                    [6, 6] | [2, 6] | [4, 2] | [8, 8] => {
-                        self.dock_ir_lost_s = 0.0;
-                        self.dock_search_timer_s = 0.0;
-                        (-0.10, 0.0)
+                if let Some((v, w_raw)) = stock_yukamini_caction_dock_ir(ir) {
+                    self.dock_ir_state = DockIrState::AlignInner;
+                    self.dock_ir_lost_s = 0.0;
+                    self.dock_outer_only_s = 0.0;
+                    self.dock_search_timer_s = 0.0;
+                    // Butting stall detection matching CActionDockIR 0x6b85bc.
+                    match self.dock_stall_anchor {
+                        Some(anchor) if dist2(pos, anchor) < 0.05 => {
+                            self.dock_stall_timer_s += dt;
+                        }
+                        _ => {
+                            self.dock_stall_anchor = Some(pos);
+                            self.dock_stall_timer_s = 0.0;
+                        }
                     }
-                    [4, 6] | [6, 2] if dist_to_charger <= 0.24 => {
-                        self.dock_ir_lost_s = 0.0;
-                        self.dock_search_timer_s = 0.0;
-                        (-0.10, 0.0)
+                    if self.dock_stall_timer_s >= 3.5 && forward_proj < 0.35 {
+                        if self.dock_retries < 3 {
+                            self.dock_retries = self.dock_retries.saturating_add(1);
+                            self.dock_retry_fwd_m = 0.45;
+                            self.dock_stall_timer_s = 0.0;
+                            self.dock_stall_anchor = None;
+                            return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+                        }
+                        self.finished = true;
+                        self.phase = NavPhase::Idle;
+                        self.reset_dock_ir_state();
+                        return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
                     }
-                    [0, 8] | [0, 12] | [0, 4] | [4, 0] | [12, 0] | [8, 0] => {
-                        self.dock_ir_lost_s = 0.0;
-                        self.dock_search_timer_s = 0.0;
-                        (-0.04, 0.18)
+                    let w_guarded = if yaw_err > 42.0_f64.to_radians() {
+                        w_raw.max(0.0)
+                    } else if yaw_err < -42.0_f64.to_radians() {
+                        w_raw.min(0.0)
+                    } else {
+                        w_raw
+                    };
+                    return self.make_cmd(v, w_guarded, 0, self.last_cte_m, safety);
+                }
+
+                // Active outer-beam recovery maneuvers (`DIR_rotate_to_middle` -> `backward` -> `realign`).
+                match self.dock_ir_state {
+                    DockIrState::RotateToMiddleL {
+                        mut cleared_beam,
+                        mut post_clear_rad,
+                    } => {
+                        if ir == [0, 0] || rel_yaw >= 20.0_f64.to_radians() {
+                            cleared_beam = true;
+                        }
+                        if cleared_beam {
+                            post_clear_rad += 0.35 * dt;
+                        }
+                        if post_clear_rad >= 35.0_f64.to_radians()
+                            || rel_yaw >= 42.0_f64.to_radians()
+                        {
+                            self.dock_ir_state = DockIrState::BackwardToMiddleL {
+                                remaining_m: 0.22,
+                            };
+                            return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+                        }
+                        self.dock_ir_state = DockIrState::RotateToMiddleL {
+                            cleared_beam,
+                            post_clear_rad,
+                        };
+                        return self.make_cmd(0.0, 0.35, 0, self.last_cte_m, safety);
                     }
-                    [4, 6] | [0, 6] | [12, 6] | [8, 6] | [4, 4] | [12, 4] | [8, 12] | [8, 4] => {
-                        self.dock_ir_lost_s = 0.0;
-                        self.dock_search_timer_s = 0.0;
-                        (-0.06, 0.15)
+                    DockIrState::BackwardToMiddleL { mut remaining_m } => {
+                        remaining_m -= 0.10 * dt;
+                        if remaining_m <= 0.0 {
+                            self.dock_ir_state = DockIrState::RealignToDock;
+                        } else {
+                            self.dock_ir_state = DockIrState::BackwardToMiddleL { remaining_m };
+                        }
+                        return self.make_cmd(-0.10, 0.0, 0, self.last_cte_m, safety);
                     }
-                    [6, 0] | [2, 0] | [0, 2] | [3, 0] | [1, 0] => {
-                        self.dock_ir_lost_s = 0.0;
-                        self.dock_search_timer_s = 0.0;
-                        (-0.04, -0.18)
+                    DockIrState::RotateToMiddleR {
+                        mut cleared_beam,
+                        mut post_clear_rad,
+                    } => {
+                        if ir == [0, 0] || rel_yaw <= -20.0_f64.to_radians() {
+                            cleared_beam = true;
+                        }
+                        if cleared_beam {
+                            post_clear_rad += 0.35 * dt;
+                        }
+                        if post_clear_rad >= 35.0_f64.to_radians()
+                            || rel_yaw <= -42.0_f64.to_radians()
+                        {
+                            self.dock_ir_state = DockIrState::BackwardToMiddleR {
+                                remaining_m: 0.22,
+                            };
+                            return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+                        }
+                        self.dock_ir_state = DockIrState::RotateToMiddleR {
+                            cleared_beam,
+                            post_clear_rad,
+                        };
+                        return self.make_cmd(0.0, -0.35, 0, self.last_cte_m, safety);
                     }
-                    [6, 4] | [6, 2] | [2, 2] | [3, 2] | [2, 3] | [1, 1] | [8, 2] | [10, 2]
-                    | [0, 10] => {
-                        self.dock_ir_lost_s = 0.0;
-                        self.dock_search_timer_s = 0.0;
-                        (-0.06, -0.15)
+                    DockIrState::BackwardToMiddleR { mut remaining_m } => {
+                        remaining_m -= 0.10 * dt;
+                        if remaining_m <= 0.0 {
+                            self.dock_ir_state = DockIrState::RealignToDock;
+                        } else {
+                            self.dock_ir_state = DockIrState::BackwardToMiddleR { remaining_m };
+                        }
+                        return self.make_cmd(-0.10, 0.0, 0, self.last_cte_m, safety);
                     }
-                    _ => {
-                        self.dock_ir_lost_s += dt;
-                        (-0.05, (0.9 * yaw_err).clamp(-0.12, 0.12))
+                    DockIrState::RealignToDock => {
+                        if yaw_err.abs() <= 3.0_f64.to_radians() {
+                            self.dock_ir_state = DockIrState::SearchSignal;
+                            return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+                        }
+                        let w = (1.5 * yaw_err).clamp(-0.32, 0.32);
+                        let w_min = if yaw_err >= 0.0 {
+                            w.max(0.14)
+                        } else {
+                            w.min(-0.14)
+                        };
+                        return self.make_cmd(0.0, w_min, 0, self.last_cte_m, safety);
                     }
-                };
-                if self.dock_ir_lost_s >= 1.5 || forward_proj <= -0.04 {
-                    if self.dock_retries < 2 {
+                    DockIrState::SearchSignal | DockIrState::AlignInner => {}
+                }
+
+                // Outer-beam (`0x8` North/left, `0x1` South/right) or signal loss (`[0, 0]`).
+                if ((ir[0] | ir[1]) & 0x8) != 0 {
+                    self.dock_outer_only_s += dt;
+                    self.dock_ir_lost_s = 0.0;
+                    if forward_proj >= 0.55 {
+                        self.dock_ir_state = DockIrState::RotateToMiddleL {
+                            cleared_beam: false,
+                            post_clear_rad: 0.0,
+                        };
+                        return self.make_cmd(0.0, 0.35, 0, self.last_cte_m, safety);
+                    }
+                    if self.dock_outer_only_s >= 0.50 {
+                        if self.dock_retries < 3 {
+                            self.dock_retries = self.dock_retries.saturating_add(1);
+                            self.dock_retry_fwd_m = (0.85 - forward_proj).clamp(0.45, 0.80);
+                            self.dock_outer_only_s = 0.0;
+                            self.dock_ir_lost_s = 0.0;
+                            self.dock_ir_state = DockIrState::SearchSignal;
+                            return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+                        }
+                        self.finished = true;
+                        self.phase = NavPhase::Idle;
+                        self.reset_dock_ir_state();
+                        return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
+                    }
+                    return self.make_cmd(-0.04, 0.22, 0, self.last_cte_m, safety);
+                }
+                if ((ir[0] | ir[1]) & 0x1) != 0 {
+                    self.dock_outer_only_s += dt;
+                    self.dock_ir_lost_s = 0.0;
+                    if forward_proj >= 0.55 {
+                        self.dock_ir_state = DockIrState::RotateToMiddleR {
+                            cleared_beam: false,
+                            post_clear_rad: 0.0,
+                        };
+                        return self.make_cmd(0.0, -0.35, 0, self.last_cte_m, safety);
+                    }
+                    if self.dock_outer_only_s >= 0.50 {
+                        if self.dock_retries < 3 {
+                            self.dock_retries = self.dock_retries.saturating_add(1);
+                            self.dock_retry_fwd_m = (0.85 - forward_proj).clamp(0.45, 0.80);
+                            self.dock_outer_only_s = 0.0;
+                            self.dock_ir_lost_s = 0.0;
+                            self.dock_ir_state = DockIrState::SearchSignal;
+                            return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+                        }
+                        self.finished = true;
+                        self.phase = NavPhase::Idle;
+                        self.reset_dock_ir_state();
+                        return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
+                    }
+                    return self.make_cmd(-0.04, -0.22, 0, self.last_cte_m, safety);
+                }
+
+                self.dock_ir_lost_s += dt;
+                if self.dock_ir_lost_s >= 1.5 || forward_proj <= -0.03 {
+                    if self.dock_retries < 3 {
                         self.dock_retries = self.dock_retries.saturating_add(1);
                         self.dock_retry_fwd_m = 0.45;
                         self.dock_ir_lost_s = 0.0;
+                        self.dock_outer_only_s = 0.0;
+                        self.dock_ir_state = DockIrState::SearchSignal;
                         return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
                     }
                     self.finished = true;
@@ -1170,14 +1423,8 @@ impl AutonomousNavigator {
                     self.reset_dock_ir_state();
                     return self.make_cmd(0.0, 0.0, 0, 0.0, safety);
                 }
-                let w_bounded = if yaw_err > 18.0_f64.to_radians() {
-                    w.max(0.08)
-                } else if yaw_err < -18.0_f64.to_radians() {
-                    w.min(-0.08)
-                } else {
-                    w
-                };
-                return self.make_cmd(v, w_bounded, 0, self.last_cte_m, safety);
+                let w = (0.9 * yaw_err).clamp(-0.14, 0.14);
+                return self.make_cmd(-0.05, w, 0, self.last_cte_m, safety);
             }
         }
 
@@ -1955,7 +2202,8 @@ mod tests {
                 ..SafetyInputs::default()
             },
         );
-        assert!(c2.angular_vel_radps > 0.0);
+        assert!((c2.linear_vel_mps - (-0.06)).abs() < 1e-6);
+        assert!((c2.angular_vel_radps - 4.0 * 0.078).abs() < 1e-6);
 
         let c3 = nav.step(
             0.05,
@@ -1965,7 +2213,7 @@ mod tests {
                 ..SafetyInputs::default()
             },
         );
-        assert!((c3.linear_vel_mps - (-0.10)).abs() < 1e-6);
+        assert!((c3.linear_vel_mps - (-0.06)).abs() < 1e-6);
         assert_eq!(c3.angular_vel_radps, 0.0);
 
         let c4 = nav.step(
@@ -2162,7 +2410,51 @@ mod tests {
     }
 
     #[test]
-    fn cmotion_dock_ir_handles_8_8_and_pulls_forward_on_ir_loss_without_overrun() {
+    fn cmotion_dock_ir_matches_stock_yukamini_table_and_outer_recovery() {
+        // Verify all 16 inner-beam cells and exact mirror anti-symmetry (swap sensors & 2<->4 bits).
+        let expected: [([u8; 2], i32); 16] = [
+            ([0, 2], 2),
+            ([0, 4], 6),
+            ([0, 6], 5),
+            ([2, 0], -6),
+            ([2, 2], -4),
+            ([2, 4], 0),
+            ([2, 6], 3),
+            ([4, 0], -2),
+            ([4, 2], 0),
+            ([4, 4], 4),
+            ([4, 6], 4),
+            ([6, 0], -5),
+            ([6, 2], -4),
+            ([6, 4], -3),
+            ([6, 6], 0),
+            ([8, 2], 2),
+        ];
+        for (ir, step) in expected {
+            let (v, w) = stock_yukamini_caction_dock_ir(ir).expect("inner beam");
+            assert!((v - (-0.06)).abs() < 1e-9, "ir {:?}", ir);
+            assert!(
+                (w - (step as f64) * 0.078).abs() < 1e-9,
+                "ir {:?} expected step {}",
+                ir,
+                step
+            );
+        }
+        let swap24 = |x: u8| ((x & 0x2) << 1) | ((x & 0x4) >> 1) | (x & !0x6);
+        for a in [0u8, 2, 4, 6] {
+            for b in [0u8, 2, 4, 6] {
+                if a == 0 && b == 0 {
+                    assert!(stock_yukamini_caction_dock_ir([a, b]).is_none());
+                    continue;
+                }
+                let (_, w1) = stock_yukamini_caction_dock_ir([a, b]).unwrap();
+                let (_, w2) = stock_yukamini_caction_dock_ir([swap24(b), swap24(a)]).unwrap();
+                assert!((w1 + w2).abs() < 1e-9, "asymmetry for [{a},{b}]");
+            }
+        }
+        assert!(stock_yukamini_caction_dock_ir([8, 8]).is_none());
+        assert!(stock_yukamini_caction_dock_ir([0, 1]).is_none());
+
         let charger = ChargerPose {
             x: 0.0,
             y: 0.0,
@@ -2171,43 +2463,99 @@ mod tests {
         };
         let mut nav = AutonomousNavigator::default();
         nav.start_return_to_dock(
+            Pose3D::from_xyz_rpy(1.1, 0.0, 0.0, 0.0, 0.0, 0.0),
+            &charger,
+            &[],
+        );
+
+        // Outer [8, 8] at x=0.90 triggers RotateToMiddleL -> BackwardToMiddleL -> RealignToDock.
+        let p_far = Pose3D::from_xyz_rpy(0.90, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let c_rot = nav.step(
+            0.05,
+            p_far,
+            SafetyInputs {
+                ir_sensor_pair: [8, 8],
+                obstacle_sectors_m: [2.0, 0.5, 0.5, 0.5],
+                ..SafetyInputs::default()
+            },
+        );
+        assert_eq!(c_rot.linear_vel_mps, 0.0);
+        assert!((c_rot.angular_vel_radps - 0.35).abs() < 1e-6);
+
+        let mut saw_back = false;
+        let mut saw_realign = false;
+        let mut yaw = 0.0_f64;
+        for _ in 0..160 {
+            let p = Pose3D::from_xyz_rpy(0.90, 0.0, 0.0, 0.0, 0.0, yaw);
+            let c = nav.step(
+                0.05,
+                p,
+                SafetyInputs {
+                    ir_sensor_pair: if yaw < 0.2 { [8, 8] } else { [0, 0] },
+                    obstacle_sectors_m: [2.0, 0.5, 0.5, 0.5],
+                    ..SafetyInputs::default()
+                },
+            );
+            yaw += c.angular_vel_radps * 0.05;
+            if c.linear_vel_mps < -0.09 {
+                saw_back = true;
+            }
+            if saw_back && c.angular_vel_radps < -0.2 {
+                saw_realign = true;
+                break;
+            }
+        }
+        assert!(saw_back, "expected BackwardToMiddleL reverse step");
+        assert!(saw_realign, "expected RealignToDock CW return");
+
+        // Close-in outer [8, 8] at x=0.20 triggers pull-forward retry instead of twisting blind.
+        let mut nav2 = AutonomousNavigator::default();
+        nav2.start_return_to_dock(
             Pose3D::from_xyz_rpy(0.8, 0.0, 0.0, 0.0, 0.0, 0.0),
             &charger,
             &[],
         );
-        let p_aligned = Pose3D::from_xyz_rpy(0.20, 0.0, 0.0, 0.0, 0.0, 0.0);
-        // Symmetric [8, 8] drives straight back without twisting.
-        let c_88 = nav.step(
-            0.05,
-            p_aligned,
-            SafetyInputs {
-                ir_sensor_pair: [8, 8],
-                obstacle_sectors_m: [2.0, 0.2, 0.2, 0.2],
-                ..SafetyInputs::default()
-            },
-        );
-        assert!((c_88.linear_vel_mps - (-0.10)).abs() < 1e-6);
-        assert_eq!(c_88.angular_vel_radps, 0.0);
-
-        // Yaw bound prevents twisting past -18 deg inside the dock pocket.
-        let p_twisted = Pose3D::from_xyz_rpy(0.20, 0.0, 0.0, 0.0, 0.0, -25.0_f64.to_radians());
-        let c_bound = nav.step(
-            0.05,
-            p_twisted,
-            SafetyInputs {
-                ir_sensor_pair: [8, 2],
-                obstacle_sectors_m: [2.0, 0.2, 0.2, 0.2],
-                ..SafetyInputs::default()
-            },
-        );
-        assert!(c_bound.angular_vel_radps >= 0.08);
+        let p_close = Pose3D::from_xyz_rpy(0.20, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut saw_retry_outer = false;
+        for _ in 0..20 {
+            let c = nav2.step(
+                0.05,
+                p_close,
+                SafetyInputs {
+                    ir_sensor_pair: [8, 8],
+                    obstacle_sectors_m: [2.0, 0.2, 0.2, 0.2],
+                    ..SafetyInputs::default()
+                },
+            );
+            if c.linear_vel_mps > 0.05 {
+                saw_retry_outer = true;
+                assert_eq!(c.blade_rpm_cmd, 0);
+                break;
+            }
+        }
+        assert!(saw_retry_outer, "expected pull-forward retry on close outer [8, 8]");
 
         // Prolonged IR loss (> 1.5 s) triggers stock pull-forward retry instead of blind reversing.
+        let mut nav3 = AutonomousNavigator::default();
+        nav3.start_return_to_dock(
+            Pose3D::from_xyz_rpy(0.8, 0.0, 0.0, 0.0, 0.0, 0.0),
+            &charger,
+            &[],
+        );
+        nav3.step(
+            0.05,
+            p_close,
+            SafetyInputs {
+                ir_sensor_pair: [4, 2],
+                obstacle_sectors_m: [2.0, 0.2, 0.2, 0.2],
+                ..SafetyInputs::default()
+            },
+        );
         let mut saw_retry_fwd = false;
         for _ in 0..40 {
-            let c = nav.step(
+            let c = nav3.step(
                 0.05,
-                p_aligned,
+                p_close,
                 SafetyInputs {
                     ir_sensor_pair: [0, 0],
                     obstacle_sectors_m: [2.0, 0.2, 0.2, 0.2],
