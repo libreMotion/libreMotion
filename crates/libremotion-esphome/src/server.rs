@@ -138,7 +138,7 @@ async fn handle_client(
                     MSG_HELLO_REQUEST => {
                         let mut w = ProtoWriter::new();
                         w.uint32(1, 1); // api_version_major
-                        w.uint32(2, 10); // api_version_minor
+                        w.uint32(2, 14); // api_version_minor
                         w.string(3, &config.version);
                         w.string(4, &config.node_name);
                         write_frame(&mut writer, MSG_HELLO_RESPONSE, &w.into_bytes())
@@ -378,7 +378,11 @@ async fn handle_client(
                                 guard.get_state()
                             };
                             if subscribed {
-                                for (msg_type, payload) in EntityCatalog::state_frames(&st) {
+                                for (msg_type, payload) in EntityCatalog::state_frames_with_hooks(
+                                    &st,
+                                    config.compat_hook.as_deref(),
+                                    config.ai_hook.as_deref(),
+                                ) {
                                     write_frame(&mut writer, msg_type, &payload)
                                         .await
                                         .map_err(|e| e.to_string())?;
@@ -389,16 +393,18 @@ async fn handle_client(
                     MSG_EXECUTE_SERVICE_REQUEST => {
                         let req = decode_execute_service_req(&frame.payload);
                         let (ok, err_msg, resp_val) = execute_user_service(&req, &backend).await;
-                        if req.return_response {
+                        if req.return_response || req.call_id != 0 {
                             let mut w = ProtoWriter::new();
                             w.uint32(1, req.call_id);
                             w.bool_field(2, ok);
                             if !err_msg.is_empty() {
                                 w.string(3, &err_msg);
                             }
-                            if let Some(val) = resp_val {
-                                if let Ok(bytes) = serde_json::to_vec(&val) {
-                                    w.bytes(4, &bytes);
+                            if req.return_response {
+                                if let Some(val) = resp_val {
+                                    if let Ok(bytes) = serde_json::to_vec(&val) {
+                                        w.bytes(4, &bytes);
+                                    }
                                 }
                             }
                             write_frame(&mut writer, MSG_EXECUTE_SERVICE_RESPONSE, &w.into_bytes())

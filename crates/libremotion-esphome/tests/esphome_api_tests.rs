@@ -258,6 +258,40 @@ async fn esphome_native_api_end_to_end() {
     }
     assert!(mow_ok);
 
+    // 7d. ExecuteServiceRequest(mow_zone) with call_id != 0 and return_response = false
+    // (matches aioesphomeapi 46.x behavior for OPTIONAL services when return_response=False)
+    let mut arg2 = ProtoWriter::new();
+    arg2.raw_varint((5 << 3) | 0);
+    arg2.raw_varint(1);
+    let mut mw2 = ProtoWriter::new();
+    mw2.fixed32(1, entity_key(SVC_MOW_ZONE));
+    mw2.bytes(2, &arg2.into_bytes());
+    mw2.uint32(3, 44);
+    write_frame(&mut client, MSG_EXECUTE_SERVICE_REQUEST, &mw2.into_bytes())
+        .await
+        .unwrap();
+    let mow_resp2 = loop {
+        let f = read_frame(&mut client).await.unwrap().unwrap();
+        if f.msg_type == MSG_EXECUTE_SERVICE_RESPONSE {
+            break f;
+        }
+    };
+    let mut mr2 = ProtoReader::new(&mow_resp2.payload);
+    let mut cid2 = 0u32;
+    let mut ok2 = false;
+    let mut has_data2 = false;
+    while let Some((field, val)) = mr2.next_field().unwrap() {
+        match (field, val) {
+            (1, FieldValue::Varint(v)) => cid2 = v as u32,
+            (2, FieldValue::Varint(v)) => ok2 = v != 0,
+            (4, FieldValue::Bytes(_)) => has_data2 = true,
+            _ => {}
+        }
+    }
+    assert_eq!(cid2, 44);
+    assert!(ok2);
+    assert!(!has_data2);
+
     // 8. ButtonCommandRequest(start_mowing) -> transitions state to mowing
     let mut bw = ProtoWriter::new();
     bw.fixed32(1, entity_key(OID_BTN_START));

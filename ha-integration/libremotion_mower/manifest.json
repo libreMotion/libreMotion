@@ -1,0 +1,11 @@
+{
+  "domain": "libremotion_mower",
+  "name": "LibreMotion Mähroboter",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["esphome"],
+  "documentation": "https://github.com/fbettag/libremotion",
+  "iot_class": "local_push",
+  "requirements": [],
+  "version": "1.0.0"
+}
