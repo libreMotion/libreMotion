@@ -22,14 +22,14 @@ use libremotion_map::GardenMap;
 use libremotiond::{run_ai_triage_worker, run_http_server, AiConfig, AiController, HttpConfig};
 use std::env;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 struct CliArgs {
-    data_dir: PathBuf,
+    data_dir: Option<PathBuf>,
     map_dir: Option<PathBuf>,
     nav_dir: Option<PathBuf>,
     bind: SocketAddr,
@@ -330,7 +330,7 @@ fn handle_wifi_config_subcommand(args: Vec<String>) -> Result<(), String> {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut data_dir = PathBuf::from(".");
+    let mut data_dir = None;
     let mut map_dir = None;
     let mut nav_dir = None;
     let mut bind: SocketAddr = "0.0.0.0:8080".parse().unwrap();
@@ -361,7 +361,7 @@ fn parse_args() -> Result<CliArgs, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => {
-                data_dir = PathBuf::from(args.next().ok_or("missing value for --data-dir")?);
+                data_dir = Some(PathBuf::from(args.next().ok_or("missing value for --data-dir")?));
             }
             "--map-dir" => {
                 map_dir = Some(PathBuf::from(
@@ -593,21 +593,23 @@ async fn main() {
         }
     };
 
+    let base_dir = args.data_dir.as_deref().unwrap_or_else(|| Path::new("."));
     let map_dir = args
         .map_dir
-        .unwrap_or_else(|| args.data_dir.join("usr/colmap_data/host/map"));
+        .unwrap_or_else(|| base_dir.join("usr/colmap_data/host/map"));
     let nav_dir = args
         .nav_dir
-        .unwrap_or_else(|| args.data_dir.join("usr/config/nav"));
+        .unwrap_or_else(|| base_dir.join("usr/config/nav"));
+    let data_dir = args.data_dir.unwrap_or_else(|| nav_dir.clone());
 
-    let garden = match GardenMap::load_with_dirs(&args.data_dir, &map_dir, &nav_dir) {
+    let garden = match GardenMap::load_with_dirs(&data_dir, &map_dir, &nav_dir) {
         Ok(g) => g,
         Err(e) => {
             eprintln!(
                 "warning: failed to load garden data ({}); starting with empty map",
                 e
             );
-            GardenMap::empty_with_dirs(&args.data_dir, &map_dir, &nav_dir)
+            GardenMap::empty_with_dirs(&data_dir, &map_dir, &nav_dir)
         }
     };
 

@@ -640,8 +640,11 @@ async fn handle_connection(
                         })
                     };
                     if apply {
-                        guard.garden_mut().zones = opt.zones;
-                        guard.garden().save_zones().map_err(|e| e.to_string())?;
+                        let prev = std::mem::replace(&mut guard.garden_mut().zones, opt.zones);
+                        if let Err(e) = guard.garden().save_zones() {
+                            guard.garden_mut().zones = prev;
+                            return Err(e.to_string());
+                        }
                         guard.on_garden_mutated();
                     }
                     Ok(json!({
@@ -881,9 +884,13 @@ async fn handle_connection(
             parsed.ensure_visual_hashes();
             let res = {
                 let mut guard = backend.lock().await;
-                guard.garden_mut().zones = parsed;
+                let prev = std::mem::replace(&mut guard.garden_mut().zones, parsed);
                 let r = guard.garden().save_zones();
-                guard.on_garden_mutated();
+                if r.is_ok() {
+                    guard.on_garden_mutated();
+                } else {
+                    guard.garden_mut().zones = prev;
+                }
                 r
             };
             match res {
@@ -901,9 +908,13 @@ async fn handle_connection(
             parsed.ensure_visual_hashes();
             let res = {
                 let mut guard = backend.lock().await;
-                guard.garden_mut().inner_boundary = parsed;
+                let prev = std::mem::replace(&mut guard.garden_mut().inner_boundary, parsed);
                 let r = guard.garden().save_inner_boundary();
-                guard.on_garden_mutated();
+                if r.is_ok() {
+                    guard.on_garden_mutated();
+                } else {
+                    guard.garden_mut().inner_boundary = prev;
+                }
                 r
             };
             match res {
@@ -921,9 +932,13 @@ async fn handle_connection(
             parsed.ensure_visual_hashes();
             let res = {
                 let mut guard = backend.lock().await;
-                guard.garden_mut().manual_no_go_zones = parsed;
+                let prev = std::mem::replace(&mut guard.garden_mut().manual_no_go_zones, parsed);
                 let r = guard.garden().save_no_go_zones();
-                guard.on_garden_mutated();
+                if r.is_ok() {
+                    guard.on_garden_mutated();
+                } else {
+                    guard.garden_mut().manual_no_go_zones = prev;
+                }
                 r
             };
             match res {
@@ -941,9 +956,13 @@ async fn handle_connection(
             parsed.ensure_visual_hashes();
             let res = {
                 let mut guard = backend.lock().await;
-                guard.garden_mut().manual_virtual_walls = parsed;
+                let prev = std::mem::replace(&mut guard.garden_mut().manual_virtual_walls, parsed);
                 let r = guard.garden().save_virtual_walls();
-                guard.on_garden_mutated();
+                if r.is_ok() {
+                    guard.on_garden_mutated();
+                } else {
+                    guard.garden_mut().manual_virtual_walls = prev;
+                }
                 r
             };
             match res {
@@ -960,9 +979,13 @@ async fn handle_connection(
             };
             let res = {
                 let mut guard = backend.lock().await;
-                guard.garden_mut().connect_road = parsed;
+                let prev = std::mem::replace(&mut guard.garden_mut().connect_road, parsed);
                 let r = guard.garden().save_connect_road();
-                guard.on_garden_mutated();
+                if r.is_ok() {
+                    guard.on_garden_mutated();
+                } else {
+                    guard.garden_mut().connect_road = prev;
+                }
                 r
             };
             match res {

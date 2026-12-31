@@ -863,6 +863,12 @@ in
       description = "Optionally mount vendor hbre_a/b read-only at /usr/hobot (disabled for pure-source libreMotion).";
     };
 
+    dataDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/userdata/libremotion";
+      description = "Persistent writable state directory for libreMotion map backups and GPS anchor metadata.";
+    };
+
     mapDir = lib.mkOption {
       type = lib.types.str;
       default = "/usr/colmap_data/host/map";
@@ -1440,7 +1446,9 @@ in
         "usr-config.mount"
         "usr-colmap_data.mount"
       ]
-      ++ lib.optional (cfg.mammotionCompat.enable || cfg.ai.enable) "userdata.mount"
+      ++ lib.optional (
+        cfg.mammotionCompat.enable || cfg.ai.enable || lib.hasPrefix "/userdata" cfg.dataDir
+      ) "userdata.mount"
       ++ lib.optional cfg.ai.enable "sops-install-secrets.service";
       wants = [ "yuka-bsp-init.service" ];
       unitConfig = {
@@ -1449,7 +1457,9 @@ in
           "/usr/colmap_data"
           "/usr/factory"
         ]
-        ++ lib.optional (cfg.mammotionCompat.enable || cfg.ai.enable) "/userdata";
+        ++ lib.optional (
+          cfg.mammotionCompat.enable || cfg.ai.enable || lib.hasPrefix "/userdata" cfg.dataDir
+        ) "/userdata";
       };
       environment.LIBREMOTION_ALLOW_SYSTEM_REBOOT = "1";
       serviceConfig = {
@@ -1457,6 +1467,8 @@ in
         ExecStart = lib.concatStringsSep " " (
           [
             (lib.getExe cfg.package)
+            "--data-dir"
+            cfg.dataDir
             "--map-dir"
             cfg.mapDir
             "--nav-dir"

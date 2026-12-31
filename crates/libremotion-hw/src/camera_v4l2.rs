@@ -973,7 +973,7 @@ pub fn capture_single_cam0_gray(cam_dev: &Path, i2c_bus: &Path) -> io::Result<(u
                 format!("{} absent", cam_dev.display()),
             ));
         }
-        let mut try_capture = |init_i2c: bool| -> io::Result<(u32, u32, Vec<u8>)> {
+        let try_capture = |init_i2c: bool| -> io::Result<(u32, u32, Vec<u8>)> {
             if init_i2c && i2c_bus.exists() {
                 let sensor = Sc132GsSensorInit::new(i2c_bus, SC132GS_I2C_ADDR_LEFT);
                 let _ = sensor.init_linear_master();
