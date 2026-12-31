@@ -65,7 +65,16 @@ pub trait HardwareBackend: Send {
             cam_calib: None,
             cam0_device: None,
             nav_phase: self.get_state().nav_phase,
+            cached_gray: None,
         }
+    }
+
+    fn latest_camera_png(&self) -> Option<(Vec<u8>, String)> {
+        None
+    }
+
+    fn trigger_ai_triage_requested(&mut self) -> bool {
+        false
     }
 
     fn apply_triage_directive(&mut self, _directive: &TriageDirective) -> Result<String, HardwareError> {

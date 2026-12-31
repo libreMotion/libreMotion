@@ -280,6 +280,7 @@ impl HardwareBackend for SimulationBackend {
         } else {
             99.9
         };
+        let (gps_lat, gps_lon) = self.garden.wgs84_for_local(self.pose.x, self.pose.y);
 
         MowerState {
             mode: self.mode,
@@ -317,6 +318,10 @@ impl HardwareBackend for SimulationBackend {
             ai_triage_enabled: self.ai_triage_enabled,
             ai_last_verdict: self.ai_last_verdict.clone(),
             ai_events_count: self.ai_events_count,
+            gps_lat,
+            gps_lon,
+            gps_anchor_heading_deg: self.garden.gps_anchor.heading_deg,
+            wifi_rssi_dbm: -55,
         }
     }
 
@@ -834,6 +839,7 @@ impl HardwareBackend for SimulationBackend {
             cam_calib: None,
             cam0_device: None,
             nav_phase: format!("{:?}", self.last_nav_phase),
+            cached_gray: None,
         }
     }
 

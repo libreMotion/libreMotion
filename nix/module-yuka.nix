@@ -164,6 +164,12 @@ let
     load_mod 8733bu
     load_mod hobot_vio_common
     load_mod hobot_lpwm
+    load_mod vs_ops_nat
+    load_mod vs_cam_ctrl
+    load_mod vs_isc
+    load_mod vs_sif_nat
+    load_mod vs_isp_nat
+    load_mod vs_vse_nat
     load_mod hobot_vin_vnode
     load_mod hobot_vin_vcon
     load_mod hobot_mipiphy
@@ -172,12 +178,6 @@ let
     load_mod hobot_sensor
     load_mod hobot_isi_sensor
     load_mod hobot_gdc
-    load_mod vs_ops_nat
-    load_mod vs_cam_ctrl
-    load_mod vs_isc
-    load_mod vs_sif_v4l
-    load_mod vs_isp_v4l
-    load_mod vs_vse_v4l
     load_mod agilex_efd
     load_mod agilex_icm42688
 

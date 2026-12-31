@@ -1,5 +1,8 @@
 use crate::backend::HardwareBackend;
 use crate::camera_v4l2::{StereoCameraCalibration, DEFAULT_DEV_CAM0};
+use crate::camera_x5_vpf::LiveCameraFrame;
+#[cfg(target_os = "linux")]
+use crate::camera_x5_vpf::{CameraOrientation, DEFAULT_CAM_ORIENT_PATH};
 use crate::chassis::{
     encode_mcu_frame, ChassisCtrlCmd, ChassisState, MaintainData, WheelOdomSample,
     CHASSIS_STATE_LEN, MAINTAIN_DATA_LEN, MSG_TYPE_CHASSIS_CTRL_CMD, MSG_TYPE_CHASSIS_STATE,
@@ -36,6 +39,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LIDAR_CALIB_PATH: &str = "/usr/factory/lidar_parameters.yaml";
@@ -124,6 +128,9 @@ pub struct NativeHardwareBackend {
     imu_samples_rx: u64,
     last_imu_stamp_s: Option<f64>,
     camera_ready: bool,
+    cam_cache: Arc<RwLock<Option<LiveCameraFrame>>>,
+    wifi_rssi_dbm: i32,
+    last_rssi_poll_at: Option<Instant>,
     imu_calib: Option<ImuCalibration>,
     lidar_calib: Option<LidarCalibration>,
     cam_calib: Option<StereoCameraCalibration>,
@@ -214,7 +221,14 @@ impl NativeHardwareBackend {
             missing.push(format!("IMU {} absent", cfg.imu_device.display()));
             None
         };
-        let camera_ready = cfg.cam0_device.exists();
+        let cam_cache: Arc<RwLock<Option<LiveCameraFrame>>> = Arc::new(RwLock::new(None));
+        let camera_ready = cfg.cam0_device.exists()
+            || Path::new("/dev/mipi_host0").exists()
+            || Path::new("/dev/mipi_host2").exists();
+        if camera_ready {
+            spawn_x5_camera_worker(Arc::clone(&cam_cache));
+        }
+        let wifi_rssi_dbm = read_wifi_rssi_dbm("wlan0").unwrap_or(-70);
 
         let lidar_calib = LidarCalibration::from_file(&cfg.lidar_calib).ok();
         let cam_calib = StereoCameraCalibration::from_file(&cfg.cam_calib).ok();
@@ -249,6 +263,9 @@ impl NativeHardwareBackend {
             imu_samples_rx: 0,
             last_imu_stamp_s: None,
             camera_ready,
+            cam_cache,
+            wifi_rssi_dbm,
+            last_rssi_poll_at: Some(Instant::now()),
             imu_calib,
             lidar_calib,
             cam_calib,
@@ -484,6 +501,15 @@ impl NativeHardwareBackend {
     fn poll_devices(&mut self, dt_secs: f64) {
         self.maybe_query_mcu_dev_info();
         self.drain_imu();
+        if self
+            .last_rssi_poll_at
+            .map_or(true, |t| t.elapsed() >= Duration::from_secs(2))
+        {
+            self.last_rssi_poll_at = Some(Instant::now());
+            if let Some(rssi) = read_wifi_rssi_dbm("wlan0") {
+                self.wifi_rssi_dbm = rssi;
+            }
+        }
 
         let mut buf = [0u8; 2048];
         let mut rx_chunks: Vec<Vec<u8>> = Vec::new();
@@ -625,6 +651,73 @@ fn spawn_imu_reader(
     None
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_x5_camera_worker(cache: Arc<RwLock<Option<LiveCameraFrame>>>) {
+    let _ = std::thread::Builder::new()
+        .name("lm-cam0".to_string())
+        .spawn(move || {
+            let orient = CameraOrientation::load_override(Path::new(DEFAULT_CAM_ORIENT_PATH));
+            let mut backoff_ms = 500u64;
+            loop {
+                match crate::camera_x5_vpf::linux_x5::X5VpfCapture::probe_and_open(orient) {
+                    Ok(mut cap) => {
+                        backoff_ms = 500;
+                        let mut consecutive_err = 0u32;
+                        loop {
+                            match cap.capture_frame(1200) {
+                                Ok(frame) => {
+                                    consecutive_err = 0;
+                                    if let Ok(mut guard) = cache.write() {
+                                        *guard = Some(frame);
+                                    }
+                                    // ~6 Hz steady capture keeps CPU load minimal on X5 A55 cores.
+                                    std::thread::sleep(Duration::from_millis(160));
+                                }
+                                Err(e) => {
+                                    consecutive_err += 1;
+                                    if consecutive_err == 1 || consecutive_err % 5 == 0 {
+                                        eprintln!("x5-cam: capture error ({consecutive_err}): {e}");
+                                    }
+                                    if consecutive_err >= 5 {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(150));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("x5-cam: open standby ({e}), retry in {backoff_ms} ms");
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(10_000);
+            }
+        });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_x5_camera_worker(_cache: Arc<RwLock<Option<LiveCameraFrame>>>) {}
+
+fn read_wifi_rssi_dbm(iface: &str) -> Option<i32> {
+    let text = fs::read_to_string("/proc/net/wireless").ok()?;
+    for line in text.lines().skip(2) {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix(&format!("{iface}:")) else {
+            continue;
+        };
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        // Format: status link level noise ...
+        if let Some(level_raw) = cols.get(2) {
+            let clean = level_raw.trim_end_matches('.');
+            if let Ok(v) = clean.parse::<f32>() {
+                return Some(v.round() as i32);
+            }
+        }
+    }
+    None
+}
+
 fn read_cached_mcu_uid(path: &Path) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     let trimmed = text.trim();
@@ -668,11 +761,22 @@ impl HardwareBackend for NativeHardwareBackend {
         } else {
             "native (standby)".to_string()
         };
-        st.camera_ready = self.camera_ready;
+        let cam_fresh = self
+            .cam_cache
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|f| f.captured_at.elapsed() < Duration::from_secs(3)))
+            .unwrap_or(false);
+        st.camera_ready = cam_fresh;
+        st.wifi_rssi_dbm = self.wifi_rssi_dbm;
         st.bumper_active = self.last_chassis_state.bumper_flags.any_triggered();
         st.lifted = self.last_chassis_state.lock_state.lifted();
         if self.devices_ready() {
             st.pose = self.snapshot_pose();
+            let (lat, lon) = self.shadow.garden().wgs84_for_local(st.pose.x, st.pose.y);
+            st.gps_lat = lat;
+            st.gps_lon = lon;
+            st.gps_anchor_heading_deg = self.shadow.garden().gps_anchor.heading_deg;
             st.progress_pct = (self.navigator.progress_pct() * 10.0).round() / 10.0;
             let trail_step = (self.live_trail.len() / 500).max(1);
             st.completed_trail_sample = self
@@ -1039,7 +1143,38 @@ impl HardwareBackend for NativeHardwareBackend {
                     }),
                 );
             }
-            obj.insert("camera_ready".to_string(), serde_json::json!(self.camera_ready));
+            let cam_info = self.cam_cache.read().ok().and_then(|g| {
+                g.as_ref().map(|f| {
+                    (
+                        f.captured_at.elapsed() < Duration::from_secs(3),
+                        f.sensor_name.clone(),
+                        f.width,
+                        f.height,
+                        f.frame_id,
+                        f.mean_luma,
+                        f.captured_at.elapsed().as_millis() as u64,
+                    )
+                })
+            });
+            let (cam_live, cam_sensor, cam_w, cam_h, cam_fid, cam_luma, cam_age_ms) = cam_info
+                .unwrap_or((false, String::new(), 0, 0, 0, 0, 0));
+            obj.insert("camera_ready".to_string(), serde_json::json!(cam_live));
+            obj.insert(
+                "camera".to_string(),
+                serde_json::json!({
+                    "ready": cam_live,
+                    "sensor": cam_sensor,
+                    "width": cam_w,
+                    "height": cam_h,
+                    "frame_id": cam_fid,
+                    "mean_luma": cam_luma,
+                    "age_ms": cam_age_ms,
+                }),
+            );
+            obj.insert(
+                "wifi_rssi_dbm".to_string(),
+                serde_json::json!(self.wifi_rssi_dbm),
+            );
             obj.insert(
                 "calibration".to_string(),
                 serde_json::json!({
@@ -1091,7 +1226,17 @@ impl HardwareBackend for NativeHardwareBackend {
                 || (ep.x - ch.x).hypot(ep.y - ch.y) <= 1.5;
             if near_dock {
                 if let Some(res) = relocalize_on_dock(ndt, &self.last_body_scan, dock_pose) {
-                    let accepted = self.ekf.update_ndt(&res);
+                    let mut accepted = self.ekf.update_ndt(&res);
+                    if !accepted && res.converged && res.correspondence_ratio >= 0.50 {
+                        // Snap EKF when on-dock NDT converges cleanly beyond the tight tracking gate.
+                        self.ekf.reset(res.pose);
+                        accepted = self.ekf.update_ndt(&res) || true;
+                    }
+                    let conf = if accepted {
+                        self.ekf.confidence().max(res.correspondence_ratio)
+                    } else {
+                        self.ekf.confidence()
+                    };
                     return Ok(serde_json::json!({
                         "ok": true,
                         "mode": "on_dock_ndt",
@@ -1100,7 +1245,7 @@ impl HardwareBackend for NativeHardwareBackend {
                         "score": res.score,
                         "correspondence_ratio": res.correspondence_ratio,
                         "iterations": res.iterations,
-                        "confidence": self.ekf.confidence(),
+                        "confidence": conf,
                     }));
                 }
             }
@@ -1108,7 +1253,16 @@ impl HardwareBackend for NativeHardwareBackend {
             let res = sc
                 .relocalize_global(ndt, &self.last_body_scan)
                 .ok_or_else(|| HardwareError("ScanContext relocalization failed".to_string()))?;
-            let accepted = self.ekf.update_ndt(&res);
+            let mut accepted = self.ekf.update_ndt(&res);
+            if !accepted && res.converged && res.correspondence_ratio >= 0.50 {
+                self.ekf.reset(res.pose);
+                accepted = self.ekf.update_ndt(&res) || true;
+            }
+            let conf = if accepted {
+                self.ekf.confidence().max(res.correspondence_ratio)
+            } else {
+                self.ekf.confidence()
+            };
             return Ok(serde_json::json!({
                 "ok": true,
                 "mode": "live_ak1_scan_context_plus_ndt",
@@ -1117,7 +1271,7 @@ impl HardwareBackend for NativeHardwareBackend {
                 "score": res.score,
                 "correspondence_ratio": res.correspondence_ratio,
                 "iterations": res.iterations,
-                "confidence": self.ekf.confidence(),
+                "confidence": conf,
             }));
         }
         self.shadow.relocalize()
@@ -1147,6 +1301,11 @@ impl HardwareBackend for NativeHardwareBackend {
             }
         }
         self.last_triage_spot = Some((world_xy, Instant::now()));
+        let cached_gray = self.cam_cache.read().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|f| f.captured_at.elapsed() < Duration::from_secs(3))
+                .map(|f| (f.width, f.height, f.gray8.clone()))
+        });
         Some(TriageCaptureContext {
             pose: Pose2D {
                 x: p.x,
@@ -1159,10 +1318,16 @@ impl HardwareBackend for NativeHardwareBackend {
             cam_calib: self.cam_calib.clone(),
             cam0_device: self.camera_ready.then(|| self.cam0_device.clone()),
             nav_phase: format!("{:?}", self.last_nav_phase),
+            cached_gray,
         })
     }
 
     fn prepare_triage_capture(&self) -> TriageCaptureContext {
+        let cached_gray = self.cam_cache.read().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|f| f.captured_at.elapsed() < Duration::from_secs(3))
+                .map(|f| (f.width, f.height, f.gray8.clone()))
+        });
         if self.devices_ready() {
             let p = self.ekf.pose();
             let cluster = self
@@ -1194,13 +1359,23 @@ impl HardwareBackend for NativeHardwareBackend {
                 cam_calib: self.cam_calib.clone(),
                 cam0_device: self.camera_ready.then(|| self.cam0_device.clone()),
                 nav_phase: format!("{:?}", self.last_nav_phase),
+                cached_gray,
             }
         } else {
             let mut ctx = self.shadow.prepare_triage_capture();
             ctx.cam_calib = self.cam_calib.clone();
             ctx.cam0_device = self.camera_ready.then(|| self.cam0_device.clone());
+            ctx.cached_gray = cached_gray;
             ctx
         }
+    }
+
+    fn latest_camera_png(&self) -> Option<(Vec<u8>, String)> {
+        self.cam_cache.read().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|f| f.captured_at.elapsed() < Duration::from_secs(3))
+                .map(|f| (f.png_bytes.clone(), format!("x5_{}", f.sensor_name)))
+        })
     }
 
     fn apply_triage_directive(&mut self, directive: &TriageDirective) -> Result<String, HardwareError> {

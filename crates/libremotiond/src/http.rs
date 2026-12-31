@@ -704,18 +704,39 @@ async fn handle_connection(
             )
             .await
         }
+        ("GET", "/api/cam0.png") => {
+            let (bytes, source) = {
+                let guard = backend.lock().await;
+                if let Some((png, src)) = guard.latest_camera_png() {
+                    (png, src)
+                } else {
+                    let ctx = guard.prepare_triage_capture();
+                    libremotion_hw::render_triage_snapshot_png(
+                        &ctx,
+                        ctx.cached_gray
+                            .as_ref()
+                            .map(|(w, h, g)| (*w, *h, g.as_slice())),
+                    )
+                }
+            };
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "image/png",
+                &bytes,
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("X-Snapshot-Source", source.as_str()),
+                ],
+            )
+            .await
+        }
         ("GET", "/api/snapshot.png") => {
             let ctx = backend.lock().await.prepare_triage_capture();
-            let live_gray = ctx.cam0_device.as_ref().and_then(|dev| {
-                libremotion_hw::capture_single_cam0_gray(
-                    dev,
-                    std::path::Path::new(libremotion_hw::SC132GS_I2C_BUS),
-                )
-                .ok()
-            });
             let (bytes, source) = libremotion_hw::render_triage_snapshot_png(
                 &ctx,
-                live_gray
+                ctx.cached_gray
                     .as_ref()
                     .map(|(w, h, g)| (*w, *h, g.as_slice())),
             );

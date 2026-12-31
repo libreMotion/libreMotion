@@ -148,6 +148,7 @@ struct AiInner {
     last_error: String,
     events: Vec<AiTriageEvent>,
     pending_automap: Option<CachedAutoMapProposal>,
+    manual_triage_requested: bool,
 }
 
 pub struct OpenAiVisionClient {
@@ -365,6 +366,7 @@ impl AiController {
                 last_error: String::new(),
                 events,
                 pending_automap: None,
+                manual_triage_requested: false,
             }),
         }
     }
@@ -496,9 +498,10 @@ impl AiController {
             return Err("AI integration is disabled".to_string());
         }
 
-        // Capture V4L2 frame outside the backend mutex on a blocking worker thread.
-        let cam_dev = ctx.cam0_device.clone();
-        let live_gray = if let Some(dev) = cam_dev {
+        // Prefer the cached frame from the persistent X5 camera worker; only open directly if absent.
+        let live_gray = if let Some(cached) = ctx.cached_gray.clone() {
+            Some(cached)
+        } else if let Some(dev) = ctx.cam0_device.clone() {
             tokio::task::spawn_blocking(move || {
                 capture_single_cam0_gray(&dev, Path::new("/dev/i2c-4")).ok()
             })
@@ -818,6 +821,10 @@ impl AiBridgeHook for AiController {
         guard.triage_enabled = enabled;
         let _ = persist_state(&self.config.state_file, &guard);
     }
+
+    fn request_triage_now(&self) {
+        self.inner.lock().unwrap().manual_triage_requested = true;
+    }
 }
 
 pub async fn run_ai_triage_worker(ai: Arc<AiController>, backend: SharedBackend) {
@@ -825,7 +832,23 @@ pub async fn run_ai_triage_worker(ai: Arc<AiController>, backend: SharedBackend)
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
-        if !ai.is_enabled() || !ai.triage_enabled() {
+        if !ai.is_enabled() {
+            continue;
+        }
+        let manual_req = {
+            let mut guard = ai.inner.lock().unwrap();
+            let req = guard.manual_triage_requested;
+            guard.manual_triage_requested = false;
+            req
+        };
+        if manual_req {
+            if let Err(e) = ai.triage_now(&backend, false).await {
+                eprintln!("ai manual triage error: {}", e);
+            }
+            ai.sync_backend_status(&backend).await;
+            continue;
+        }
+        if !ai.triage_enabled() {
             continue;
         }
         let pending = backend.lock().await.pending_obstacle_triage();
@@ -833,6 +856,7 @@ pub async fn run_ai_triage_worker(ai: Arc<AiController>, backend: SharedBackend)
             if let Err(e) = ai.run_triage_for_context(&backend, ctx, true).await {
                 eprintln!("ai triage worker error: {}", e);
             }
+            ai.sync_backend_status(&backend).await;
         }
     }
 }

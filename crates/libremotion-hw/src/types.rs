@@ -197,6 +197,14 @@ pub struct MowerState {
     pub ai_last_verdict: String,
     #[serde(default)]
     pub ai_events_count: usize,
+    #[serde(default)]
+    pub gps_lat: f64,
+    #[serde(default)]
+    pub gps_lon: f64,
+    #[serde(default)]
+    pub gps_anchor_heading_deg: f64,
+    #[serde(default)]
+    pub wifi_rssi_dbm: i32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -265,6 +273,7 @@ pub struct TriageCaptureContext {
     pub cam_calib: Option<crate::camera_v4l2::StereoCameraCalibration>,
     pub cam0_device: Option<std::path::PathBuf>,
     pub nav_phase: String,
+    pub cached_gray: Option<(u32, u32, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

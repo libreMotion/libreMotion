@@ -1,15 +1,20 @@
-use libremotion_esphome::entities::{entity_key, OID_BTN_START, OID_MOWER_STATE};
+use libremotion_esphome::entities::{
+    entity_key, OID_BTN_START, OID_CAMERA_FRONT, OID_CAMERA_MAP, OID_MOWER_STATE,
+    SVC_GET_FULL_STATE, SVC_MOW_ZONE,
+};
 use libremotion_esphome::proto::{
-    read_frame, write_frame, FieldValue, ProtoReader, ProtoWriter, MSG_BUTTON_COMMAND_REQUEST,
-    MSG_CAMERA_IMAGE_REQUEST, MSG_CAMERA_IMAGE_RESPONSE, MSG_CONNECT_REQUEST, MSG_CONNECT_RESPONSE,
-    MSG_DEVICE_INFO_REQUEST, MSG_DEVICE_INFO_RESPONSE, MSG_DISCONNECT_REQUEST,
-    MSG_DISCONNECT_RESPONSE, MSG_HELLO_REQUEST, MSG_HELLO_RESPONSE,
+    read_frame, write_frame, zigzag_decode_i32, FieldValue, ProtoReader, ProtoWriter,
+    MSG_BUTTON_COMMAND_REQUEST, MSG_CAMERA_IMAGE_REQUEST, MSG_CAMERA_IMAGE_RESPONSE,
+    MSG_CONNECT_REQUEST, MSG_CONNECT_RESPONSE, MSG_DEVICE_INFO_REQUEST, MSG_DEVICE_INFO_RESPONSE,
+    MSG_DISCONNECT_REQUEST, MSG_DISCONNECT_RESPONSE, MSG_EXECUTE_SERVICE_REQUEST,
+    MSG_EXECUTE_SERVICE_RESPONSE, MSG_HELLO_REQUEST, MSG_HELLO_RESPONSE,
     MSG_LIST_ENTITIES_BINARY_SENSOR_RESPONSE, MSG_LIST_ENTITIES_BUTTON_RESPONSE,
     MSG_LIST_ENTITIES_CAMERA_RESPONSE, MSG_LIST_ENTITIES_DONE_RESPONSE,
     MSG_LIST_ENTITIES_NUMBER_RESPONSE, MSG_LIST_ENTITIES_REQUEST,
     MSG_LIST_ENTITIES_SELECT_RESPONSE, MSG_LIST_ENTITIES_SENSOR_RESPONSE,
-    MSG_LIST_ENTITIES_SWITCH_RESPONSE, MSG_LIST_ENTITIES_TEXT_SENSOR_RESPONSE, MSG_PING_REQUEST,
-    MSG_PING_RESPONSE, MSG_SUBSCRIBE_STATES_REQUEST, MSG_TEXT_SENSOR_STATE_RESPONSE,
+    MSG_LIST_ENTITIES_SERVICES_RESPONSE, MSG_LIST_ENTITIES_SWITCH_RESPONSE,
+    MSG_LIST_ENTITIES_TEXT_SENSOR_RESPONSE, MSG_PING_REQUEST, MSG_PING_RESPONSE,
+    MSG_SUBSCRIBE_STATES_REQUEST, MSG_TEXT_SENSOR_STATE_RESPONSE,
 };
 use libremotion_esphome::{run_esphome_server, EspHomeConfig, SharedBackend};
 use libremotion_hw::{HardwareBackend, SimulationBackend};
@@ -112,6 +117,7 @@ async fn esphome_native_api_end_to_end() {
         MSG_LIST_ENTITIES_NUMBER_RESPONSE,
         MSG_LIST_ENTITIES_SELECT_RESPONSE,
         MSG_LIST_ENTITIES_BUTTON_RESPONSE,
+        MSG_LIST_ENTITIES_SERVICES_RESPONSE,
     ] {
         assert!(
             seen_types.contains(&expected),
@@ -146,33 +152,111 @@ async fn esphome_native_api_end_to_end() {
     }
     assert!(got_docked_state);
 
-    // 7. CameraImageRequest -> chunked PNG ending with done=true
+    // 7. CameraImageRequest -> chunked PNGs for BOTH front_camera and live_garden_map
     let mut cw = ProtoWriter::new();
     cw.bool_field(1, true);
     write_frame(&mut client, MSG_CAMERA_IMAGE_REQUEST, &cw.into_bytes())
         .await
         .unwrap();
-    let mut png_data = Vec::new();
-    loop {
+    let mut front_png = Vec::new();
+    let mut map_png = Vec::new();
+    let mut front_done = false;
+    let mut map_done = false;
+    while !(front_done && map_done) {
         let f = read_frame(&mut client).await.unwrap().unwrap();
         if f.msg_type != MSG_CAMERA_IMAGE_RESPONSE {
             continue;
         }
         let mut cr = ProtoReader::new(&f.payload);
+        let mut key = 0u32;
+        let mut chunk: &[u8] = &[];
         let mut done = false;
         while let Some((field, val)) = cr.next_field().unwrap() {
             match (field, val) {
-                (2, FieldValue::Bytes(b)) => png_data.extend_from_slice(b),
+                (1, FieldValue::Fixed32(b)) => key = u32::from_le_bytes(b),
+                (2, FieldValue::Bytes(b)) => chunk = b,
                 (3, FieldValue::Varint(v)) => done = v != 0,
                 _ => {}
             }
         }
-        if done {
-            break;
+        if key == entity_key(OID_CAMERA_FRONT) {
+            front_png.extend_from_slice(chunk);
+            if done {
+                front_done = true;
+            }
+        } else if key == entity_key(OID_CAMERA_MAP) {
+            map_png.extend_from_slice(chunk);
+            if done {
+                map_done = true;
+            }
         }
     }
-    assert!(png_data.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert!(png_data.len() > 15_000);
+    assert!(front_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(map_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(map_png.len() > 15_000);
+
+    // 7b. ExecuteServiceRequest(get_full_state) -> JSON ExecuteServiceResponse
+    assert_eq!(zigzag_decode_i32(1), -1);
+    assert_eq!(zigzag_decode_i32(2), 1);
+    assert_eq!(zigzag_decode_i32(3), -2);
+    let mut sw = ProtoWriter::new();
+    sw.fixed32(1, entity_key(SVC_GET_FULL_STATE));
+    sw.uint32(3, 42);
+    sw.bool_field(4, true);
+    write_frame(&mut client, MSG_EXECUTE_SERVICE_REQUEST, &sw.into_bytes())
+        .await
+        .unwrap();
+    let resp_frame = loop {
+        let f = read_frame(&mut client).await.unwrap().unwrap();
+        if f.msg_type == MSG_EXECUTE_SERVICE_RESPONSE {
+            break f;
+        }
+    };
+    let mut sr = ProtoReader::new(&resp_frame.payload);
+    let mut call_id = 0u32;
+    let mut ok = false;
+    let mut data = Vec::new();
+    while let Some((field, val)) = sr.next_field().unwrap() {
+        match (field, val) {
+            (1, FieldValue::Varint(v)) => call_id = v as u32,
+            (2, FieldValue::Varint(v)) => ok = v != 0,
+            (4, FieldValue::Bytes(b)) => data = b.to_vec(),
+            _ => {}
+        }
+    }
+    assert_eq!(call_id, 42);
+    assert!(ok);
+    let full_json: serde_json::Value = serde_json::from_slice(&data).expect("valid JSON response");
+    assert!(full_json.get("gps_anchor").is_some());
+    assert!(full_json.get("zones").is_some());
+    assert!(full_json["state"]["gps_lat"].as_f64().unwrap() > 49.0);
+
+    // 7c. ExecuteServiceRequest(mow_zone) with sint32 arg (-1 -> All Zones)
+    let mut arg = ProtoWriter::new();
+    arg.raw_varint((5 << 3) | 0);
+    arg.raw_varint(1); // zigzag(-1) == 1
+    let mut mw = ProtoWriter::new();
+    mw.fixed32(1, entity_key(SVC_MOW_ZONE));
+    mw.bytes(2, &arg.into_bytes());
+    mw.uint32(3, 43);
+    mw.bool_field(4, true);
+    write_frame(&mut client, MSG_EXECUTE_SERVICE_REQUEST, &mw.into_bytes())
+        .await
+        .unwrap();
+    let mow_resp = loop {
+        let f = read_frame(&mut client).await.unwrap().unwrap();
+        if f.msg_type == MSG_EXECUTE_SERVICE_RESPONSE {
+            break f;
+        }
+    };
+    let mut mr = ProtoReader::new(&mow_resp.payload);
+    let mut mow_ok = false;
+    while let Some((field, val)) = mr.next_field().unwrap() {
+        if let (2, FieldValue::Varint(v)) = (field, val) {
+            mow_ok = v != 0;
+        }
+    }
+    assert!(mow_ok);
 
     // 8. ButtonCommandRequest(start_mowing) -> transitions state to mowing
     let mut bw = ProtoWriter::new();
@@ -182,7 +266,7 @@ async fn esphome_native_api_end_to_end() {
         .unwrap();
 
     let mut saw_mowing = false;
-    for _ in 0..40 {
+    for _ in 0..80 {
         let f = read_frame(&mut client).await.unwrap().unwrap();
         if f.msg_type == MSG_TEXT_SENSOR_STATE_RESPONSE {
             let mut tr = ProtoReader::new(&f.payload);

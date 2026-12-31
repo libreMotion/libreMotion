@@ -29,6 +29,8 @@ pub const MSG_SUBSCRIBE_HA_SERVICES_REQUEST: u32 = 34;
 pub const MSG_GET_TIME_REQUEST: u32 = 36;
 pub const MSG_GET_TIME_RESPONSE: u32 = 37;
 pub const MSG_SUBSCRIBE_HA_STATES_REQUEST: u32 = 38;
+pub const MSG_LIST_ENTITIES_SERVICES_RESPONSE: u32 = 41;
+pub const MSG_EXECUTE_SERVICE_REQUEST: u32 = 42;
 pub const MSG_LIST_ENTITIES_CAMERA_RESPONSE: u32 = 43;
 pub const MSG_CAMERA_IMAGE_RESPONSE: u32 = 44;
 pub const MSG_CAMERA_IMAGE_REQUEST: u32 = 45;
@@ -40,6 +42,7 @@ pub const MSG_SELECT_STATE_RESPONSE: u32 = 53;
 pub const MSG_SELECT_COMMAND_REQUEST: u32 = 54;
 pub const MSG_LIST_ENTITIES_BUTTON_RESPONSE: u32 = 61;
 pub const MSG_BUTTON_COMMAND_REQUEST: u32 = 62;
+pub const MSG_EXECUTE_SERVICE_RESPONSE: u32 = 131;
 pub const MSG_DEVICE_CAPABILITIES_REQUEST: u32 = 149;
 pub const MSG_DEVICE_CAPABILITIES_RESPONSE: u32 = 150;
 
@@ -231,6 +234,11 @@ impl<'a> ProtoReader<'a> {
         };
         Ok(Some((field_num, val)))
     }
+}
+
+pub fn zigzag_decode_i32(v: u64) -> i32 {
+    let n = v as u32;
+    ((n >> 1) as i32) ^ (-((n & 1) as i32))
 }
 
 pub fn encode_varint_vec(mut v: u64, out: &mut Vec<u8>) {

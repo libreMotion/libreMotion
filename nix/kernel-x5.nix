@@ -122,7 +122,14 @@ stdenv.mkDerivation {
             --module VIDEO_VS_ISP_NAT
             --module VIDEO_VS_VSE_NAT
             --module VIDEO_VS_SIF_NAT
-            --module VIDEO_VS_CSI2_SNPS_NAT
+            --disable VIDEO_VS_VID_V4L
+            --disable VIDEO_VS_ISP_V4L
+            --disable VIDEO_VS_VSE_V4L
+            --disable VIDEO_VS_SIF_V4L
+            --disable VIDEO_VS_CSI2_SNPS_V4L
+            --disable VIDEO_VS_GDC_ARM_V4L
+            --disable VIDEO_VS_CSI_WRAPPER
+            --disable VIDEO_VS_CSI2_SNPS_NAT
             --disable HOBOT_IDU
           )
         ''

@@ -32,6 +32,57 @@ impl From<serde_json::Error> for MapError {
     }
 }
 
+pub const DEFAULT_GPS_ANCHOR_LAT: f64 = 49.4915191;
+pub const DEFAULT_GPS_ANCHOR_LON: f64 = 10.9288731;
+pub const DEFAULT_GPS_ANCHOR_HEADING_DEG: f64 = 105.0;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct GpsAnchor {
+    pub lat: f64,
+    pub lon: f64,
+    pub heading_deg: f64,
+}
+
+impl Default for GpsAnchor {
+    fn default() -> Self {
+        Self {
+            lat: DEFAULT_GPS_ANCHOR_LAT,
+            lon: DEFAULT_GPS_ANCHOR_LON,
+            heading_deg: DEFAULT_GPS_ANCHOR_HEADING_DEG,
+        }
+    }
+}
+
+impl GpsAnchor {
+    /// Convert local mower coordinates `(x, y)` relative to dock `(dock_x, dock_y)` into WGS84
+    /// `(lat, lon)`. `heading_deg` is compass bearing (degrees clockwise from North) of local +X.
+    pub fn local_to_wgs84(&self, x: f64, y: f64, dock_x: f64, dock_y: f64) -> (f64, f64) {
+        let dx = x - dock_x;
+        let dy = y - dock_y;
+        let th = self.heading_deg.to_radians();
+        let (sin_h, cos_h) = th.sin_cos();
+        // Local +X points along compass bearing `heading_deg` (East = sin, North = cos).
+        // Local +Y (left, FLU) points 90 deg CCW from +X (East = -cos, North = sin).
+        let east_m = dx * sin_h - dy * cos_h;
+        let north_m = dx * cos_h + dy * sin_h;
+        let lat_rad = self.lat.to_radians();
+        let meters_per_deg_lat = 111_132.92 - 559.82 * (2.0 * lat_rad).cos();
+        let meters_per_deg_lon = (111_412.84 * lat_rad.cos()).max(1.0);
+        (
+            self.lat + north_m / meters_per_deg_lat,
+            self.lon + east_m / meters_per_deg_lon,
+        )
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.lat.is_finite()
+            && self.lon.is_finite()
+            && self.heading_deg.is_finite()
+            && (-90.0..=90.0).contains(&self.lat)
+            && (-180.0..=180.0).contains(&self.lon)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChargerPose {
     #[serde(default)]
@@ -598,6 +649,7 @@ pub struct GardenMap {
     pub user_system_param: UserSystemParamFile,
     pub upload_texture_hash: Option<String>,
     pub latest_work_report: Option<WorkReportSummary>,
+    pub gps_anchor: GpsAnchor,
 }
 
 impl GardenMap {
@@ -641,6 +693,7 @@ impl GardenMap {
             user_system_param: UserSystemParamFile::default(),
             upload_texture_hash: None,
             latest_work_report: None,
+            gps_anchor: GpsAnchor::default(),
         }
     }
 
@@ -695,6 +748,13 @@ impl GardenMap {
             .filter(|s| !s.is_empty());
 
         let latest_work_report = load_latest_work_report(&nav_dir.join("work_reports"));
+        let gps_anchor = load_optional_json::<GpsAnchor>(&data_dir.join("libremotion-gps-anchor.json"))
+            .filter(|a| a.is_valid())
+            .or_else(|| {
+                load_optional_json::<GpsAnchor>(&nav_dir.join("gps_anchor.json"))
+                    .filter(|a| a.is_valid())
+            })
+            .unwrap_or_default();
 
         Ok(Self {
             data_dir,
@@ -724,6 +784,7 @@ impl GardenMap {
             user_system_param,
             upload_texture_hash,
             latest_work_report,
+            gps_anchor,
         })
     }
 
@@ -852,6 +913,29 @@ impl GardenMap {
             &self.nav_dir.join("localization_pos.json"),
             &self.localization_pos,
         )
+    }
+
+    pub fn save_charger_pose(&self) -> Result<(), MapError> {
+        atomic_write_json(
+            &self.backup_root(),
+            &self.nav_dir,
+            &self.elements_dir().join("charger_pose.json"),
+            &self.charger_pose,
+        )
+    }
+
+    pub fn save_gps_anchor(&self) -> Result<(), MapError> {
+        atomic_write_json(
+            &self.backup_root(),
+            &self.data_dir,
+            &self.data_dir.join("libremotion-gps-anchor.json"),
+            &self.gps_anchor,
+        )
+    }
+
+    pub fn wgs84_for_local(&self, x: f64, y: f64) -> (f64, f64) {
+        let ch = &self.charger_pose.charge_pos_0;
+        self.gps_anchor.local_to_wgs84(x, y, ch.x, ch.y)
     }
 
     /// Export all nav JSON configuration files into a single JSON bundle.

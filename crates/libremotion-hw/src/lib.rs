@@ -1,6 +1,7 @@
 pub mod ab_slot;
 pub mod backend;
 pub mod camera_v4l2;
+pub mod camera_x5_vpf;
 pub mod chassis;
 pub mod health_probe;
 pub mod imu_icm42688;
@@ -31,6 +32,11 @@ pub use camera_v4l2::{
     SC132GS_I2C_ADDR_RIGHT, SC132GS_I2C_BUS, SC132GS_LINEAR_INIT_1088X1280_60FPS_MASTER,
     SC132GS_STREAM_OFF, SC132GS_STREAM_ON, V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_NV12,
     V4L2_PIX_FMT_SBGGR10,
+};
+pub use camera_x5_vpf::{
+    decode_raw10_to_gray8, encode_gray8_png, CameraOrientation, LiveCameraFrame, X5CameraSlot,
+    X5SensorKind, DEFAULT_CAM_ORIENT_PATH, SC132GS_1LANE_INIT_1088X1280_MASTER,
+    YUKA_MINI2_CAMERA_SLOTS,
 };
 pub use chassis::{
     decode_mcu_frame, encode_mcu_frame, ChassisBumperFlags, ChassisCtrlCmd, ChassisLockFlags,

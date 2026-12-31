@@ -2,9 +2,10 @@ use crate::proto::{
     ProtoWriter, MSG_BINARY_SENSOR_STATE_RESPONSE, MSG_LIST_ENTITIES_BINARY_SENSOR_RESPONSE,
     MSG_LIST_ENTITIES_BUTTON_RESPONSE, MSG_LIST_ENTITIES_CAMERA_RESPONSE,
     MSG_LIST_ENTITIES_NUMBER_RESPONSE, MSG_LIST_ENTITIES_SELECT_RESPONSE,
-    MSG_LIST_ENTITIES_SENSOR_RESPONSE, MSG_LIST_ENTITIES_SWITCH_RESPONSE,
-    MSG_LIST_ENTITIES_TEXT_SENSOR_RESPONSE, MSG_NUMBER_STATE_RESPONSE, MSG_SELECT_STATE_RESPONSE,
-    MSG_SENSOR_STATE_RESPONSE, MSG_SWITCH_STATE_RESPONSE, MSG_TEXT_SENSOR_STATE_RESPONSE,
+    MSG_LIST_ENTITIES_SENSOR_RESPONSE, MSG_LIST_ENTITIES_SERVICES_RESPONSE,
+    MSG_LIST_ENTITIES_SWITCH_RESPONSE, MSG_LIST_ENTITIES_TEXT_SENSOR_RESPONSE,
+    MSG_NUMBER_STATE_RESPONSE, MSG_SELECT_STATE_RESPONSE, MSG_SENSOR_STATE_RESPONSE,
+    MSG_SWITCH_STATE_RESPONSE, MSG_TEXT_SENSOR_STATE_RESPONSE,
 };
 use libremotion_hw::{MowerState, RainTactics};
 
@@ -38,26 +39,37 @@ pub const OID_ERROR_CODE: &str = "last_error_code";
 pub const OID_LOC_CONFIDENCE: &str = "localization_confidence";
 pub const OID_CROSS_TRACK_ERR: &str = "cross_track_error";
 pub const OID_NEAREST_OBSTACLE: &str = "nearest_obstacle";
+pub const OID_GPS_LAT: &str = "gps_latitude";
+pub const OID_GPS_LON: &str = "gps_longitude";
+pub const OID_WIFI_RSSI: &str = "wifi_rssi";
 
 pub const OID_MOWER_STATE: &str = "mower_state";
 pub const OID_ACTIVE_ZONE: &str = "active_zone_name";
+pub const OID_NAV_PHASE: &str = "nav_phase";
+pub const OID_ERROR_TEXT: &str = "last_error_message";
 
 pub const OID_BIN_DOCKED: &str = "docked";
 pub const OID_BIN_CHARGING: &str = "charging";
 pub const OID_BIN_MOWING: &str = "mowing_active";
 pub const OID_BIN_RAIN_PROT: &str = "rain_protection_active";
 pub const OID_BIN_ERROR: &str = "error_present";
+pub const OID_BIN_CAM_READY: &str = "camera_ready";
+pub const OID_BIN_BUMPER: &str = "bumper_active";
+pub const OID_BIN_LIFTED: &str = "lifted";
 
 pub const OID_BTN_START: &str = "start_mowing";
 pub const OID_BTN_PAUSE: &str = "pause_mowing";
 pub const OID_BTN_STOP: &str = "stop_mowing";
 pub const OID_BTN_DOCK: &str = "return_to_dock";
 pub const OID_BTN_RESUME: &str = "resume_interrupted_task";
+pub const OID_BTN_RELOCALIZE: &str = "relocalize_ndt";
+pub const OID_BTN_AI_TRIAGE_NOW: &str = "ai_triage_now";
 
 pub const OID_NUM_HEIGHT: &str = "cutting_height";
 pub const OID_NUM_SPEED: &str = "mowing_speed";
 pub const OID_NUM_SPACING: &str = "path_spacing";
 pub const OID_NUM_ANGLE: &str = "mowing_angle";
+pub const OID_NUM_BORDER_LAPS: &str = "border_laps";
 
 pub const OID_SEL_ZONE: &str = "target_zone";
 pub const OID_SEL_RAIN_TACTICS: &str = "rain_tactics";
@@ -66,6 +78,8 @@ pub const OID_SW_ANIMAL: &str = "animal_friendly_mode";
 pub const OID_SW_RAIN_PROT: &str = "rain_protection";
 pub const OID_SW_HEADLIGHTS: &str = "headlights";
 pub const OID_SW_BLADES_ARMED: &str = "blades_armed";
+pub const OID_SW_REVERSE_SAFETY: &str = "reverse_safety_mode";
+pub const OID_SW_CHILD_PROT: &str = "child_protection";
 pub const OID_SW_MAMMOTION_CLOUD: &str = "mammotion_cloud_bridge";
 pub const OID_SW_MAMMOTION_BLE: &str = "mammotion_ble_bridge";
 pub const OID_SW_MAMMOTION_PAIRING: &str = "mammotion_ble_pairing";
@@ -74,6 +88,25 @@ pub const OID_SW_AI_TRIAGE: &str = "ai_obstacle_triage";
 pub const OID_AI_LAST_VERDICT: &str = "ai_last_verdict";
 
 pub const OID_CAMERA_MAP: &str = "live_garden_map";
+pub const OID_CAMERA_FRONT: &str = "front_camera";
+
+// ESPHome bidirectional user service names.
+pub const SVC_GET_FULL_STATE: &str = "get_full_state";
+pub const SVC_MOW_ZONE: &str = "mow_zone";
+pub const SVC_MANUAL_DRIVE: &str = "manual_drive";
+pub const SVC_SAVE_MAP_LAYER: &str = "save_map_layer";
+pub const SVC_SAVE_SCHEDULES: &str = "save_schedules";
+pub const SVC_SET_GPS_ANCHOR: &str = "set_gps_anchor";
+pub const SVC_PREVIEW_PLAN: &str = "preview_plan";
+
+pub const ARG_TYPE_BOOL: u32 = 0;
+pub const ARG_TYPE_INT: u32 = 1;
+pub const ARG_TYPE_FLOAT: u32 = 2;
+pub const ARG_TYPE_STRING: u32 = 3;
+
+pub const SUPPORTS_RESPONSE_NONE: u32 = 0;
+pub const SUPPORTS_RESPONSE_OPTIONAL: u32 = 1;
+pub const SUPPORTS_RESPONSE_ONLY: u32 = 2;
 
 pub struct EntityCatalog;
 
@@ -232,8 +265,35 @@ impl EntityCatalog {
             "distance",
             1,
         ));
+        out.push(sensor_info(
+            OID_GPS_LAT,
+            "GPS Latitude",
+            "mdi:latitude",
+            "°",
+            6,
+            "",
+            1,
+        ));
+        out.push(sensor_info(
+            OID_GPS_LON,
+            "GPS Longitude",
+            "mdi:longitude",
+            "°",
+            6,
+            "",
+            1,
+        ));
+        out.push(sensor_info(
+            OID_WIFI_RSSI,
+            "Wi-Fi Signal",
+            "mdi:wifi",
+            "dBm",
+            0,
+            "signal_strength",
+            1,
+        ));
 
-        // Text Sensors (2).
+        // Text Sensors (4).
         out.push(text_sensor_info(
             OID_MOWER_STATE,
             "Mower State",
@@ -244,8 +304,18 @@ impl EntityCatalog {
             "Active Zone Name",
             "mdi:map-marker",
         ));
+        out.push(text_sensor_info(
+            OID_NAV_PHASE,
+            "Navigation Phase",
+            "mdi:compass-rose",
+        ));
+        out.push(text_sensor_info(
+            OID_ERROR_TEXT,
+            "Last Error Message",
+            "mdi:alert-octagon-outline",
+        ));
 
-        // Binary Sensors (5).
+        // Binary Sensors (8).
         out.push(binary_sensor_info(OID_BIN_DOCKED, "Docked", "", "mdi:home-battery"));
         out.push(binary_sensor_info(
             OID_BIN_CHARGING,
@@ -271,8 +341,26 @@ impl EntityCatalog {
             "problem",
             "mdi:alert",
         ));
+        out.push(binary_sensor_info(
+            OID_BIN_CAM_READY,
+            "Camera Ready",
+            "connectivity",
+            "mdi:camera-iris",
+        ));
+        out.push(binary_sensor_info(
+            OID_BIN_BUMPER,
+            "Bumper Active",
+            "problem",
+            "mdi:car-brake-alert",
+        ));
+        out.push(binary_sensor_info(
+            OID_BIN_LIFTED,
+            "Lifted",
+            "problem",
+            "mdi:arrow-up-bold-circle-outline",
+        ));
 
-        // Buttons (5).
+        // Buttons (6 + optional AI button).
         out.push(button_info(OID_BTN_START, "Start Mowing", "mdi:play"));
         out.push(button_info(OID_BTN_PAUSE, "Pause", "mdi:pause"));
         out.push(button_info(OID_BTN_STOP, "Stop", "mdi:stop"));
@@ -282,8 +370,13 @@ impl EntityCatalog {
             "Resume Interrupted Task",
             "mdi:play-pause",
         ));
+        out.push(button_info(
+            OID_BTN_RELOCALIZE,
+            "Relocalize (LiDAR NDT)",
+            "mdi:crosshairs-gps",
+        ));
 
-        // Numbers (4).
+        // Numbers (5).
         out.push(number_info(
             OID_NUM_HEIGHT,
             "Cutting Height",
@@ -320,6 +413,15 @@ impl EntityCatalog {
             180.0,
             5.0,
         ));
+        out.push(number_info(
+            OID_NUM_BORDER_LAPS,
+            "Border Laps",
+            "mdi:border-outside",
+            "laps",
+            0.0,
+            8.0,
+            1.0,
+        ));
 
         // Selects (2).
         let mut zone_options = vec!["All Zones".to_string()];
@@ -344,7 +446,7 @@ impl EntityCatalog {
             &rain_options,
         ));
 
-        // Switches (3).
+        // Switches (6).
         out.push(switch_info(
             OID_SW_ANIMAL,
             "Animal-Friendly Mode",
@@ -365,8 +467,23 @@ impl EntityCatalog {
             "Blades Armed (Live Cutter)",
             "mdi:saw-blade",
         ));
+        out.push(switch_info(
+            OID_SW_REVERSE_SAFETY,
+            "Reverse Safety Mode",
+            "mdi:backup-restore",
+        ));
+        out.push(switch_info(
+            OID_SW_CHILD_PROT,
+            "Child Protection",
+            "mdi:human-child",
+        ));
 
-        // Camera (1).
+        // Dual Cameras (2): live front optical camera + rendered 2D garden map.
+        out.push(camera_info(
+            OID_CAMERA_FRONT,
+            "Front Camera",
+            "mdi:camera",
+        ));
         out.push(camera_info(
             OID_CAMERA_MAP,
             "Live Garden Map",
@@ -407,7 +524,65 @@ impl EntityCatalog {
                 "AI Last Verdict",
                 "mdi:robot-outline",
             ));
+            out.push(button_info(
+                OID_BTN_AI_TRIAGE_NOW,
+                "Run AI Obstacle Check",
+                "mdi:eye-refresh-outline",
+            ));
         }
+
+        // Bidirectional ESPHome User Services for full Lovelace card control.
+        out.push(service_info(
+            SVC_GET_FULL_STATE,
+            &[],
+            SUPPORTS_RESPONSE_ONLY,
+            "Return full mower state, garden layers, plan stripes, trail, schedules, GPS anchor, and localization JSON.",
+        ));
+        out.push(service_info(
+            SVC_MOW_ZONE,
+            &[("zone_id", ARG_TYPE_INT)],
+            SUPPORTS_RESPONSE_OPTIONAL,
+            "Start mowing a specific zone ID (or <= 0 for all zones).",
+        ));
+        out.push(service_info(
+            SVC_MANUAL_DRIVE,
+            &[
+                ("linear", ARG_TYPE_FLOAT),
+                ("angular", ARG_TYPE_FLOAT),
+                ("blades", ARG_TYPE_BOOL),
+            ],
+            SUPPORTS_RESPONSE_NONE,
+            "Send manual drive velocity command (0.6s dead-man watchdog).",
+        ));
+        out.push(service_info(
+            SVC_SAVE_MAP_LAYER,
+            &[("layer", ARG_TYPE_STRING), ("payload_json", ARG_TYPE_STRING)],
+            SUPPORTS_RESPONSE_ONLY,
+            "Save map layer JSON (zones, inner_boundary, no_go_zones, virtual_walls, connect_road, charger_pose).",
+        ));
+        out.push(service_info(
+            SVC_SAVE_SCHEDULES,
+            &[("kind", ARG_TYPE_STRING), ("payload_json", ARG_TYPE_STRING)],
+            SUPPORTS_RESPONSE_ONLY,
+            "Save schedules or quiet_hours JSON.",
+        ));
+        out.push(service_info(
+            SVC_SET_GPS_ANCHOR,
+            &[("anchor_json", ARG_TYPE_STRING)],
+            SUPPORTS_RESPONSE_ONLY,
+            "Set WGS84 GPS dock anchor JSON {lat, lon, heading_deg} with full double precision.",
+        ));
+        out.push(service_info(
+            SVC_PREVIEW_PLAN,
+            &[
+                ("zone_id", ARG_TYPE_INT),
+                ("spacing_cm", ARG_TYPE_INT),
+                ("angle_deg", ARG_TYPE_FLOAT),
+                ("border_laps", ARG_TYPE_INT),
+            ],
+            SUPPORTS_RESPONSE_ONLY,
+            "Preview stripe coverage plan JSON without altering the active job.",
+        ));
 
         out
     }
@@ -444,23 +619,34 @@ impl EntityCatalog {
             sensor_state(OID_LOC_CONFIDENCE, state.localization_confidence * 100.0),
             sensor_state(OID_CROSS_TRACK_ERR, state.cross_track_error_m),
             sensor_state(OID_NEAREST_OBSTACLE, state.nearest_obstacle_m),
+            sensor_state(OID_GPS_LAT, state.gps_lat as f32),
+            sensor_state(OID_GPS_LON, state.gps_lon as f32),
+            sensor_state(OID_WIFI_RSSI, state.wifi_rssi_dbm as f32),
             text_sensor_state(OID_MOWER_STATE, state.mode.as_str()),
             text_sensor_state(OID_ACTIVE_ZONE, &state.active_zone_name),
+            text_sensor_state(OID_NAV_PHASE, &state.nav_phase),
+            text_sensor_state(OID_ERROR_TEXT, &state.error_message),
             binary_sensor_state(OID_BIN_DOCKED, state.docked),
             binary_sensor_state(OID_BIN_CHARGING, state.charging),
             binary_sensor_state(OID_BIN_MOWING, state.mowing_active),
             binary_sensor_state(OID_BIN_RAIN_PROT, state.rain_protection_active),
             binary_sensor_state(OID_BIN_ERROR, state.error_present),
+            binary_sensor_state(OID_BIN_CAM_READY, state.camera_ready),
+            binary_sensor_state(OID_BIN_BUMPER, state.bumper_active),
+            binary_sensor_state(OID_BIN_LIFTED, state.lifted),
             number_state(OID_NUM_HEIGHT, state.settings.cutting_height_mm as f32),
             number_state(OID_NUM_SPEED, state.settings.mowing_speed_mps as f32),
             number_state(OID_NUM_SPACING, state.settings.path_spacing_cm as f32),
             number_state(OID_NUM_ANGLE, state.settings.mowing_angle_deg as f32),
+            number_state(OID_NUM_BORDER_LAPS, state.settings.border_laps as f32),
             select_state(OID_SEL_ZONE, &state.settings.target_zone),
             select_state(OID_SEL_RAIN_TACTICS, state.settings.rain_tactics.as_label()),
             switch_state(OID_SW_ANIMAL, state.settings.animal_friendly_mode),
             switch_state(OID_SW_RAIN_PROT, state.settings.rain_protection),
             switch_state(OID_SW_HEADLIGHTS, state.settings.headlights),
             switch_state(OID_SW_BLADES_ARMED, state.settings.blades_armed),
+            switch_state(OID_SW_REVERSE_SAFETY, state.settings.reverse_safety_mode),
+            switch_state(OID_SW_CHILD_PROT, state.settings.child_protection),
         ];
         if let Some(c) = compat {
             out.push(switch_state(OID_SW_MAMMOTION_CLOUD, c.cloud_enabled()));
@@ -575,6 +761,26 @@ fn camera_info(oid: &str, name: &str, icon: &str) -> (u32, Vec<u8>) {
     w.string(3, name);
     w.string(6, icon);
     (MSG_LIST_ENTITIES_CAMERA_RESPONSE, w.into_bytes())
+}
+
+fn service_info(
+    name: &str,
+    args: &[(&str, u32)],
+    supports_response: u32,
+    description: &str,
+) -> (u32, Vec<u8>) {
+    let mut w = ProtoWriter::new();
+    w.string(1, name);
+    w.fixed32(2, entity_key(name));
+    for &(arg_name, arg_type) in args {
+        let mut aw = ProtoWriter::new();
+        aw.string(1, arg_name);
+        aw.uint32(2, arg_type);
+        w.bytes(3, &aw.into_bytes());
+    }
+    w.uint32(4, supports_response);
+    w.string(5, description);
+    (MSG_LIST_ENTITIES_SERVICES_RESPONSE, w.into_bytes())
 }
 
 fn sensor_state(oid: &str, value: f32) -> (u32, Vec<u8>) {
