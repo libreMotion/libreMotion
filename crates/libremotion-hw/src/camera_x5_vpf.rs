@@ -328,9 +328,6 @@ pub mod linux_x5 {
             | ((ty as libc::c_ulong) << 8)
             | (nr as libc::c_ulong)
     }
-    const fn io(ty: u8, nr: u8) -> libc::c_ulong {
-        ioc(0, ty, nr, 0)
-    }
     const fn ior(ty: u8, nr: u8, size: usize) -> libc::c_ulong {
         ioc(IOC_READ, ty, nr, size)
     }
@@ -345,6 +342,7 @@ pub mod linux_x5 {
     const VIO_IOC_MAGIC: u8 = b'p';
     const VIO_IOC_BIND_CTX: libc::c_ulong = iowr(VIO_IOC_MAGIC, 0, 4);
     const VIO_IOC_SET_ATTR: libc::c_ulong = iow(VIO_IOC_MAGIC, 1, 4);
+    const VIO_IOC_SET_ATTR_EX: libc::c_ulong = iow(VIO_IOC_MAGIC, 3, 4);
     const VIO_IOC_SET_ICH_ATTR: libc::c_ulong = iow(VIO_IOC_MAGIC, 5, 4);
     const VIO_IOC_SET_OCH_ATTR: libc::c_ulong = iow(VIO_IOC_MAGIC, 8, 4);
     const VIO_IOC_QUERYBUF: libc::c_ulong = iowr(VIO_IOC_MAGIC, 11, 4);
@@ -358,14 +356,7 @@ pub mod linux_x5 {
     const VIO_IOC_BIND_FLOW: libc::c_ulong = iowr(VIO_IOC_MAGIC, 30, 4);
     const VIO_IOC_ADD_NODE: libc::c_ulong = iow(VIO_IOC_MAGIC, 32, 4);
 
-    // Exact MIPI host ioctls from mipi/hobot_mipi_host.h.
-    const MIPI_MAGIC: u8 = b'v';
-    const MIPIHOSTIOC_INIT: libc::c_ulong = iow(MIPI_MAGIC, 0, mem::size_of::<MipiHostCfg>());
-    const MIPIHOSTIOC_DEINIT: libc::c_ulong = io(MIPI_MAGIC, 1);
-    const MIPIHOSTIOC_START: libc::c_ulong = io(MIPI_MAGIC, 2);
-    const MIPIHOSTIOC_STOP: libc::c_ulong = io(MIPI_MAGIC, 3);
-    const MIPIHOSTIOC_SNRCLK_SET_EN: libc::c_ulong = iow(MIPI_MAGIC, 4, 4);
-    const MIPIHOSTIOC_SNRCLK_SET_FREQ: libc::c_ulong = iow(MIPI_MAGIC, 5, 4);
+    const VIN_STATIC_MCLK_ATTR: u32 = 7;
 
     // Exact ION ioctls from include/uapi/ion.h.
     const ION_MAGIC: u8 = 0x49;
@@ -382,6 +373,7 @@ pub mod linux_x5 {
     const HB_MEM_USAGE_CPU_READ_OFTEN: i64 = 0x0000_0001;
     const HB_MEM_USAGE_CPU_WRITE_OFTEN: i64 = 0x0000_0010;
     const HB_MEM_USAGE_HW_CIM: i64 = 0x0000_0100;
+    const HB_MEM_USAGE_PRIV_HEAP_2_RESERVERD: i64 = 0x0400_0000;
     const HB_MEM_USAGE_GRAPHIC_CONTIGUOUS_BUF: i64 = 0x0800_0000;
 
     #[repr(C)]
@@ -526,7 +518,7 @@ pub mod linux_x5 {
         vin_basic_attr: VinBasicAttr,
         rawds_mode: u32,
         pdaf_attr: [u32; 5],
-        emb_attr: [u32; 3],
+        emb_attr: [u32; 4],
     }
 
     #[repr(C)]
@@ -603,6 +595,30 @@ pub mod linux_x5 {
     struct VinInterAttr {
         mipi_inter_attr: MipiAttr,
         vcon_inter_attr: VconInterAttr,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VinAttrEx {
+        ex_attr_type: u32,           // offset 0: 7 = VIN_STATIC_MCLK_ATTR
+        _pad_before_mclk: [u8; 344], // offsets 4..348
+        mclk_freq: u32,              // offset 348: 24_000_000
+        ipi_reset: u32,              // offset 352
+        bypass_enable: u32,          // offset 356
+        vin_attr_ex_mask: u64,       // offset 360: 1 << 7
+    }
+
+    impl Default for VinAttrEx {
+        fn default() -> Self {
+            Self {
+                ex_attr_type: 0,
+                _pad_before_mclk: [0; 344],
+                mclk_freq: 0,
+                ipi_reset: 0,
+                bypass_enable: 0,
+                vin_attr_ex_mask: 0,
+            }
+        }
     }
 
     #[repr(C)]
@@ -716,7 +732,9 @@ pub mod linux_x5 {
 
     const _: () = assert!(mem::size_of::<VinNodeAttr>() == 412);
     const _: () = assert!(mem::size_of::<VinIchnAttr>() == 12);
-    const _: () = assert!(mem::size_of::<VinOchnAttr>() == 72);
+    const _: () = assert!(mem::size_of::<VinOchnAttr>() == 76);
+    const _: () = assert!(mem::size_of::<VinAttrEx>() == 368);
+    const _: () = assert!(mem::offset_of!(VinAttrEx, mclk_freq) == 348);
     const _: () = assert!(mem::size_of::<MipiHostCfg>() == 40);
     const _: () = assert!(mem::size_of::<MipiAttr>() == 96);
     const _: () = assert!(mem::size_of::<VinInterAttr>() == 140);
@@ -832,7 +850,6 @@ pub mod linux_x5 {
         len: usize,
         hb_fd: libc::c_int,
         ion_handle: i64,
-        frame_info: FrameInfo,
     }
 
     pub struct X5VpfCapture {
@@ -846,9 +863,7 @@ pub mod linux_x5 {
         flow_fd: libc::c_int,
         src_fd: libc::c_int,
         cap_fd: libc::c_int,
-        mipi_fd: libc::c_int,
         ion_fd: libc::c_int,
-        mipi_direct: bool,
         buffers: Vec<MappedIonBuf>,
         streaming: bool,
         orient: CameraOrientation,
@@ -864,70 +879,11 @@ pub mod linux_x5 {
         pub fn probe_and_open(orient: CameraOrientation) -> io::Result<Self> {
             let mut last_err = String::new();
             for &slot in YUKA_MINI2_CAMERA_SLOTS {
-                let mipi_path = format!("/dev/mipi_host{}", slot.mipi_host);
-                let src_path = format!("/dev/vin{}_src", slot.vin_index);
-                let cap_path = format!("/dev/vin{}_cap", slot.vin_index);
-                if !Path::new(&mipi_path).exists()
-                    || !Path::new(&src_path).exists()
-                    || !Path::new(&cap_path).exists()
-                {
-                    last_err = format!("missing device node for slot {}", slot.mipi_host);
-                    continue;
-                }
-
-                // Enable 24 MHz sensor MCLK before probing I2C.
-                let mipi_fd = match open_dev(&mipi_path) {
-                    Ok(fd) => fd,
-                    Err(e) => {
-                        last_err = e.to_string();
-                        continue;
-                    }
-                };
-                let freq: u32 = 24_000_000;
-                let en: u32 = 1;
-                unsafe {
-                    libc::ioctl(mipi_fd, MIPIHOSTIOC_SNRCLK_SET_FREQ, &freq);
-                    libc::ioctl(mipi_fd, MIPIHOSTIOC_SNRCLK_SET_EN, &en);
-                }
-                thread::sleep(Duration::from_millis(8));
-                let _ = pulse_reset_gpio(slot.reset_gpio);
-
-                let mut found: Option<(X5SensorKind, u8)> = None;
-                for &addr in slot.i2c_addrs {
-                    let hi = i2c_read_reg16(slot.i2c_bus, addr, 0x3107);
-                    let lo = i2c_read_reg16(slot.i2c_bus, addr, 0x3108);
-                    if let (Ok(h), Ok(l)) = (hi, lo) {
-                        let cid = ((h as u16) << 8) | (l as u16);
-                        eprintln!(
-                            "x5-cam: slot {} i2c-{}/0x{:02x} chip_id=0x{:04x}",
-                            slot.mipi_host, slot.i2c_bus, addr, cid
-                        );
-                        if let Some(kind) = X5SensorKind::from_chip_id(cid) {
-                            found = Some((kind, addr));
-                            break;
-                        }
-                    }
-                }
-
-                let Some((sensor, i2c_addr)) = found else {
-                    unsafe { libc::close(mipi_fd) };
-                    last_err = format!(
-                        "no SmartSens sensor ACK on slot {} (i2c-{}, gpio{})",
-                        slot.mipi_host, slot.i2c_bus, slot.reset_gpio
-                    );
-                    continue;
-                };
-
-                if sensor != X5SensorKind::Sc132gs {
-                    unsafe { libc::close(mipi_fd) };
-                    last_err = format!("detected unsupported sensor {}", sensor.name());
-                    continue;
-                }
-
-                match Self::init_sc132gs_pipeline(slot, sensor, i2c_addr, mipi_fd, orient) {
+                match Self::try_open_slot(slot, orient) {
                     Ok(cap) => return Ok(cap),
                     Err(e) => {
-                        last_err = format!("slot {} init failed: {e}", slot.mipi_host);
+                        eprintln!("x5-cam: slot {} skipped: {e}", slot.mipi_host);
+                        last_err = format!("slot {}: {e}", slot.mipi_host);
                     }
                 }
             }
@@ -941,68 +897,37 @@ pub mod linux_x5 {
             ))
         }
 
-        fn init_sc132gs_pipeline(
-            slot: X5CameraSlot,
-            sensor: X5SensorKind,
-            i2c_addr: u8,
-            mipi_fd: libc::c_int,
-            orient: CameraOrientation,
-        ) -> io::Result<Self> {
+        fn try_open_slot(slot: X5CameraSlot, orient: CameraOrientation) -> io::Result<Self> {
+            let src_path = format!("/dev/vin{}_src", slot.vin_index);
+            let cap_path = format!("/dev/vin{}_cap", slot.vin_index);
+            if !Path::new("/dev/flow").exists()
+                || !Path::new("/dev/ion").exists()
+                || !Path::new(&src_path).exists()
+                || !Path::new(&cap_path).exists()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("missing device node for slot {}", slot.mipi_host),
+                ));
+            }
+
             let width = 1088u32;
             let height = 1280u32;
             let wstride = width * 2; // 2176 bytes per line (RAW10 unpacked 16-bit per SIF driver).
 
-            // Initialize sensor registers in standby mode (0x0100 = 0x00).
-            if let Err(e) = i2c_write_seq16(slot.i2c_bus, i2c_addr, SC132GS_1LANE_INIT_1088X1280_MASTER)
-                .and_then(|()| i2c_write_seq16(slot.i2c_bus, i2c_addr, &[(0x0100, 0x00)]))
-            {
-                unsafe { libc::close(mipi_fd) };
-                return Err(e);
-            }
-
-            let flow_fd = open_dev("/dev/flow").map_err(|e| {
-                unsafe { libc::close(mipi_fd) };
-                e
-            })?;
-            let src_fd = open_dev(&format!("/dev/vin{}_src", slot.vin_index)).map_err(|e| {
-                unsafe {
-                    libc::close(flow_fd);
-                    libc::close(mipi_fd);
-                }
-                e
-            })?;
-            let cap_fd = open_dev(&format!("/dev/vin{}_cap", slot.vin_index)).map_err(|e| {
-                unsafe {
-                    libc::close(src_fd);
-                    libc::close(flow_fd);
-                    libc::close(mipi_fd);
-                }
-                e
-            })?;
-            let ion_fd = open_dev("/dev/ion").map_err(|e| {
-                unsafe {
-                    libc::close(cap_fd);
-                    libc::close(src_fd);
-                    libc::close(flow_fd);
-                    libc::close(mipi_fd);
-                }
-                e
-            })?;
-
+            // Store fds in dev immediately so Drop cleans up cleanly on any early error.
             let mut dev = Self {
                 slot,
-                sensor,
-                i2c_addr,
+                sensor: X5SensorKind::Sc132gs,
+                i2c_addr: 0,
                 width,
                 height,
                 wstride,
                 flow_id: 0,
-                flow_fd,
-                src_fd,
-                cap_fd,
-                mipi_fd,
-                ion_fd,
-                mipi_direct: false,
+                flow_fd: -1,
+                src_fd: -1,
+                cap_fd: -1,
+                ion_fd: -1,
                 buffers: Vec::new(),
                 streaming: false,
                 orient,
@@ -1010,6 +935,10 @@ pub mod linux_x5 {
                 ae_again: 0x20,
                 ae_counter: 0,
             };
+            dev.flow_fd = open_dev("/dev/flow")?;
+            dev.src_fd = open_dev(&src_path)?;
+            dev.cap_fd = open_dev(&cap_path)?;
+            dev.ion_fd = open_dev("/dev/ion")?;
 
             // Log kernel struct sizes to verify ABI alignment immediately.
             for (ty, expected, label) in [
@@ -1062,10 +991,16 @@ pub mod linux_x5 {
             node_attr.vcon_attr.rx_phy_mode = 1;
             node_attr.vcon_attr.rx_phy_index = slot.mipi_host as i32;
             node_attr.flow_id = flow_id;
+            if unsafe { libc::ioctl(dev.cap_fd, VIO_IOC_SET_ATTR, &node_attr) } < 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("cap VIO_IOC_SET_ATTR: {}", io::Error::last_os_error()),
+                ));
+            }
             if unsafe { libc::ioctl(dev.src_fd, VIO_IOC_SET_ATTR, &node_attr) } < 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
-                    format!("VIO_IOC_SET_ATTR: {}", io::Error::last_os_error()),
+                    format!("src VIO_IOC_SET_ATTR: {}", io::Error::last_os_error()),
                 ));
             }
 
@@ -1079,44 +1014,6 @@ pub mod linux_x5 {
                     io::ErrorKind::Other,
                     format!("VIO_IOC_SET_ICH_ATTR: {}", io::Error::last_os_error()),
                 ));
-            }
-
-            let mipi_cfg = MipiHostCfg {
-                phy: 0,
-                lane: 1,
-                datatype: HW_FORMAT_RAW10 as u16,
-                fps: 30,
-                mclk: 1,
-                mipiclk: 1200,
-                width: width as u16,
-                height: height as u16,
-                linelenth: 1400,
-                framelenth: 1500,
-                settle: 20,
-                ppi_pg: 0,
-                hsa_time: 0,
-                hbp_time: 0,
-                hsd_time: 0,
-                channel_num: 1,
-                channel_sel: [0, 0, 0, 0],
-            };
-            let mut inter = VinInterAttr::default();
-            inter.mipi_inter_attr.attr_valid = 1;
-            inter.mipi_inter_attr.attach = 1;
-            inter.mipi_inter_attr.rx_enable = 1;
-            inter.mipi_inter_attr.rx_attr = mipi_cfg;
-            if unsafe { libc::ioctl(dev.src_fd, VIO_IOC_SET_INTER_ATTR, &inter) } < 0 {
-                eprintln!(
-                    "x5-cam: VIO_IOC_SET_INTER_ATTR fallback to direct MIPIHOSTIOC_INIT: {}",
-                    io::Error::last_os_error()
-                );
-                if unsafe { libc::ioctl(dev.mipi_fd, MIPIHOSTIOC_INIT, &mipi_cfg) } < 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("MIPIHOSTIOC_INIT: {}", io::Error::last_os_error()),
-                    ));
-                }
-                dev.mipi_direct = true;
             }
 
             let ochn = VinOchnAttr {
@@ -1140,19 +1037,86 @@ pub mod linux_x5 {
                 ));
             }
 
-            let alloc = HbnBufAllocAttr {
-                flags: HB_MEM_USAGE_GRAPHIC_CONTIGUOUS_BUF
-                    | HB_MEM_USAGE_HW_CIM
-                    | HB_MEM_USAGE_CPU_WRITE_OFTEN
-                    | HB_MEM_USAGE_CPU_READ_OFTEN,
+            // Enable 24 MHz sensor MCLK via unified VIN_MIPI subdevice (src_fd must be in VIO_VIDEO_CHN_ATTR).
+            let mclk_attr = VinAttrEx {
+                ex_attr_type: VIN_STATIC_MCLK_ATTR,
+                mclk_freq: 24_000_000,
+                vin_attr_ex_mask: 1u64 << VIN_STATIC_MCLK_ATTR,
+                ..Default::default()
+            };
+            if unsafe { libc::ioctl(dev.src_fd, VIO_IOC_SET_ATTR_EX, &mclk_attr) } < 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("VIO_IOC_SET_ATTR_EX(MCLK): {}", io::Error::last_os_error()),
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+            let _ = pulse_reset_gpio(slot.reset_gpio);
+
+            let mut found: Option<(X5SensorKind, u8)> = None;
+            for &addr in slot.i2c_addrs {
+                let hi = i2c_read_reg16(slot.i2c_bus, addr, 0x3107);
+                let lo = i2c_read_reg16(slot.i2c_bus, addr, 0x3108);
+                if let (Ok(h), Ok(l)) = (hi, lo) {
+                    let cid = ((h as u16) << 8) | (l as u16);
+                    eprintln!(
+                        "x5-cam: slot {} i2c-{}/0x{:02x} chip_id=0x{:04x}",
+                        slot.mipi_host, slot.i2c_bus, addr, cid
+                    );
+                    if let Some(kind) = X5SensorKind::from_chip_id(cid) {
+                        found = Some((kind, addr));
+                        break;
+                    }
+                }
+            }
+            let Some((sensor, i2c_addr)) = found else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "no SmartSens sensor ACK on slot {} (i2c-{}, gpio{})",
+                        slot.mipi_host, slot.i2c_bus, slot.reset_gpio
+                    ),
+                ));
+            };
+            if sensor != X5SensorKind::Sc132gs {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("detected unsupported sensor {}", sensor.name()),
+                ));
+            }
+            dev.sensor = sensor;
+            dev.i2c_addr = i2c_addr;
+
+            // Initialize sensor registers in standby mode (0x0100 = 0x00).
+            i2c_write_seq16(slot.i2c_bus, i2c_addr, SC132GS_1LANE_INIT_1088X1280_MASTER)?;
+            i2c_write_seq16(slot.i2c_bus, i2c_addr, &[(0x0100, 0x00)])?;
+
+            let primary_flags = HB_MEM_USAGE_PRIV_HEAP_2_RESERVERD
+                | HB_MEM_USAGE_GRAPHIC_CONTIGUOUS_BUF
+                | HB_MEM_USAGE_HW_CIM
+                | HB_MEM_USAGE_CPU_WRITE_OFTEN
+                | HB_MEM_USAGE_CPU_READ_OFTEN;
+            let fallback_flags = HB_MEM_USAGE_GRAPHIC_CONTIGUOUS_BUF
+                | HB_MEM_USAGE_HW_CIM
+                | HB_MEM_USAGE_CPU_WRITE_OFTEN
+                | HB_MEM_USAGE_CPU_READ_OFTEN;
+            let mut alloc = HbnBufAllocAttr {
+                flags: primary_flags,
                 buffers_num: 4,
                 is_contig: 1,
             };
             if unsafe { libc::ioctl(dev.cap_fd, VIO_IOC_REQBUFS, &alloc) } < 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("VIO_IOC_REQBUFS: {}", io::Error::last_os_error()),
-                ));
+                let first_err = io::Error::last_os_error();
+                alloc.flags = fallback_flags;
+                if unsafe { libc::ioctl(dev.cap_fd, VIO_IOC_REQBUFS, &alloc) } < 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!(
+                            "VIO_IOC_REQBUFS: primary({first_err}) fallback({})",
+                            io::Error::last_os_error()
+                        ),
+                    ));
+                }
             }
 
             for idx in 0..4u32 {
@@ -1210,18 +1174,11 @@ pub mod linux_x5 {
                         format!("ion mmap[{idx}]: {err}"),
                     ));
                 }
-                let mut fi = FrameInfo::default();
-                fi.bufferindex = idx as i32;
-                fi.num_planes = 1;
-                fi.internal_buf = 1;
-                fi.is_contig = 1;
-                fi.ion_id[0] = share_id;
                 dev.buffers.push(MappedIonBuf {
                     ptr: mapped.cast::<u8>(),
                     len: plane_size,
                     hb_fd: map_data.hb_fd,
                     ion_handle: imp.handle,
-                    frame_info: fi,
                 });
             }
 
@@ -1232,10 +1189,38 @@ pub mod linux_x5 {
                 ));
             }
 
-            for buf in &dev.buffers {
-                let _ = unsafe { libc::ioctl(dev.cap_fd, VIO_IOC_QBUF, &buf.frame_info) };
+            let mipi_cfg = MipiHostCfg {
+                phy: 0,
+                lane: 1,
+                datatype: HW_FORMAT_RAW10 as u16,
+                fps: 30,
+                mclk: 1,
+                mipiclk: 1200,
+                width: width as u16,
+                height: height as u16,
+                linelenth: 1400,
+                framelenth: 1500,
+                settle: 20,
+                ppi_pg: 0,
+                hsa_time: 0,
+                hbp_time: 0,
+                hsd_time: 0,
+                channel_num: 1,
+                channel_sel: [0, 0, 0, 0],
+            };
+            let mut inter = VinInterAttr::default();
+            inter.mipi_inter_attr.attr_valid = 1;
+            inter.mipi_inter_attr.attach = 1;
+            inter.mipi_inter_attr.rx_enable = 1;
+            inter.mipi_inter_attr.rx_attr = mipi_cfg;
+            if unsafe { libc::ioctl(dev.src_fd, VIO_IOC_SET_INTER_ATTR, &inter) } < 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("VIO_IOC_SET_INTER_ATTR: {}", io::Error::last_os_error()),
+                ));
             }
 
+            // Do not call VIO_IOC_QBUF before VIO_IOC_START: vpf_video_start queues internal buffers automatically.
             if unsafe { libc::ioctl(dev.cap_fd, VIO_IOC_START, &flow_id) } < 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
@@ -1246,12 +1231,6 @@ pub mod linux_x5 {
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
                     format!("src VIO_IOC_START: {}", io::Error::last_os_error()),
-                ));
-            }
-            if dev.mipi_direct && unsafe { libc::ioctl(dev.mipi_fd, MIPIHOSTIOC_START, 0) } < 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("MIPIHOSTIOC_START: {}", io::Error::last_os_error()),
                 ));
             }
             dev.streaming = true;
@@ -1358,34 +1337,39 @@ pub mod linux_x5 {
 
     impl Drop for X5VpfCapture {
         fn drop(&mut self) {
-            let _ = i2c_write_seq16(self.slot.i2c_bus, self.i2c_addr, &[(0x0100, 0x00)]);
+            if self.i2c_addr != 0 {
+                let _ = i2c_write_seq16(self.slot.i2c_bus, self.i2c_addr, &[(0x0100, 0x00)]);
+            }
             if self.streaming {
-                if self.mipi_direct {
-                    let _ = unsafe { libc::ioctl(self.mipi_fd, MIPIHOSTIOC_STOP, 0) };
-                }
                 let _ = unsafe { libc::ioctl(self.src_fd, VIO_IOC_STOP, &self.flow_id) };
                 let _ = unsafe { libc::ioctl(self.cap_fd, VIO_IOC_STOP, &self.flow_id) };
                 self.streaming = false;
-            }
-            if self.mipi_direct {
-                let _ = unsafe { libc::ioctl(self.mipi_fd, MIPIHOSTIOC_DEINIT, 0) };
             }
             for b in self.buffers.drain(..) {
                 unsafe {
                     libc::munmap(b.ptr.cast(), b.len);
                     libc::close(b.hb_fd);
-                    let hd = IonHandleData {
-                        handle: b.ion_handle,
-                    };
-                    let _ = libc::ioctl(self.ion_fd, ION_IOC_FREE, &hd);
+                    if self.ion_fd >= 0 {
+                        let hd = IonHandleData {
+                            handle: b.ion_handle,
+                        };
+                        let _ = libc::ioctl(self.ion_fd, ION_IOC_FREE, &hd);
+                    }
                 }
             }
             unsafe {
-                libc::close(self.ion_fd);
-                libc::close(self.cap_fd);
-                libc::close(self.src_fd);
-                libc::close(self.flow_fd);
-                libc::close(self.mipi_fd);
+                if self.ion_fd >= 0 {
+                    libc::close(self.ion_fd);
+                }
+                if self.cap_fd >= 0 {
+                    libc::close(self.cap_fd);
+                }
+                if self.src_fd >= 0 {
+                    libc::close(self.src_fd);
+                }
+                if self.flow_fd >= 0 {
+                    libc::close(self.flow_fd);
+                }
             }
         }
     }
