@@ -131,6 +131,10 @@ const HEADLAMP_MIN_ON_S: f64 = 15.0;
 const MANUAL_DRIVE_HEADLAMP_HOLD_S: f64 = 3.0;
 const HEADLAMP_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Stock `MN232/frontend.yaml` `preprocess.min_xy_distance = 0.3` m around the AK1 dome,
+/// removing close-range chassis/hood/turret self-reflections before body projection.
+const AK1_MIN_XY_DISTANCE_M: f32 = 0.30;
+
 #[derive(Debug, Default)]
 struct AutoHeadlampController {
     dark_accum_s: f64,
@@ -522,11 +526,11 @@ impl NativeHardwareBackend {
         };
         let guess = self.ekf.pose();
         let opts = NdtAlignOptions {
-            max_translation_drift_m: Some(1.25),
+            max_translation_drift_m: Some(0.35),
             ..NdtAlignOptions::default()
         };
         let mut best: Option<libremotion_nav::NdtAlignmentResult> = None;
-        for dyaw_deg in [0.0_f64, 15.0, -15.0, 30.0, -30.0] {
+        for dyaw_deg in [0.0_f64, 6.0, -6.0] {
             let seed = Pose3D::from_xyz_rpy(
                 guess.x,
                 guess.y,
@@ -537,9 +541,14 @@ impl NativeHardwareBackend {
             );
             let res = ndt.align_scan_with_options(body_scan, seed, &opts);
             let drift = (res.pose.x - guess.x).hypot(res.pose.y - guess.y);
+            let dyaw = (res.pose.yaw - guess.yaw)
+                .sin()
+                .atan2((res.pose.yaw - guess.yaw).cos())
+                .abs();
             if res.converged
-                && res.correspondence_ratio >= 0.30
-                && drift <= 1.50
+                && res.correspondence_ratio >= 0.35
+                && drift <= 0.40
+                && dyaw <= 10.0_f64.to_radians()
                 && self.is_valid_garden_pose(res.pose.x, res.pose.y)
             {
                 let replace = best.as_ref().map_or(true, |b| res.score > b.score);
@@ -921,10 +930,20 @@ impl NativeHardwareBackend {
             if !raw_scan.is_empty() {
                 self.last_lidar_scan_at = Some(Instant::now());
             }
+            let filtered_raw: Vec<[f32; 3]> = raw_scan
+                .into_iter()
+                .filter(|p| p[0].hypot(p[1]) >= AK1_MIN_XY_DISTANCE_M)
+                .collect();
+            if filtered_raw.is_empty() {
+                continue;
+            }
             let body_scan = if let Some(ref t) = self.body_t_lidar {
-                raw_scan.into_iter().map(|p| t.transform_point(p)).collect()
+                filtered_raw
+                    .into_iter()
+                    .map(|p| t.transform_point(p))
+                    .collect()
             } else {
-                raw_scan
+                filtered_raw
             };
             let directive = self.shield.evaluate(&body_scan);
             self.last_nearest_obstacle_m = directive.nearest_obstacle_m;

@@ -338,6 +338,10 @@ impl EkfPoseEstimator {
             .clamp(self.config.ndt_ang_std_floor_rad, self.config.ndt_ang_std_ceil_rad);
             r_diag[i] = std * std;
         }
+        // Keep vertical and tilt NDT terms softly weighted so turf vibration never rejects planar fixes.
+        r_diag[2] = r_diag[2].max(0.0064);
+        r_diag[3] = r_diag[3].max(0.0036);
+        r_diag[4] = r_diag[4].max(0.0036);
 
         // H = [I_6 | 0], so S = P[0..6, 0..6] + R.
         let mut s = [[0.0f64; 6]; 6];
@@ -474,6 +478,11 @@ impl EkfPoseEstimator {
             }
         }
         symmetrize_cov(&mut self.cov);
+        if idx == 3 || idx == 4 {
+            // Prevent 200 Hz accelerometer updates from collapsing roll/pitch variance below ~(2 deg)^2
+            // during turf vibration, which would cause 6-DOF NDT Mahalanobis rejections.
+            self.cov[idx][idx] = self.cov[idx][idx].max(0.0012);
+        }
     }
 }
 
@@ -595,5 +604,34 @@ mod tests {
             "bias={}",
             ekf.gyro_z_bias()
         );
+    }
+
+    #[test]
+    fn moving_turf_pitch_vibration_does_not_reject_planar_ndt() {
+        let mut ekf = EkfPoseEstimator::new(Pose3D::identity());
+        let mut x_true = 0.0;
+        for step in 0..400u32 {
+            let ripple = if (step / 20) % 2 == 0 { 0.6 } else { -0.6 };
+            ekf.update_imu(0.005, [ripple, 0.0, GRAVITY_MPS2], [0.0, 0.0, 0.0]);
+            x_true += 0.20 * 0.005;
+            if (step + 1) % 4 == 0 {
+                ekf.update_wheel_odom(0.02, 0.20, 0.0);
+            }
+            if (step + 1) % 20 == 0 {
+                let meas = NdtAlignmentResult {
+                    pose: Pose3D::from_xyz_rpy(x_true, 0.0, 0.0, 0.0, 0.0, 0.0),
+                    score: 1.6,
+                    correspondence_ratio: 0.85,
+                    iterations: 4,
+                    converged: true,
+                    info_diag: [800.0, 800.0, 600.0, 400.0, 400.0, 1200.0],
+                };
+                assert!(
+                    ekf.update_ndt(&meas),
+                    "planar NDT rejected under turf pitch ripple at step {step}"
+                );
+            }
+        }
+        assert!(ekf.confidence() > 0.75, "conf={}", ekf.confidence());
     }
 }

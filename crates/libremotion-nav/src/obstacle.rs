@@ -149,7 +149,7 @@ impl ObstacleShield {
             let xr = x - cfg.robot_center_x_m;
             if xr.abs() <= half_len
                 && y.abs() <= half_width
-                && z <= cfg.ground_z_m + cfg.robot_height_m
+                && z <= cfg.ground_z_m + cfg.robot_height_m + 0.15
             {
                 continue;
             }
@@ -298,7 +298,7 @@ impl ObstacleShield {
             let xr = x - cfg.robot_center_x_m;
             if xr.abs() <= half_len
                 && y.abs() <= half_width
-                && z <= cfg.ground_z_m + cfg.robot_height_m
+                && z <= cfg.ground_z_m + cfg.robot_height_m + 0.15
             {
                 continue;
             }
@@ -427,7 +427,7 @@ impl ObstacleShield {
             let xr = x - cfg.robot_center_x_m;
             if xr.abs() <= half_len
                 && y.abs() <= half_width
-                && z <= cfg.ground_z_m + cfg.robot_height_m
+                && z <= cfg.ground_z_m + cfg.robot_height_m + 0.15
             {
                 continue;
             }
