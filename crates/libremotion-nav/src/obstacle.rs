@@ -122,6 +122,20 @@ impl ObstacleShield {
         Self { config }
     }
 
+    #[inline]
+    fn is_self_body(&self, xr: f64, y: f64, z: f64) -> bool {
+        let cfg = &self.config;
+        let half_len = cfg.robot_length_m * 0.5;
+        let half_width = cfg.robot_width_m * 0.5;
+        // Enclose rear dock-contact overhang (~-0.16 m behind rear axle on MN260),
+        // front bumper (bumperOffsetDis = 0.47 m), and wheel fenders while keeping
+        // edge_dist referenced to the nominal robot_length_m / robot_width_m box.
+        xr >= -(half_len + 0.075)
+            && xr <= half_len + 0.025
+            && y.abs() <= half_width + 0.040
+            && z <= cfg.ground_z_m + cfg.robot_height_m + 0.20
+    }
+
     /// Compute nearest obstacle distance (meters from the robot footprint edge)
     /// for `[Front, Left, Right, Rear]`.
     pub fn nearest_by_sector(&self, body_scan: &[[f32; 3]]) -> [f32; 4] {
@@ -147,10 +161,7 @@ impl ObstacleShield {
             }
             // Filter self-reflections inside the robot body box.
             let xr = x - cfg.robot_center_x_m;
-            if xr.abs() <= half_len
-                && y.abs() <= half_width
-                && z <= cfg.ground_z_m + cfg.robot_height_m + 0.15
-            {
+            if self.is_self_body(xr, y, z) {
                 continue;
             }
 
@@ -296,10 +307,7 @@ impl ObstacleShield {
                 continue;
             }
             let xr = x - cfg.robot_center_x_m;
-            if xr.abs() <= half_len
-                && y.abs() <= half_width
-                && z <= cfg.ground_z_m + cfg.robot_height_m + 0.15
-            {
+            if self.is_self_body(xr, y, z) {
                 continue;
             }
             let angle = y.atan2(xr);
@@ -425,10 +433,7 @@ impl ObstacleShield {
                 continue;
             }
             let xr = x - cfg.robot_center_x_m;
-            if xr.abs() <= half_len
-                && y.abs() <= half_width
-                && z <= cfg.ground_z_m + cfg.robot_height_m + 0.15
-            {
+            if self.is_self_body(xr, y, z) {
                 continue;
             }
 
@@ -653,5 +658,18 @@ mod tests {
         assert_eq!(d_rear_on.blocked_sector, Some(Sector::Rear));
         let d_rear_off = shield.evaluate_directional(&rear_obj, true, false);
         assert!(!d_rear_off.emergency_stop);
+    }
+
+    #[test]
+    fn yuka_mini2_rear_overhang_and_bumper_self_hits_are_filtered() {
+        let shield = ObstacleShield::new(ObstacleShieldConfig::yuka_mini2());
+        let self_hits = [
+            [-0.16f32, 0.0, 0.14],
+            [0.47, 0.0, 0.14],
+            [0.10, 0.23, 0.14],
+        ];
+        let d = shield.evaluate(&self_hits);
+        assert!(!d.emergency_stop);
+        assert!(d.nearest_obstacle_m.is_infinite());
     }
 }

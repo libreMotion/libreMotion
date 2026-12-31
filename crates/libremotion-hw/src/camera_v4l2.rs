@@ -1084,20 +1084,22 @@ pub fn render_triage_snapshot_png(
                 fill_rect_rgba(&mut rgba, uw, uh, tx as i32 - 1, ty as i32 - 1, tx as i32 + 1, ty as i32 + 1, col);
             }
         }
-        // Highlight front cluster bounding box in both panes.
-        let c = &ctx.cluster;
-        let cx0 = (200.0 - (c.max_xyz[1] / c.min_xyz[0].max(0.2)) * 180.0).clamp(10.0, 389.0) as i32;
-        let cx1 = (200.0 - (c.min_xyz[1] / c.min_xyz[0].max(0.2)) * 180.0).clamp(10.0, 389.0) as i32;
-        let cy0 = (240.0 - ((c.max_xyz[2] - 0.22) / c.min_xyz[0].max(0.2)) * 180.0).clamp(32.0, 500.0) as i32;
-        let cy1 = (240.0 - ((c.min_xyz[2] - 0.22) / c.min_xyz[0].max(0.2)) * 180.0).clamp(32.0, 500.0) as i32;
-        draw_rect_outline_rgba(&mut rgba, uw, uh, cx0 - 6, cy0 - 6, cx1 + 6, cy1 + 6, 2, [239, 68, 68, 255]);
+        // Highlight front cluster bounding box in both panes when an obstacle exists.
+        if ctx.cluster.point_count > 0 {
+            let c = &ctx.cluster;
+            let cx0 = (200.0 - (c.max_xyz[1] / c.min_xyz[0].max(0.2)) * 180.0).clamp(10.0, 389.0) as i32;
+            let cx1 = (200.0 - (c.min_xyz[1] / c.min_xyz[0].max(0.2)) * 180.0).clamp(10.0, 389.0) as i32;
+            let cy0 = (240.0 - ((c.max_xyz[2] - 0.22) / c.min_xyz[0].max(0.2)) * 180.0).clamp(32.0, 500.0) as i32;
+            let cy1 = (240.0 - ((c.min_xyz[2] - 0.22) / c.min_xyz[0].max(0.2)) * 180.0).clamp(32.0, 500.0) as i32;
+            draw_rect_outline_rgba(&mut rgba, uw, uh, cx0 - 6, cy0 - 6, cx1 + 6, cy1 + 6, 2, [239, 68, 68, 255]);
+            let bx0 = (ox - c.max_xyz[1] * scale) as i32 - 4;
+            let bx1 = (ox - c.min_xyz[1] * scale) as i32 + 4;
+            let by0 = (oy - c.max_xyz[0] * scale) as i32 - 4;
+            let by1 = (oy - c.min_xyz[0] * scale) as i32 + 4;
+            draw_rect_outline_rgba(&mut rgba, uw, uh, bx0, by0, bx1, by1, 2, [239, 68, 68, 255]);
+        }
         draw_text_5x7(&mut rgba, uw, uh, 12, 34, "LIDAR FRONT VIEW (NO LIVE CAM0)", 1, [203, 213, 225, 255], Some([11, 16, 23, 200]));
         draw_text_5x7(&mut rgba, uw, uh, 412, 34, "TOP-DOWN BODY FRAME", 1, [203, 213, 225, 255], Some([11, 16, 23, 200]));
-        let bx0 = (ox - c.max_xyz[1] * scale) as i32 - 4;
-        let bx1 = (ox - c.min_xyz[1] * scale) as i32 + 4;
-        let by0 = (oy - c.max_xyz[0] * scale) as i32 - 4;
-        let by1 = (oy - c.min_xyz[0] * scale) as i32 + 4;
-        draw_rect_outline_rgba(&mut rgba, uw, uh, bx0, by0, bx1, by1, 2, [239, 68, 68, 255]);
         (uw, uh, rgba, "synthetic_lidar_snapshot".to_string())
     };
 
@@ -1127,53 +1129,65 @@ pub fn render_triage_snapshot_png(
                     }
                 }
             }
-            let c = &ctx.cluster;
-            let mut min_u = f64::INFINITY;
-            let mut max_u = f64::NEG_INFINITY;
-            let mut min_v = f64::INFINITY;
-            let mut max_v = f64::NEG_INFINITY;
-            for x in [c.min_xyz[0], c.max_xyz[0]] {
-                for y in [c.min_xyz[1], c.max_xyz[1]] {
-                    for z in [c.min_xyz[2], c.max_xyz[2]] {
-                        let pc = cam0_t_body.transform_point_f64([x as f64, y as f64, z as f64]);
-                        if pc[2] > 0.10 {
-                            if let Some([u, v]) = calib.cam0.project(pc) {
-                                min_u = min_u.min(u);
-                                max_u = max_u.max(u);
-                                min_v = min_v.min(v);
-                                max_v = max_v.max(v);
+            if ctx.cluster.point_count > 0 {
+                let c = &ctx.cluster;
+                let mut min_u = f64::INFINITY;
+                let mut max_u = f64::NEG_INFINITY;
+                let mut min_v = f64::INFINITY;
+                let mut max_v = f64::NEG_INFINITY;
+                for x in [c.min_xyz[0], c.max_xyz[0]] {
+                    for y in [c.min_xyz[1], c.max_xyz[1]] {
+                        for z in [c.min_xyz[2], c.max_xyz[2]] {
+                            let pc = cam0_t_body.transform_point_f64([x as f64, y as f64, z as f64]);
+                            if pc[2] > 0.10 {
+                                if let Some([u, v]) = calib.cam0.project(pc) {
+                                    min_u = min_u.min(u);
+                                    max_u = max_u.max(u);
+                                    min_v = min_v.min(v);
+                                    max_v = max_v.max(v);
+                                }
                             }
                         }
                     }
                 }
-            }
-            if min_u.is_finite() && max_u.is_finite() && min_v.is_finite() && max_v.is_finite() {
-                draw_rect_outline_rgba(
-                    &mut buf,
-                    w,
-                    h,
-                    (min_u as i32 - 8).max(4),
-                    (min_v as i32 - 8).max(24),
-                    (max_u as i32 + 8).min(w as i32 - 5),
-                    (max_v as i32 + 8).min(h as i32 - 5),
-                    2,
-                    [239, 68, 68, 255],
-                );
+                if min_u.is_finite() && max_u.is_finite() && min_v.is_finite() && max_v.is_finite() {
+                    draw_rect_outline_rgba(
+                        &mut buf,
+                        w,
+                        h,
+                        (min_u as i32 - 8).max(4),
+                        (min_v as i32 - 8).max(24),
+                        (max_u as i32 + 8).min(w as i32 - 5),
+                        (max_v as i32 + 8).min(h as i32 - 5),
+                        2,
+                        [239, 68, 68, 255],
+                    );
+                }
             }
         }
     }
 
     // Top telemetry HUD bar.
     fill_rect_rgba(&mut buf, w, h, 0, 0, w as i32 - 1, 22, [11, 16, 23, 220]);
-    let hud = format!(
-        "D={:.2}M H={:.2}M PTS={} X={:.2} Y={:.2} SRC={}",
-        ctx.cluster.edge_distance_m,
-        ctx.cluster.height_above_ground_m,
-        ctx.cluster.point_count,
-        ctx.pose.x,
-        ctx.pose.y,
-        source.to_ascii_uppercase()
-    );
+    let hud = if ctx.cluster.point_count > 0 {
+        format!(
+            "D={:.2}M H={:.2}M PTS={} X={:.2} Y={:.2} SRC={}",
+            ctx.cluster.edge_distance_m,
+            ctx.cluster.height_above_ground_m,
+            ctx.cluster.point_count,
+            ctx.pose.x,
+            ctx.pose.y,
+            source.to_ascii_uppercase()
+        )
+    } else {
+        format!(
+            "CLEAR D={:.2}M X={:.2} Y={:.2} SRC={}",
+            ctx.cluster.edge_distance_m.min(99.9),
+            ctx.pose.x,
+            ctx.pose.y,
+            source.to_ascii_uppercase()
+        )
+    };
     draw_text_5x7(&mut buf, w, h, 8, 7, &hud, 1, [226, 232, 240, 255], None);
 
     (encode_rgba_png(w as u32, h as u32, &buf), source)

@@ -354,6 +354,10 @@ pub struct NdtAlignOptions {
     pub min_correspondence_ratio: f32,
     /// Optional XY translation bound relative to `initial_guess` (meters).
     pub max_translation_drift_m: Option<f64>,
+    /// Optional upper bound on voxel grid resolution (meters) so tracking skips coarse pull.
+    pub max_grid_resolution_m: Option<f64>,
+    /// Optional Z translation bound relative to `initial_guess` (meters).
+    pub max_z_drift_m: Option<f64>,
 }
 
 impl Default for NdtAlignOptions {
@@ -367,6 +371,8 @@ impl Default for NdtAlignOptions {
             convergence_rotation_rad: 3e-4,
             min_correspondence_ratio: 0.20,
             max_translation_drift_m: None,
+            max_grid_resolution_m: None,
+            max_z_drift_m: None,
         }
     }
 }
@@ -415,6 +421,25 @@ impl MultiResNdtMap {
 
     pub fn align_scan(&self, body_scan: &[[f32; 3]], initial_guess: Pose3D) -> NdtAlignmentResult {
         self.align_scan_with_options(body_scan, initial_guess, &NdtAlignOptions::default())
+    }
+
+    /// Fine-grid online tracking alignment matching stock `base/frontend.yaml` (`p2d_ndt` at 1.0 m).
+    /// Skips coarse 4.0 m / 2.0 m voxels and bounds Z drift so flat lawn scans never pull pose sideways.
+    pub fn align_scan_tracking(
+        &self,
+        body_scan: &[[f32; 3]],
+        initial_guess: Pose3D,
+    ) -> NdtAlignmentResult {
+        let opts = NdtAlignOptions {
+            max_grid_resolution_m: Some(1.25),
+            max_iterations_per_level: 12,
+            max_step_translation_m: 0.15,
+            max_step_rotation_rad: 0.08,
+            max_translation_drift_m: Some(0.22),
+            max_z_drift_m: Some(0.08),
+            ..NdtAlignOptions::default()
+        };
+        self.align_scan_with_options(body_scan, initial_guess, &opts)
     }
 
     /// Score only elevated 3D structure (walls, hedges, trees with `body_z >= min_body_z`)
@@ -497,6 +522,11 @@ impl MultiResNdtMap {
                 continue;
             }
             let res = grid.resolution();
+            if let Some(max_res) = opts.max_grid_resolution_m {
+                if res > max_res + 1e-6 && level_idx + 1 < num_levels {
+                    continue;
+                }
+            }
             // 27-neighbor search at coarsest scale (res >= 4.0 m); 7-neighbor (self + 6) at finer scales.
             let use_27 = res >= 4.0;
             // Adaptive scan downsampling keeps registration fast while uniformly covering the scan.
@@ -617,6 +647,9 @@ impl MultiResNdtMap {
                             cand_t.x = anchor.x + dx * scale;
                             cand_t.y = anchor.y + dy * scale;
                         }
+                    }
+                    if let Some(max_z) = opts.max_z_drift_m {
+                        cand_t.z = cand_t.z.clamp(anchor.z - max_z, anchor.z + max_z);
                     }
                     let cand_score =
                         evaluate_score_only(grid, &downsampled, &cand_rot, cand_t, d1, d2, use_27);
@@ -1161,5 +1194,31 @@ mod tests {
                 yaw_err_deg
             );
         }
+    }
+
+    #[test]
+    fn tracking_ndt_skips_coarse_4m_pull_and_bounds_z() {
+        let pcd_path = backup_map_dir().join("global_map.pcd");
+        let mut cloud = PointCloud::from_file(&pcd_path).expect("load global_map.pcd");
+        cloud.transform_mn260_w_imu_to_w_body();
+        let ndt = MultiResNdtMap::from_point_cloud(&cloud);
+
+        let gt = Pose3D::from_xyz_rpy(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let scan = extract_local_body_scan(&cloud, gt, 18.0);
+        let guess = Pose3D::from_xyz_rpy(0.06, -0.05, 0.02, 0.0, 0.0, 2.0_f64.to_radians());
+        let res = ndt.align_scan_tracking(&scan, guess);
+        assert!(res.converged, "tracking NDT did not converge");
+        assert!(
+            (res.pose.z - guess.z).abs() <= 0.08 + 1e-6,
+            "z drift exceeded bound: {} -> {}",
+            guess.z,
+            res.pose.z
+        );
+        assert!(
+            (res.pose.x - gt.x).hypot(res.pose.y - gt.y) < 0.05,
+            "xy error too large: ({}, {})",
+            res.pose.x,
+            res.pose.y
+        );
     }
 }

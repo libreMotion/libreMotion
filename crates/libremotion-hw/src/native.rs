@@ -253,8 +253,10 @@ pub struct NativeHardwareBackend {
     sc_db: Option<ScanContextDb>,
     initial_reloc_done: bool,
     ndt_reject_streak: u32,
+    stationary_ndt_settled: bool,
     last_body_scan: Vec<[f32; 3]>,
     last_nearest_obstacle_m: f32,
+    last_obstacle_sectors_m: [f32; 4],
     last_cte_m: f32,
     last_nav_phase: NavPhase,
     mcu_frames_rx: u64,
@@ -401,8 +403,10 @@ impl NativeHardwareBackend {
             sc_db: None,
             initial_reloc_done: false,
             ndt_reject_streak: 0,
+            stationary_ndt_settled: false,
             last_body_scan: Vec::new(),
             last_nearest_obstacle_m: f32::INFINITY,
+            last_obstacle_sectors_m: [f32::INFINITY; 4],
             last_cte_m: 0.0,
             last_nav_phase: NavPhase::Idle,
             mcu_frames_rx: 0,
@@ -520,6 +524,7 @@ impl NativeHardwareBackend {
 
     fn recover_local_ndt(&mut self, body_scan: &[[f32; 3]]) {
         self.ndt_reject_streak = 0;
+        self.stationary_ndt_settled = false;
         self.ensure_ndt_ready();
         let Some(ndt) = self.ndt_map.as_ref() else {
             return;
@@ -527,6 +532,8 @@ impl NativeHardwareBackend {
         let guess = self.ekf.pose();
         let opts = NdtAlignOptions {
             max_translation_drift_m: Some(0.35),
+            max_grid_resolution_m: Some(2.05),
+            max_z_drift_m: Some(0.10),
             ..NdtAlignOptions::default()
         };
         let mut best: Option<libremotion_nav::NdtAlignmentResult> = None;
@@ -945,6 +952,7 @@ impl NativeHardwareBackend {
             } else {
                 filtered_raw
             };
+            self.last_obstacle_sectors_m = self.shield.nearest_by_sector(&body_scan);
             let directive = self.shield.evaluate(&body_scan);
             self.last_nearest_obstacle_m = directive.nearest_obstacle_m;
             self.ensure_ndt_ready();
@@ -997,16 +1005,27 @@ impl NativeHardwareBackend {
                             self.ndt_reject_streak = 0;
                         }
                     } else {
-                        let aligned = ndt.align_scan(&body_scan, guess);
-                        if self.ekf.update_ndt(&aligned) {
-                            self.ndt_reject_streak = 0;
-                        } else {
-                            self.ndt_reject_streak = self.ndt_reject_streak.saturating_add(1);
-                            if self.is_stationary()
-                                && self.ndt_reject_streak >= 15
-                                && body_scan.len() >= 1800
+                        let stationary = self.is_stationary();
+                        if !stationary {
+                            self.stationary_ndt_settled = false;
+                        }
+                        if !(stationary && self.stationary_ndt_settled) {
+                            let aligned = ndt.align_scan_tracking(&body_scan, guess);
+                            if self.is_valid_garden_pose(aligned.pose.x, aligned.pose.y)
+                                && self.ekf.update_ndt(&aligned)
                             {
-                                self.recover_local_ndt(&body_scan);
+                                self.ndt_reject_streak = 0;
+                                if stationary {
+                                    self.stationary_ndt_settled = true;
+                                }
+                            } else {
+                                self.ndt_reject_streak = self.ndt_reject_streak.saturating_add(1);
+                                if stationary
+                                    && self.ndt_reject_streak >= 15
+                                    && body_scan.len() >= 1800
+                                {
+                                    self.recover_local_ndt(&body_scan);
+                                }
                             }
                         }
                     }
@@ -1806,6 +1825,7 @@ impl HardwareBackend for NativeHardwareBackend {
                     "charge_mos_state": self.last_chassis_state.charge_mos_state,
                     "ir_sensor_pair": self.last_chassis_state.sensor_pair,
                     "ir_raw_2f": self.last_chassis_state.raw_sensors_2f,
+                    "obstacle_sectors_m": self.last_obstacle_sectors_m.map(|v| if v.is_finite() { v } else { 99.9 }),
                     "has_maintain": self.last_maintain.is_some(),
                     "headlights_active": self.headlamp_hw_active.unwrap_or(false),
                     "boot_slot": crate::ab_slot::detect_slot_from_cmdline().ok().map(|s| s.as_str()),
@@ -1816,6 +1836,7 @@ impl HardwareBackend for NativeHardwareBackend {
     }
 
     fn relocalize(&mut self) -> Result<serde_json::Value, HardwareError> {
+        self.stationary_ndt_settled = false;
         if self.devices_ready() && self.last_body_scan.len() >= 40 {
             self.ensure_ndt_ready();
             if self.ndt_map.is_none() {
@@ -1902,13 +1923,17 @@ impl HardwareBackend for NativeHardwareBackend {
                 .shield
                 .extract_front_cluster(&self.last_body_scan)
                 .unwrap_or(ObstacleCluster {
-                    min_xyz: [0.55, -0.18, 0.08],
-                    max_xyz: [0.85, 0.18, 0.34],
-                    centroid_body: [0.70, 0.0, 0.21],
-                    approx_radius_m: 0.22,
-                    height_above_ground_m: 0.34,
-                    edge_distance_m: 0.35,
-                    point_count: self.last_body_scan.len().max(12),
+                    min_xyz: [0.0; 3],
+                    max_xyz: [0.0; 3],
+                    centroid_body: [0.0; 3],
+                    approx_radius_m: 0.0,
+                    height_above_ground_m: 0.0,
+                    edge_distance_m: if self.last_obstacle_sectors_m[0].is_finite() {
+                        self.last_obstacle_sectors_m[0]
+                    } else {
+                        99.9
+                    },
+                    point_count: 0,
                 });
             let (sy, cy) = p.yaw.sin_cos();
             let world_xy = [
