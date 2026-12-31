@@ -988,35 +988,42 @@ impl NativeHardwareBackend {
                 if body_scan.len() >= 40 {
                     let guess = self.ekf.pose();
                     if self.last_chassis_state.charge_state != 0 && self.is_stationary() {
-                        let ch = &self.shadow.garden().charger_pose.charge_pos_0;
-                        let dyaw = (guess.yaw - ch.yaw)
-                            .sin()
-                            .atan2((guess.yaw - ch.yaw).cos());
-                        let dock_yaw = if dyaw.abs() <= 25.0_f64.to_radians() {
-                            guess.yaw
-                        } else {
-                            ch.yaw
-                        };
-                        let dock_seed = Pose3D::from_xyz_rpy(
-                            ch.x,
-                            ch.y,
-                            guess.z,
-                            guess.roll,
-                            guess.pitch,
-                            dock_yaw,
-                        );
-                        let opts = NdtAlignOptions {
-                            max_translation_drift_m: Some(0.35),
-                            ..NdtAlignOptions::default()
-                        };
-                        let aligned = ndt.align_scan_with_options(&body_scan, dock_seed, &opts);
-                        let aligned_dyaw = (aligned.pose.yaw - ch.yaw)
-                            .sin()
-                            .atan2((aligned.pose.yaw - ch.yaw).cos());
-                        if aligned_dyaw.abs() <= 25.0_f64.to_radians()
-                            && self.ekf.update_ndt(&aligned)
-                        {
-                            self.ndt_reject_streak = 0;
+                        if !self.stationary_ndt_settled {
+                            let ch = &self.shadow.garden().charger_pose.charge_pos_0;
+                            let dyaw = (guess.yaw - ch.yaw)
+                                .sin()
+                                .atan2((guess.yaw - ch.yaw).cos());
+                            let dock_yaw = if dyaw.abs() <= 12.0_f64.to_radians() {
+                                guess.yaw
+                            } else {
+                                ch.yaw
+                            };
+                            let dock_seed = Pose3D::from_xyz_rpy(
+                                ch.x,
+                                ch.y,
+                                guess.z,
+                                guess.roll,
+                                guess.pitch,
+                                dock_yaw,
+                            );
+                            let opts = NdtAlignOptions {
+                                max_grid_resolution_m: Some(1.25),
+                                max_translation_drift_m: Some(0.12),
+                                max_z_drift_m: Some(0.03),
+                                ..NdtAlignOptions::default()
+                            };
+                            let aligned = ndt.align_scan_with_options(&body_scan, dock_seed, &opts);
+                            let aligned_dyaw = (aligned.pose.yaw - ch.yaw)
+                                .sin()
+                                .atan2((aligned.pose.yaw - ch.yaw).cos());
+                            if aligned_dyaw.abs() <= 12.0_f64.to_radians()
+                                && self.ekf.update_ndt(&aligned)
+                            {
+                                self.ndt_reject_streak = 0;
+                                if body_scan.len() >= 1200 {
+                                    self.stationary_ndt_settled = true;
+                                }
+                            }
                         }
                     } else {
                         let stationary = self.is_stationary();

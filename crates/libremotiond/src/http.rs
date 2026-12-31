@@ -6,8 +6,8 @@ use libremotion_hw::{
 use libremotion_mammotion::config::DEFAULT_PAIRING_WINDOW_SEC;
 use libremotion_mammotion::{perform_safe_user_reset, MammotionCompatController};
 use libremotion_map::{
-    render_map_png, BackupBundle, ConnectRoadFile, ElementsFile, NoMowerPeriodFile, PlanOptions,
-    RenderOptions, RobotMarker, TaskScheduleFile,
+    optimize_garden_boundaries, render_map_png, BackupBundle, ConnectRoadFile, ElementsFile,
+    NoMowerPeriodFile, PlanOptions, RenderOptions, RobotMarker, TaskScheduleFile,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -581,6 +581,83 @@ async fn handle_connection(
                 })
             };
             write_json(&mut stream, 200, &payload).await
+        }
+        ("POST", "/api/map/optimize-edges") => {
+            let apply = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("apply").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let res: Result<Value, String> = {
+                let mut guard = backend.lock().await;
+                let st = guard.get_state();
+                let opts = PlanOptions {
+                    angle_deg: st.settings.mowing_angle_deg,
+                    spacing_m: (st.settings.path_spacing_cm as f64 / 100.0).clamp(0.08, 0.50),
+                    border_laps: st.settings.border_laps,
+                    speed_mps: st.settings.mowing_speed_mps.clamp(0.10, 1.2),
+                };
+                (|| {
+                    let (plan_before, holes, walls) = {
+                        let g = guard.garden();
+                        if let Some(z0) = g.zones.elements.first() {
+                            let hs = g.zone_holes(z0.id);
+                            let ws = g.virtual_wall_polylines();
+                            let pb = libremotion_map::plan_coverage(
+                                Some(z0.id),
+                                &z0.polygon(),
+                                &hs,
+                                &ws,
+                                &opts,
+                            );
+                            (Some(pb), hs, ws)
+                        } else {
+                            (None, Vec::new(), Vec::new())
+                        }
+                    };
+                    let opt =
+                        optimize_garden_boundaries(guard.garden()).map_err(|e| e.to_string())?;
+                    let plan_after = opt.zones.elements.first().map(|z0| {
+                        libremotion_map::plan_coverage(
+                            Some(z0.id),
+                            &z0.polygon(),
+                            &holes,
+                            &walls,
+                            &opts,
+                        )
+                    });
+                    let plan_summary = |p: &libremotion_map::CoveragePlan| {
+                        let short_1m = p
+                            .stripes
+                            .iter()
+                            .filter(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1]) < 1.0)
+                            .count();
+                        json!({
+                            "stripes": p.stripes.len(),
+                            "short_stripes_lt_1m": short_1m,
+                            "total_length_m": (p.total_length_m * 10.0).round() / 10.0,
+                            "estimated_minutes": (p.estimated_minutes * 10.0).round() / 10.0,
+                            "area_m2": (p.area_m2 * 100.0).round() / 100.0,
+                        })
+                    };
+                    if apply {
+                        guard.garden_mut().zones = opt.zones;
+                        guard.garden().save_zones().map_err(|e| e.to_string())?;
+                        guard.on_garden_mutated();
+                    }
+                    Ok(json!({
+                        "ok": true,
+                        "applied": apply,
+                        "solid_obstacle_cells": opt.solid_obstacle_cells,
+                        "stats": opt.metrics,
+                        "plan_before": plan_before.as_ref().map(plan_summary),
+                        "plan_after": plan_after.as_ref().map(plan_summary),
+                    }))
+                })()
+            };
+            match res {
+                Ok(val) => write_json(&mut stream, 200, &val).await,
+                Err(e) => write_json(&mut stream, 500, &json!({"ok": false, "error": e})).await,
+            }
         }
         ("GET", "/api/map/pcd") => {
             let max_points = req

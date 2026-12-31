@@ -6,8 +6,9 @@ pub mod render;
 
 pub use automap::{
     build_bev_analysis, compile_proposed_map_diff, default_margin_for_edge_type,
-    AutoMapVlmDecision, BevAnalysis, BevEdgeCandidate, BevObstacleCandidate, EdgeMarginSummary,
-    ProjectedGroundPatch, ProposedMapDiff, VlmEdgeDecision, VlmObstacleDecision,
+    optimize_garden_boundaries, AutoMapVlmDecision, BevAnalysis, BevEdgeCandidate,
+    BevObstacleCandidate, BoundaryOptimizationResult, EdgeMarginSummary, ProjectedGroundPatch,
+    ProposedMapDiff, VlmEdgeDecision, VlmObstacleDecision, ZoneOptimizationMetrics,
 };
 pub use garden::{
     atomic_write_json, BackupBundle, ChargerPose, ChargerPoseFile, ConnectRoad, ConnectRoadFile,
@@ -19,8 +20,8 @@ pub use garden::{
 };
 pub use geometry::{
     bbox, inset_polygon_per_edge, normalize_ccw, plan_coverage, plan_coverage_with_edge_margins,
-    point_in_polygon, point_in_region, polygon_area, polygon_perimeter, polygon_signed_area,
-    polyline_length, BBox, CoveragePlan, PlanOptions, Point2,
+    point_in_polygon, point_in_region, polygon_area, polygon_is_simple, polygon_perimeter,
+    polygon_signed_area, polyline_length, BBox, CoveragePlan, PlanOptions, Point2,
 };
 pub use pcd::{PcdHeader, PointCloud};
 pub use render::{

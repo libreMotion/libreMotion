@@ -1,11 +1,12 @@
 use crate::garden::{ConnectRoad, ConnectRoadFile, ElementEntry, ElementsFile, GardenMap, MapError};
 use crate::geometry::{
-    bbox, normalize_ccw, point_in_polygon, points_to_flat, polygon_area, BBox, Point2,
+    bbox, normalize_ccw, point_in_polygon, points_to_flat, polygon_area, polygon_is_simple,
+    segments_intersect, BBox, Point2,
 };
 use crate::render::{draw_line_rgba, draw_text_5x7, encode_rgba_png, fill_rect_rgba};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -27,6 +28,34 @@ pub struct BevEdgeCandidate {
     pub midpoint: Point2,
     pub length_m: f64,
     pub default_margin_m: f64,
+    #[serde(default)]
+    pub polygon_edges: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZoneOptimizationMetrics {
+    pub zone_id: i64,
+    pub vertices_before: usize,
+    pub vertices_after: usize,
+    pub area_before_m2: f64,
+    pub area_after_m2: f64,
+    pub perimeter_before_m: f64,
+    pub perimeter_after_m: f64,
+    pub total_abs_turn_before_deg: f64,
+    pub total_abs_turn_after_deg: f64,
+    pub zig_zag_reversals_before: usize,
+    pub zig_zag_reversals_after: usize,
+    pub median_deviation_m: f64,
+    pub p95_deviation_m: f64,
+    pub max_deviation_m: f64,
+    pub simple_after: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundaryOptimizationResult {
+    pub zones: ElementsFile,
+    pub metrics: Vec<ZoneOptimizationMetrics>,
+    pub solid_obstacle_cells: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,11 +265,14 @@ pub fn build_bev_analysis(
         }
     }
 
+    let solid_obs = build_solid_obstacle_cells(garden, global_ground_z);
+    let obstacle_polys = collect_obstacle_polygons(garden);
+
     // Fallback to existing zone polygon mask if LiDAR cloud yields too few ground cells.
     let outer_polygon = if let Some(existing) = garden.zones.elements.first() {
         let poly = existing.polygon();
         if poly.len() >= 3 {
-            simplify_rdp_closed(&normalize_ccw(&poly), 0.18, 24)
+            regularize_polygon_with_obstacles(&poly, &solid_obs, &obstacle_polys)
         } else {
             extract_outer_from_grid(&traversable, gw, gh, &bounds, res, garden)
         }
@@ -252,24 +284,7 @@ pub fn build_bev_analysis(
         return Err(MapError("unable to extract outer lawn boundary".to_string()));
     }
 
-    let edges: Vec<BevEdgeCandidate> = outer_polygon
-        .iter()
-        .enumerate()
-        .map(|(i, &start)| {
-            let end = outer_polygon[(i + 1) % outer_polygon.len()];
-            let mid = [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5];
-            let len = (end[0] - start[0]).hypot(end[1] - start[1]);
-            BevEdgeCandidate {
-                id: format!("E{}", i),
-                index: i,
-                start,
-                end,
-                midpoint: mid,
-                length_m: len,
-                default_margin_m: 0.08,
-            }
-        })
-        .collect();
+    let edges = build_macro_edges(&outer_polygon, 28.0, 28);
 
     let obstacles = extract_obstacles_from_grid(
         &obs_height,
@@ -314,8 +329,9 @@ pub fn compile_proposed_map_diff(
     analysis: &BevAnalysis,
     vlm: &AutoMapVlmDecision,
 ) -> ProposedMapDiff {
-    let mut edge_types: Vec<Value> = Vec::with_capacity(analysis.edges.len());
-    let mut edge_margins_m: Vec<f64> = Vec::with_capacity(analysis.edges.len());
+    let poly_edge_count = analysis.outer_polygon.len();
+    let mut edge_types: Vec<Value> = vec![Value::String("lawn_edge".to_string()); poly_edge_count];
+    let mut edge_margins_m: Vec<f64> = vec![0.08; poly_edge_count];
     let mut edge_summaries: Vec<EdgeMarginSummary> = Vec::with_capacity(analysis.edges.len());
 
     for edge in &analysis.edges {
@@ -328,14 +344,30 @@ pub fn compile_proposed_map_diff(
             let final_m = m.margin_m.unwrap_or(default_m).clamp(0.0, 0.40);
             (norm_type.to_string(), final_m, m.note.clone())
         } else {
-            ("lawn_edge".to_string(), edge.default_margin_m.clamp(0.0, 0.40), String::new())
+            (
+                "lawn_edge".to_string(),
+                edge.default_margin_m.clamp(0.0, 0.40),
+                String::new(),
+            )
         };
-        edge_types.push(Value::String(etype.clone()));
-        edge_margins_m.push((margin * 1000.0).round() / 1000.0);
+        let rounded_m = (margin * 1000.0).round() / 1000.0;
+        if edge.polygon_edges.is_empty() {
+            if edge.index < poly_edge_count {
+                edge_types[edge.index] = Value::String(etype.clone());
+                edge_margins_m[edge.index] = rounded_m;
+            }
+        } else {
+            for &pi in &edge.polygon_edges {
+                if pi < poly_edge_count {
+                    edge_types[pi] = Value::String(etype.clone());
+                    edge_margins_m[pi] = rounded_m;
+                }
+            }
+        }
         edge_summaries.push(EdgeMarginSummary {
             id: edge.id.clone(),
             edge_type: etype,
-            margin_m: (margin * 1000.0).round() / 1000.0,
+            margin_m: rounded_m,
             length_m: (edge.length_m * 100.0).round() / 100.0,
             note,
         });
@@ -347,6 +379,7 @@ pub fn compile_proposed_map_diff(
         vlm.zone_name.trim().to_string()
     };
 
+    let had_existing_zone = !garden.zones.elements.is_empty();
     let mut base_zone = garden
         .zones
         .elements
@@ -373,9 +406,15 @@ pub fn compile_proposed_map_diff(
         base_zone.hash = now_hash(base_zone.id.max(1) as u64);
     }
     base_zone.hash_visual = base_zone.hash;
+    // Do not double-shrink already taught user perimeters inward when applying semantic labels.
+    let margin_key = if had_existing_zone {
+        "recommended_edge_margins_m"
+    } else {
+        "edge_margins_m"
+    };
     base_zone
         .extra
-        .insert("edge_margins_m".to_string(), serde_json::json!(edge_margins_m));
+        .insert(margin_key.to_string(), serde_json::json!(edge_margins_m));
     base_zone
         .extra
         .insert("edge_types".to_string(), Value::Array(edge_types));
@@ -981,6 +1020,551 @@ fn render_bev_png(
     let _ = outer_polygon;
 
     encode_rgba_png(w as u32, h as u32, &buf)
+}
+
+pub fn optimize_garden_boundaries(
+    garden: &GardenMap,
+) -> Result<BoundaryOptimizationResult, MapError> {
+    if garden.zones.elements.is_empty() {
+        return Err(MapError("no zones available to optimize".to_string()));
+    }
+
+    let global_ground_z = estimate_global_ground_z(garden);
+    let solid_obs = build_solid_obstacle_cells(garden, global_ground_z);
+    let obstacle_polys = collect_obstacle_polygons(garden);
+
+    let mut zones = garden.zones.clone();
+    let mut metrics = Vec::with_capacity(zones.elements.len());
+    const STALE_RECORDING_KEYS: &[&str] = &[
+        "pose_semantics",
+        "pose_semantics_num",
+        "points_time",
+        "points_yaw",
+        "points_vehicle_vertices",
+        "vehicle_vertices_num",
+        "visual_points_time",
+    ];
+
+    for zone in &mut zones.elements {
+        let raw_poly = zone.polygon();
+        if raw_poly.len() < 3 {
+            continue;
+        }
+        let area_before = polygon_area(&raw_poly);
+        let perim_before = closed_perimeter(&raw_poly);
+        let (turn_before, rev_before) = turn_jitter_stats(&raw_poly);
+
+        let opt_poly = regularize_polygon_with_obstacles(&raw_poly, &solid_obs, &obstacle_polys);
+        let area_after = polygon_area(&opt_poly);
+        let perim_after = closed_perimeter(&opt_poly);
+        let (turn_after, rev_after) = turn_jitter_stats(&opt_poly);
+        let (med_d, p95_d, max_d) = deviation_stats(&raw_poly, &opt_poly);
+        let simple_after = polygon_is_simple(&opt_poly);
+
+        let flat = points_to_flat(&opt_poly);
+        zone.points = flat.clone();
+        zone.points_visual = Some(flat);
+        zone.modified = true;
+        zone.hash = now_hash(zone.id.max(1) as u64);
+        zone.hash_visual = zone.hash;
+        for key in STALE_RECORDING_KEYS {
+            zone.extra.remove(*key);
+        }
+        zone.sync_counts();
+
+        metrics.push(ZoneOptimizationMetrics {
+            zone_id: zone.id,
+            vertices_before: raw_poly.len(),
+            vertices_after: opt_poly.len(),
+            area_before_m2: (area_before * 100.0).round() / 100.0,
+            area_after_m2: (area_after * 100.0).round() / 100.0,
+            perimeter_before_m: (perim_before * 100.0).round() / 100.0,
+            perimeter_after_m: (perim_after * 100.0).round() / 100.0,
+            total_abs_turn_before_deg: (turn_before * 10.0).round() / 10.0,
+            total_abs_turn_after_deg: (turn_after * 10.0).round() / 10.0,
+            zig_zag_reversals_before: rev_before,
+            zig_zag_reversals_after: rev_after,
+            median_deviation_m: (med_d * 1000.0).round() / 1000.0,
+            p95_deviation_m: (p95_d * 1000.0).round() / 1000.0,
+            max_deviation_m: (max_d * 1000.0).round() / 1000.0,
+            simple_after,
+        });
+    }
+    zones.ensure_visual_hashes();
+
+    Ok(BoundaryOptimizationResult {
+        zones,
+        metrics,
+        solid_obstacle_cells: solid_obs.len(),
+    })
+}
+
+fn estimate_global_ground_z(garden: &GardenMap) -> f32 {
+    let mut zs: Vec<f32> = Vec::new();
+    if let Some(gc) = &garden.ground_cloud {
+        let step = (gc.points.len() / 2_000).max(1);
+        for p in gc.points.iter().step_by(step) {
+            if p[2].is_finite() {
+                zs.push(p[2]);
+            }
+        }
+        if !zs.is_empty() {
+            zs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            return zs[zs.len() / 2];
+        }
+    }
+    if let Some(gm) = &garden.global_map {
+        let step = (gm.points.len() / 4_000).max(1);
+        for p in gm.points.iter().step_by(step) {
+            if p[2].is_finite() {
+                zs.push(p[2]);
+            }
+        }
+        if !zs.is_empty() {
+            zs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            return zs[zs.len() / 5];
+        }
+    }
+    0.0
+}
+
+fn build_solid_obstacle_cells(garden: &GardenMap, global_ground_z: f32) -> HashSet<(i32, i32)> {
+    let mut counts: HashMap<(i32, i32), u16> = HashMap::new();
+    if let Some(gm) = &garden.global_map {
+        for p in &gm.points {
+            let x = p[0];
+            let y = p[1];
+            let z = p[2] - global_ground_z;
+            if x.is_finite() && y.is_finite() && z.is_finite() && (0.22..=1.85).contains(&z) {
+                let key = ((x as f64 / 0.10).floor() as i32, (y as f64 / 0.10).floor() as i32);
+                let c = counts.entry(key).or_insert(0);
+                *c = c.saturating_add(1);
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(k, c)| if c >= 2 { Some(k) } else { None })
+        .collect()
+}
+
+fn collect_obstacle_polygons(garden: &GardenMap) -> Vec<Vec<Point2>> {
+    garden
+        .inner_boundary
+        .elements
+        .iter()
+        .chain(garden.manual_no_go_zones.elements.iter())
+        .chain(garden.no_go_zones.elements.iter())
+        .map(|e| e.polygon())
+        .filter(|p| p.len() >= 3)
+        .collect()
+}
+
+fn seg_clear_of_obstacles(a: Point2, b: Point2, solid_obs: &HashSet<(i32, i32)>, clearance_m: f64) -> bool {
+    if solid_obs.is_empty() {
+        return true;
+    }
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    let steps = (len / 0.05).ceil().max(2.0) as usize;
+    let rc = (clearance_m / 0.10).ceil() as i32;
+    let c2 = clearance_m * clearance_m;
+    for s in 0..=steps {
+        let t = s as f64 / steps as f64;
+        let x = a[0] + (b[0] - a[0]) * t;
+        let y = a[1] + (b[1] - a[1]) * t;
+        let cx = (x / 0.10).floor() as i32;
+        let cy = (y / 0.10).floor() as i32;
+        for dx in -rc..=rc {
+            for dy in -rc..=rc {
+                if solid_obs.contains(&(cx + dx, cy + dy)) {
+                    let ox = ((cx + dx) as f64 + 0.5) * 0.10;
+                    let oy = ((cy + dy) as f64 + 0.5) * 0.10;
+                    if (ox - x) * (ox - x) + (oy - y) * (oy - y) < c2 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn point_clear_of_obstacles(pt: Point2, solid_obs: &HashSet<(i32, i32)>, clearance_m: f64) -> bool {
+    seg_clear_of_obstacles(pt, pt, solid_obs, clearance_m)
+}
+
+fn seg_hits_any_polygon(a: Point2, b: Point2, polys: &[Vec<Point2>]) -> bool {
+    for poly in polys {
+        let m = poly.len();
+        for k in 0..m {
+            if segments_intersect(a, b, poly[k], poly[(k + 1) % m]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn dedup_closed(poly: &[Point2], min_dist_m: f64) -> Vec<Point2> {
+    let mut out: Vec<Point2> = Vec::with_capacity(poly.len());
+    for &p in poly {
+        if out.last().map_or(true, |last| (p[0] - last[0]).hypot(p[1] - last[1]) >= min_dist_m) {
+            out.push(p);
+        }
+    }
+    while out.len() > 3 {
+        let first = out[0];
+        let last = out[out.len() - 1];
+        if (first[0] - last[0]).hypot(first[1] - last[1]) < min_dist_m {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn regularize_polygon_with_obstacles(
+    raw: &[Point2],
+    solid_obs: &HashSet<(i32, i32)>,
+    obstacle_polys: &[Vec<Point2>],
+) -> Vec<Point2> {
+    let mut p = dedup_closed(&normalize_ccw(raw), 0.03);
+    if p.len() < 4 {
+        return p;
+    }
+    let orig_area = polygon_area(&p);
+
+    // Phase 1: Twig-dent and zig-zag chord bridging guarded by 3D LiDAR + hole intersections.
+    for _pass in 0..6 {
+        let n = p.len();
+        if n < 6 {
+            break;
+        }
+        let mut i = 0usize;
+        let mut nxt: Vec<Point2> = Vec::with_capacity(n);
+        let mut changed = false;
+        while i < n {
+            let mut best_j: Option<usize> = None;
+            let max_span = 9usize.min(n.saturating_sub(3));
+            for span in (2..=max_span).rev() {
+                let j = i + span;
+                if j >= n {
+                    continue;
+                }
+                let a = p[i];
+                let b = p[j];
+                let chord = (b[0] - a[0]).hypot(b[1] - a[1]);
+                if !(1e-4..=1.25).contains(&chord) {
+                    continue;
+                }
+                let ux = (b[0] - a[0]) / chord;
+                let uy = (b[1] - a[1]) / chord;
+                let mut arc = 0.0;
+                for m in i..j {
+                    arc += (p[m + 1][0] - p[m][0]).hypot(p[m + 1][1] - p[m][1]);
+                }
+                if arc > chord * 1.55 {
+                    continue;
+                }
+                let mut ok = true;
+                let mut max_inward = 0.0_f64;
+                for m in (i + 1)..j {
+                    let px = p[m][0] - a[0];
+                    let py = p[m][1] - a[1];
+                    let proj = px * ux + py * uy;
+                    if proj < -0.04 || proj > chord + 0.04 {
+                        ok = false;
+                        break;
+                    }
+                    // Left normal (-uy, ux) points inward for CCW polygon.
+                    let inward = px * (-uy) + py * ux;
+                    if inward > 0.18 || (-inward) > 0.12 {
+                        ok = false;
+                        break;
+                    }
+                    if inward > max_inward {
+                        max_inward = inward;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                if max_inward > 0.02 && !seg_clear_of_obstacles(a, b, solid_obs, 0.15) {
+                    continue;
+                }
+                if seg_hits_any_polygon(a, b, obstacle_polys) {
+                    continue;
+                }
+                best_j = Some(j);
+                break;
+            }
+            nxt.push(p[i]);
+            if let Some(j) = best_j {
+                i = j;
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+        if changed && nxt.len() >= 4 && polygon_is_simple(&nxt) {
+            let shift = 4usize.min(nxt.len() - 1);
+            nxt.rotate_left(shift);
+            p = nxt;
+        } else {
+            break;
+        }
+    }
+
+    // Phase 2: Corner-preserving Taubin zero-shrinkage fairing.
+    let anchor = p.clone();
+    let n = p.len();
+    for _ in 0..5 {
+        for &w in &[0.33_f64, -0.34_f64] {
+            let mut upd = Vec::with_capacity(n);
+            for i in 0..n {
+                let p0 = p[(i + n - 1) % n];
+                let p1 = p[i];
+                let p2 = p[(i + 1) % n];
+                let v1 = [p1[0] - p0[0], p1[1] - p0[1]];
+                let v2 = [p2[0] - p1[0], p2[1] - p1[1]];
+                let l1 = v1[0].hypot(v1[1]);
+                let l2 = v2[0].hypot(v2[1]);
+                if l1 > 0.35 && l2 > 0.35 {
+                    let dot = ((v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)).clamp(-1.0, 1.0);
+                    if dot.acos().to_degrees() > 55.0 {
+                        upd.push(p1);
+                        continue;
+                    }
+                }
+                let mid = [(p0[0] + p2[0]) * 0.5, (p0[1] + p2[1]) * 0.5];
+                let mut cand = [p1[0] + w * (mid[0] - p1[0]), p1[1] + w * (mid[1] - p1[1])];
+                let dx = cand[0] - anchor[i][0];
+                let dy = cand[1] - anchor[i][1];
+                let d = dx.hypot(dy);
+                if d > 0.06 {
+                    cand = [anchor[i][0] + dx / d * 0.06, anchor[i][1] + dy / d * 0.06];
+                }
+                // Guard against pushing outward closer to solid obstacles.
+                let edge_dx = p2[0] - p0[0];
+                let edge_dy = p2[1] - p0[1];
+                let edge_len = edge_dx.hypot(edge_dy).max(1e-9);
+                let out_nx = edge_dy / edge_len;
+                let out_ny = -edge_dx / edge_len;
+                let outward_move = (cand[0] - p1[0]) * out_nx + (cand[1] - p1[1]) * out_ny;
+                if outward_move > 0.005 && !point_clear_of_obstacles(cand, solid_obs, 0.15) {
+                    cand = p1;
+                }
+                upd.push(cand);
+            }
+            if polygon_is_simple(&upd) {
+                p = upd;
+            }
+        }
+    }
+
+    // Phase 3: Seam-unbiased closed RDP (epsilon = 0.04 m, no vertex cap).
+    if p.len() >= 4 {
+        let i0 = p
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1[1].partial_cmp(&b.1[1]).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let mut q = p.clone();
+        q.rotate_left(i0);
+        let i1 = q
+            .iter()
+            .enumerate()
+            .skip(1)
+            .max_by(|a, b| {
+                let da = (a.1[0] - q[0][0]).hypot(a.1[1] - q[0][1]);
+                let db = (b.1[0] - q[0][0]).hypot(b.1[1] - q[0][1]);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(q.len() / 2);
+        let mut c1 = rdp(&q[..=i1], 0.04);
+        let mut chain2 = q[i1..].to_vec();
+        chain2.push(q[0]);
+        let mut c2 = rdp(&chain2, 0.04);
+        if !c1.is_empty() {
+            c1.pop();
+        }
+        if !c2.is_empty() {
+            c2.pop();
+        }
+        c1.extend(c2);
+        let cand = normalize_ccw(&c1);
+        let new_area = polygon_area(&cand);
+        let area_ok = orig_area <= 1e-6 || ((new_area - orig_area).abs() / orig_area) <= 0.04;
+        if cand.len() >= 3 && polygon_is_simple(&cand) && area_ok {
+            return cand;
+        }
+    }
+
+    p
+}
+
+fn build_macro_edges(
+    outer: &[Point2],
+    max_normal_change_deg: f64,
+    max_groups: usize,
+) -> Vec<BevEdgeCandidate> {
+    let n = outer.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let edge_dir = |i: usize| -> (f64, f64, f64) {
+        let a = outer[i];
+        let b = outer[(i + 1) % n];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let l = dx.hypot(dy).max(1e-9);
+        (dx / l, dy / l, l)
+    };
+    let ang_diff_deg = |d1: (f64, f64), d2: (f64, f64)| -> f64 {
+        (d1.0 * d2.0 + d1.1 * d2.1).clamp(-1.0, 1.0).acos().to_degrees()
+    };
+
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut cur = vec![0usize];
+    let (mut ref_x, mut ref_y, _) = edge_dir(0);
+    for i in 1..n {
+        let (dx, dy, _) = edge_dir(i);
+        if ang_diff_deg((ref_x, ref_y), (dx, dy)) <= max_normal_change_deg {
+            cur.push(i);
+        } else {
+            groups.push(cur);
+            cur = vec![i];
+            ref_x = dx;
+            ref_y = dy;
+        }
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+
+    let group_len = |g: &[usize]| -> f64 { g.iter().map(|&i| edge_dir(i).2).sum() };
+    while groups.len() > max_groups.max(3) {
+        let mut best_idx = 0usize;
+        let mut best_len = f64::INFINITY;
+        for (i, g) in groups.iter().enumerate() {
+            let l = group_len(g);
+            if l < best_len {
+                best_len = l;
+                best_idx = i;
+            }
+        }
+        let g = groups.remove(best_idx);
+        let target = if best_idx == 0 { 0 } else { best_idx - 1 };
+        let prev_idx = target.min(groups.len() - 1);
+        if best_idx == 0 {
+            let mut merged = g;
+            merged.extend(groups[0].iter().copied());
+            groups[0] = merged;
+        } else {
+            groups[prev_idx].extend(g);
+        }
+    }
+
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(gi, idxs)| {
+            let first_e = idxs[0];
+            let last_e = idxs[idxs.len() - 1];
+            let start = outer[first_e];
+            let end = outer[(last_e + 1) % n];
+            let len: f64 = idxs.iter().map(|&i| edge_dir(i).2).sum();
+            let half = len * 0.5;
+            let mut acc = 0.0;
+            let mut mid = [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5];
+            for &ei in &idxs {
+                let a = outer[ei];
+                let b = outer[(ei + 1) % n];
+                let sl = (b[0] - a[0]).hypot(b[1] - a[1]);
+                if acc + sl >= half && sl > 1e-9 {
+                    let t = ((half - acc) / sl).clamp(0.0, 1.0);
+                    mid = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    break;
+                }
+                acc += sl;
+            }
+            BevEdgeCandidate {
+                id: format!("E{}", gi),
+                index: gi,
+                start,
+                end,
+                midpoint: mid,
+                length_m: len,
+                default_margin_m: 0.08,
+                polygon_edges: idxs,
+            }
+        })
+        .collect()
+}
+
+fn closed_perimeter(poly: &[Point2]) -> f64 {
+    let n = poly.len();
+    if n < 2 {
+        return 0.0;
+    }
+    (0..n)
+        .map(|i| {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        })
+        .sum()
+}
+
+fn turn_jitter_stats(poly: &[Point2]) -> (f64, usize) {
+    let n = poly.len();
+    if n < 3 {
+        return (0.0, 0);
+    }
+    let mut turns = Vec::with_capacity(n);
+    for i in 0..n {
+        let p0 = poly[(i + n - 1) % n];
+        let p1 = poly[i];
+        let p2 = poly[(i + 1) % n];
+        let v1 = [p1[0] - p0[0], p1[1] - p0[1]];
+        let v2 = [p2[0] - p1[0], p2[1] - p1[1]];
+        let l1 = v1[0].hypot(v1[1]);
+        let l2 = v2[0].hypot(v2[1]);
+        if l1 > 1e-6 && l2 > 1e-6 {
+            let cross = (v1[0] * v2[1] - v1[1] * v2[0]) / (l1 * l2);
+            let dot = ((v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)).clamp(-1.0, 1.0);
+            turns.push(cross.atan2(dot).to_degrees());
+        }
+    }
+    let total_abs: f64 = turns.iter().map(|a| a.abs()).sum();
+    let reversals = turns
+        .windows(2)
+        .filter(|w| w[0].abs() > 8.0 && w[1].abs() > 8.0 && w[0] * w[1] < 0.0)
+        .count();
+    (total_abs, reversals)
+}
+
+fn deviation_stats(src: &[Point2], dst: &[Point2]) -> (f64, f64, f64) {
+    if src.is_empty() || dst.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let m = dst.len();
+    let mut ds: Vec<f64> = src
+        .iter()
+        .map(|&p| {
+            (0..m)
+                .map(|j| point_to_seg_dist(p, dst[j], dst[(j + 1) % m]))
+                .fold(f64::INFINITY, f64::min)
+        })
+        .collect();
+    ds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = ds[ds.len() / 2];
+    let p95 = ds[((ds.len() as f64 * 0.95) as usize).min(ds.len() - 1)];
+    let max_d = *ds.last().unwrap_or(&0.0);
+    (med, p95, max_d)
 }
 
 fn simplify_rdp_closed(poly: &[Point2], base_epsilon: f64, max_verts: usize) -> Vec<Point2> {

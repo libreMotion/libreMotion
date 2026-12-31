@@ -188,10 +188,8 @@ impl OpenAiVisionClient {
         max_tokens: u32,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let api_key = self
-            .read_api_key()
-            .ok_or_else(|| "AI API key file missing or empty".to_string())?;
-        let (host, port, base_path) = parse_https_url(&self.base_url)?;
+        let api_key = self.read_api_key();
+        let (use_tls, host, port, base_path) = parse_base_url(&self.base_url)?;
         let req_path = format!("{}/chat/completions", base_path);
         let img_b64 = base64_encode(png_bytes);
         let data_url = format!("data:image/png;base64,{}", img_b64);
@@ -216,52 +214,84 @@ impl OpenAiVisionClient {
         });
         let body = serde_json::to_vec(&payload).map_err(|e| format!("encode request: {}", e))?;
 
-        let host_header = if port == 443 {
+        let default_port = if use_tls { 443 } else { 80 };
+        let host_header = if port == default_port {
             host.clone()
         } else {
             format!("{}:{}", host, port)
         };
+        let auth_header = match api_key {
+            Some(ref k) => format!("Authorization: Bearer {}\r\n", k),
+            None => String::new(),
+        };
         let http_req = format!(
             "POST {} HTTP/1.1\r\n\
              Host: {}\r\n\
-             Authorization: Bearer {}\r\n\
+             {}\
              Content-Type: application/json\r\n\
              Accept: application/json\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\r\n",
             req_path,
             host_header,
-            api_key,
+            auth_header,
             body.len()
         );
 
         let raw_resp = tokio::time::timeout(timeout, async {
-            let mut tls = VerifiedTlsStream::connect(&host, port, None)
-                .await
-                .map_err(|e| format!("TLS connect {}:{} failed: {}", host, port, e))?;
-            tls.write_all(http_req.as_bytes())
-                .await
-                .map_err(|e| format!("TLS write headers failed: {}", e))?;
-            tls.write_all(&body)
-                .await
-                .map_err(|e| format!("TLS write body failed: {}", e))?;
-            tls.flush()
-                .await
-                .map_err(|e| format!("TLS flush failed: {}", e))?;
-
             let mut out = Vec::with_capacity(8192);
             let mut chunk = [0u8; 4096];
-            loop {
-                let n = tls
-                    .read(&mut chunk)
+            if use_tls {
+                let mut tls = VerifiedTlsStream::connect(&host, port, None)
                     .await
-                    .map_err(|e| format!("TLS read failed: {}", e))?;
-                if n == 0 {
-                    break;
+                    .map_err(|e| format!("TLS connect {}:{} failed: {}", host, port, e))?;
+                tls.write_all(http_req.as_bytes())
+                    .await
+                    .map_err(|e| format!("TLS write headers failed: {}", e))?;
+                tls.write_all(&body)
+                    .await
+                    .map_err(|e| format!("TLS write body failed: {}", e))?;
+                tls.flush()
+                    .await
+                    .map_err(|e| format!("TLS flush failed: {}", e))?;
+                loop {
+                    let n = tls
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|e| format!("TLS read failed: {}", e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                    if out.len() > MAX_HTTP_RESPONSE_BYTES {
+                        return Err("AI HTTP response exceeded size limit".to_string());
+                    }
                 }
-                out.extend_from_slice(&chunk[..n]);
-                if out.len() > MAX_HTTP_RESPONSE_BYTES {
-                    return Err("AI HTTP response exceeded size limit".to_string());
+            } else {
+                let mut tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+                    .await
+                    .map_err(|e| format!("HTTP connect {}:{} failed: {}", host, port, e))?;
+                tcp.write_all(http_req.as_bytes())
+                    .await
+                    .map_err(|e| format!("HTTP write headers failed: {}", e))?;
+                tcp.write_all(&body)
+                    .await
+                    .map_err(|e| format!("HTTP write body failed: {}", e))?;
+                tcp.flush()
+                    .await
+                    .map_err(|e| format!("HTTP flush failed: {}", e))?;
+                loop {
+                    let n = tcp
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|e| format!("HTTP read failed: {}", e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                    if out.len() > MAX_HTTP_RESPONSE_BYTES {
+                        return Err("AI HTTP response exceeded size limit".to_string());
+                    }
                 }
             }
             Ok::<Vec<u8>, String>(out)
@@ -861,11 +891,15 @@ pub async fn run_ai_triage_worker(ai: Arc<AiController>, backend: SharedBackend)
     }
 }
 
-pub fn parse_https_url(raw: &str) -> Result<(String, u16, String), String> {
+pub fn parse_base_url(raw: &str) -> Result<(bool, String, u16, String), String> {
     let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .ok_or_else(|| "AI base URL must start with https://".to_string())?;
+    let (use_tls, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return Err("AI base URL must start with http:// or https://".to_string());
+    };
     if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("AI base URL contains invalid characters".to_string());
     }
@@ -883,15 +917,23 @@ pub fn parse_https_url(raw: &str) -> Result<(String, u16, String), String> {
                 .map_err(|_| format!("invalid port in AI base URL: {}", p))?;
             (h.to_string(), parsed)
         } else {
-            (authority.to_string(), 443)
+            (authority.to_string(), default_port)
         }
     } else {
-        (authority.to_string(), 443)
+        (authority.to_string(), default_port)
     };
     if host.is_empty() {
         return Err("AI base URL host is empty".to_string());
     }
-    Ok((host, port, path.to_string()))
+    Ok((use_tls, host, port, path.to_string()))
+}
+
+pub fn parse_https_url(raw: &str) -> Result<(String, u16, String), String> {
+    let (use_tls, host, port, path) = parse_base_url(raw)?;
+    if !use_tls {
+        return Err("AI base URL must start with https://".to_string());
+    }
+    Ok((host, port, path))
 }
 
 pub fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -1037,6 +1079,15 @@ mod tests {
         );
         assert!(parse_https_url("http://insecure.example/v1").is_err());
         assert!(parse_https_url("https://").is_err());
+        assert_eq!(
+            parse_base_url("http://192.168.1.50:11434/v1/").unwrap(),
+            (false, "192.168.1.50".to_string(), 11434, "/v1".to_string())
+        );
+        assert_eq!(
+            parse_base_url("http://ollama.local/v1").unwrap(),
+            (false, "ollama.local".to_string(), 80, "/v1".to_string())
+        );
+        assert!(parse_base_url("ftp://example.test/v1").is_err());
     }
 
     #[test]

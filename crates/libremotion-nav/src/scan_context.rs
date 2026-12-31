@@ -517,12 +517,14 @@ pub fn relocalize_pinned_on_dock(
         return None;
     }
     let opts = NdtAlignOptions {
-        max_translation_drift_m: Some(0.35),
+        max_grid_resolution_m: Some(1.25),
+        max_translation_drift_m: Some(0.12),
+        max_z_drift_m: Some(0.03),
         ..NdtAlignOptions::default()
     };
-    let max_yaw = 25.0_f64.to_radians();
+    let max_yaw = 12.0_f64.to_radians();
     let mut best: Option<NdtAlignmentResult> = None;
-    for &dyaw_deg in &[-15.0_f64, 0.0, 15.0] {
+    for &dyaw_deg in &[-8.0_f64, 0.0, 8.0] {
         let guess = Pose3D::from_xyz_rpy(
             charger.x,
             charger.y,
@@ -534,7 +536,7 @@ pub fn relocalize_pinned_on_dock(
         let res = ndt.align_scan_with_options(body_scan, guess, &opts);
         let xy_drift = (res.pose.x - charger.x).hypot(res.pose.y - charger.y);
         let yaw_diff = normalize_angle(res.pose.yaw - charger.yaw).abs();
-        if !res.converged || res.correspondence_ratio < 0.40 || xy_drift > 0.40 || yaw_diff > max_yaw
+        if !res.converged || res.correspondence_ratio < 0.40 || xy_drift > 0.14 || yaw_diff > max_yaw
         {
             continue;
         }

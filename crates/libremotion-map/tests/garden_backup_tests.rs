@@ -1,6 +1,7 @@
 use libremotion_map::{
-    atomic_write_json, plan_coverage, point_in_polygon, render_map_png, ElementsFile, GardenMap,
-    PlanOptions, PointCloud, RenderOptions, RobotMarker,
+    atomic_write_json, build_bev_analysis, compile_proposed_map_diff, optimize_garden_boundaries,
+    plan_coverage, point_in_polygon, polygon_is_simple, render_map_png, AutoMapVlmDecision,
+    ElementsFile, GardenMap, PlanOptions, PointCloud, RenderOptions, RobotMarker,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -203,4 +204,100 @@ fn global_map_pcd_aligns_with_zones_in_w_body() {
         ratio * 100.0,
         zone_poly.len()
     );
+}
+
+#[test]
+fn optimizes_real_garden_boundaries_and_plans_zero_violation_coverage() {
+    let garden = GardenMap::load_from_data_dir(backup_dir()).expect("load garden");
+    let opt = optimize_garden_boundaries(&garden).expect("optimize garden boundaries");
+    assert_eq!(opt.metrics.len(), 1);
+    let m = &opt.metrics[0];
+    eprintln!("OPT METRICS: {:?}", m);
+    assert_eq!(m.vertices_before, 832);
+    assert!(
+        m.vertices_after < 140,
+        "expected < 140 vertices, got {}",
+        m.vertices_after
+    );
+    assert!(
+        m.total_abs_turn_after_deg < m.total_abs_turn_before_deg * 0.30,
+        "expected >70% turn reduction: before={} after={}",
+        m.total_abs_turn_before_deg,
+        m.total_abs_turn_after_deg
+    );
+    assert!(m.simple_after, "optimized polygon must remain simple");
+
+    let z_opt = &opt.zones.elements[0];
+    assert!(polygon_is_simple(&z_opt.polygon()));
+    assert!(!z_opt.extra.contains_key("pose_semantics"));
+
+    let holes = garden.zone_holes(z_opt.id);
+    let outer = z_opt.polygon();
+    let plan = plan_coverage(
+        Some(z_opt.id),
+        &outer,
+        &holes,
+        &[],
+        &PlanOptions {
+            angle_deg: 90.0,
+            spacing_m: 0.12,
+            border_laps: 2,
+            speed_mps: 0.4,
+        },
+    );
+    eprintln!(
+        "PLAN AFTER OPT: stripes={} exec_pts={} total_m={:.1} est_min={:.1}",
+        plan.stripes.len(),
+        plan.execution_path.len(),
+        plan.total_length_m,
+        plan.estimated_minutes
+    );
+    assert!(
+        plan.total_length_m < 2800.0,
+        "expected < 2800 m total path, got {:.1} m",
+        plan.total_length_m
+    );
+
+    // Every consecutive execution_path segment must stay inside outer and outside every hole.
+    let mut hole_violations = 0usize;
+    let mut out_violations = 0usize;
+    for pair in plan.execution_path.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let l = (b[0] - a[0]).hypot(b[1] - a[1]);
+        if l <= 0.05 {
+            continue;
+        }
+        let steps = (l / 0.08).ceil().max(3.0) as usize;
+        let mut hit_h = false;
+        let mut hit_o = false;
+        for s in 1..steps {
+            let t = s as f64 / steps as f64;
+            let pt = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            if !point_in_polygon(pt, &outer) {
+                hit_o = true;
+            }
+            if holes.iter().any(|h| point_in_polygon(pt, h)) {
+                hit_h = true;
+            }
+        }
+        if hit_h {
+            hole_violations += 1;
+            eprintln!("HOLE VIOLATION: a={:?} b={:?} l={:.3}", a, b, l);
+        }
+        if hit_o {
+            out_violations += 1;
+            eprintln!("OUT VIOLATION: a={:?} b={:?} l={:.3}", a, b, l);
+        }
+    }
+    assert_eq!(hole_violations, 0, "found {} hole crossings", hole_violations);
+    assert_eq!(out_violations, 0, "found {} out-of-bounds crossings", out_violations);
+
+    // Verify BEV analysis uses macro-edges without 24-vertex truncation and preserves user perimeter.
+    let bev = build_bev_analysis(&garden, None).expect("build bev");
+    assert!(bev.outer_polygon.len() > 24, "expected full concave contour > 24 verts, got {}", bev.outer_polygon.len());
+    assert!(bev.edges.len() <= 28, "expected <= 28 macro-edges, got {}", bev.edges.len());
+    let diff = compile_proposed_map_diff(&garden, &bev, &AutoMapVlmDecision::default());
+    assert!(!diff.zones.elements[0].extra.contains_key("edge_margins_m"));
+    assert!(diff.zones.elements[0].extra.contains_key("recommended_edge_margins_m"));
 }
