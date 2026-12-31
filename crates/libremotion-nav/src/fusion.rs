@@ -173,6 +173,68 @@ impl EkfPoseEstimator {
         }
     }
 
+    /// Stationary zero-velocity / zero-angular-rate update (ZUPT).
+    /// Learns `gyro_z_bias` from residual resting rate and keeps roll/pitch gravity-aligned
+    /// without integrating yaw bias or adding XY/yaw drift while parked.
+    pub fn update_stationary_zupt(&mut self, dt: f64, accel_mps2: [f64; 3], gyro_radps: [f64; 3]) {
+        if !dt.is_finite() || dt <= 0.0 || dt > 1.0 {
+            return;
+        }
+        let [gx, gy, gz] = gyro_radps;
+        let [ax, ay, az] = accel_mps2;
+        if !gx.is_finite()
+            || !gy.is_finite()
+            || !gz.is_finite()
+            || !ax.is_finite()
+            || !ay.is_finite()
+            || !az.is_finite()
+        {
+            return;
+        }
+        if gx.hypot(gy).hypot(gz) >= 0.08 {
+            self.update_imu(dt, accel_mps2, gyro_radps);
+            return;
+        }
+        self.imu_fresh_timer_s = 0.05;
+
+        // Scalar Kalman update for gyro_z_bias (state[6]) toward resting gz measurement.
+        let r_gz = self.config.gyro_std_radps * self.config.gyro_std_radps;
+        let q_bias = self.config.gyro_bias_rw_std * self.config.gyro_bias_rw_std * dt;
+        self.cov[6][6] += q_bias;
+        let s = self.cov[6][6] + r_gz;
+        if s.is_finite() && s > 1e-12 {
+            let innov = gz - self.state[6];
+            let mut k = [0.0f64; 7];
+            for r in 0..7 {
+                k[r] = self.cov[r][6] / s;
+            }
+            for r in 0..7 {
+                self.state[r] += k[r] * innov;
+            }
+            self.state[3] = normalize_angle(self.state[3]);
+            self.state[4] = normalize_angle(self.state[4]);
+            self.state[5] = normalize_angle(self.state[5]);
+            self.state[6] = self.state[6].clamp(-0.15, 0.15);
+            let old = self.cov;
+            for r in 0..7 {
+                for c in 0..7 {
+                    self.cov[r][c] = old[r][c] - k[r] * old[6][c];
+                }
+            }
+            symmetrize_cov(&mut self.cov);
+        }
+
+        // Accelerometer gravity aiding for roll and pitch when near static 1g.
+        let a_norm = (ax * ax + ay * ay + az * az).sqrt();
+        if (a_norm - GRAVITY_MPS2).abs() < 1.2 && a_norm > 1e-3 {
+            let roll_acc = ay.atan2(az);
+            let pitch_acc = (-ax).atan2((ay * ay + az * az).sqrt());
+            let r_tilt = self.config.accel_tilt_std_rad * self.config.accel_tilt_std_rad;
+            self.scalar_angle_update(3, roll_acc, r_tilt);
+            self.scalar_angle_update(4, pitch_acc, r_tilt);
+        }
+    }
+
     /// 50 Hz wheel odometry prediction. When IMU samples are arriving, only translation
     /// is integrated here to avoid double-counting yaw.
     pub fn update_wheel_odom(&mut self, dt: f64, linear_vel_mps: f64, angular_vel_radps: f64) {
@@ -514,5 +576,24 @@ mod tests {
         assert!(!ekf.update_ndt(&bad));
         assert!(ekf.pose().x.abs() < 1e-9);
         assert!(ekf.pose().y.abs() < 1e-9);
+    }
+
+    #[test]
+    fn stationary_zupt_learns_gyro_bias_without_yaw_or_xy_drift() {
+        let mut ekf = EkfPoseEstimator::new(Pose3D::from_xyz_rpy(0.1, -0.05, 0.0, 0.0, 0.0, 0.4));
+        let start = ekf.pose();
+        for _ in 0..120_000 {
+            ekf.update_stationary_zupt(0.005, [0.0, 0.0, GRAVITY_MPS2], [0.0, 0.0, 0.02]);
+        }
+        let end = ekf.pose();
+        let xy_drift = (end.x - start.x).hypot(end.y - start.y);
+        let yaw_drift_deg = normalize_angle(end.yaw - start.yaw).abs().to_degrees();
+        assert!(xy_drift < 0.001, "xy_drift={xy_drift}");
+        assert!(yaw_drift_deg < 0.5, "yaw_drift_deg={yaw_drift_deg}");
+        assert!(
+            (ekf.gyro_z_bias() - 0.02).abs() < 0.002,
+            "bias={}",
+            ekf.gyro_z_bias()
+        );
     }
 }

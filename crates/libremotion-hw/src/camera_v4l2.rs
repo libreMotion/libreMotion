@@ -1104,7 +1104,9 @@ pub fn render_triage_snapshot_png(
     // If real cam0 image + calibration are available, project LiDAR points and cluster box onto cam0.
     if live_gray.is_some() {
         if let Some(calib) = ctx.cam_calib.as_ref() {
-            let cam0_t_body = calib.body_t_cam0.inverse_rigid();
+            let cam0_t_body = crate::lidar_calib::Mat4::flu_from_rfu()
+                .mul(&calib.body_t_cam0)
+                .inverse_rigid();
             let stride = (ctx.body_scan.len() / 600).max(1);
             for p in ctx.body_scan.iter().step_by(stride) {
                 let pc = cam0_t_body.transform_point_f64([p[0] as f64, p[1] as f64, p[2] as f64]);

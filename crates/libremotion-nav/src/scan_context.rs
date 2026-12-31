@@ -301,7 +301,7 @@ impl ScanContextDb {
             return None;
         }
 
-        let mut best: Option<NdtAlignmentResult> = None;
+        let mut best: Option<(f64, NdtAlignmentResult)> = None;
         for cand in candidates {
             let guess = Pose3D::from_xyz_rpy(
                 cand.pose.x,
@@ -315,15 +315,21 @@ impl ScanContextDb {
             if !res.converged {
                 continue;
             }
+            let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.18);
+            let rank = if elev_n >= 20 {
+                elev_score + 0.15 * res.score
+            } else {
+                res.score
+            };
             let replace = match &best {
                 None => true,
-                Some(prev) => res.score > prev.score,
+                Some((prev_rank, _)) => rank > *prev_rank,
             };
             if replace {
-                best = Some(res);
+                best = Some((rank, res));
             }
         }
-        best
+        best.map(|(_, res)| res)
     }
 }
 
@@ -389,8 +395,9 @@ pub fn filter_occluded_points(body_pts: &[[f32; 3]], occlusion_depth_m: f64) -> 
 }
 
 /// On-dock relocalization matching `2.3.35.18` `MN260/relocalization.yaml`
-/// (`dock_relocalization_strategy: on_dock`). Tries `charger` with small yaw offsets and accepts
-/// the highest-scoring converged alignment meeting `correspondence_ratio >= 0.50`.
+/// (`dock_relocalization_strategy: on_dock`). Searches all 12 yaw hypotheses (30 deg steps)
+/// around `charger` and ranks converged matches primarily by elevated 3D structure (walls/hedges)
+/// so flat lawn points cannot lock onto a 90/180-degree flipped heading.
 pub fn relocalize_on_dock(
     ndt: &MultiResNdtMap,
     body_scan: &[[f32; 3]],
@@ -399,8 +406,9 @@ pub fn relocalize_on_dock(
     if body_scan.is_empty() {
         return None;
     }
-    let mut best: Option<NdtAlignmentResult> = None;
-    for dyaw in [0.0_f64, 0.15, -0.15] {
+    let mut best: Option<(f64, NdtAlignmentResult)> = None;
+    for k in 0..12 {
+        let dyaw = k as f64 * (PI / 6.0);
         let guess = Pose3D::from_xyz_rpy(
             charger.x,
             charger.y,
@@ -410,18 +418,27 @@ pub fn relocalize_on_dock(
             normalize_angle(charger.yaw + dyaw),
         );
         let res = ndt.align_scan(body_scan, guess);
-        if !res.converged || res.correspondence_ratio < 0.50 {
+        if !res.converged
+            || res.correspondence_ratio < 0.45
+            || (res.pose.x - charger.x).hypot(res.pose.y - charger.y) > 2.0
+        {
             continue;
         }
+        let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.18);
+        let rank = if elev_n >= 20 {
+            elev_score + 0.15 * res.score
+        } else {
+            res.score
+        };
         let replace = match &best {
             None => true,
-            Some(prev) => res.score > prev.score,
+            Some((prev_rank, _)) => rank > *prev_rank,
         };
         if replace {
-            best = Some(res);
+            best = Some((rank, res));
         }
     }
-    best
+    best.map(|(_, res)| res)
 }
 
 fn generate_ground_poses(cloud: &PointCloud, spacing_m: f64) -> Vec<(Pose2D, f64)> {
@@ -597,5 +614,45 @@ mod tests {
         assert!(kept.iter().any(|p| p[0] < -11.0));
         assert!(!kept.iter().any(|p| p[0] > 11.0));
         assert_eq!(kept.len(), 6);
+    }
+
+    #[test]
+    fn real_garden_dock_relocalizes_at_0_90_180_deg_with_rear_blind_zone() {
+        let cloud = PointCloud::from_file(&map_pcd_path()).expect("load global_map.pcd");
+        let ndt = MultiResNdtMap::from_point_cloud(&cloud);
+        let charger = Pose2D::new(0.009, -0.011, 0.0);
+
+        for &true_yaw in &[0.0_f64, std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2, PI] {
+            let gt = Pose3D::from_xyz_rpy(0.09, -0.045, 0.0, 0.0, 0.0, true_yaw);
+            let full_scan = extract_local_body_scan(&cloud, gt, 18.0);
+            let scan: Vec<[f32; 3]> = full_scan
+                .into_iter()
+                .filter(|p| {
+                    let rear_box = p[0] < -0.15 && p[1].abs() < 0.5;
+                    let rear_cone = p[1].atan2(p[0]).abs() > 2.2;
+                    !rear_box && !rear_cone
+                })
+                .collect();
+            let res = relocalize_on_dock(&ndt, &scan, charger)
+                .expect("dock relocalization failed");
+            let xy_err = (res.pose.x - gt.x).hypot(res.pose.y - gt.y);
+            let yaw_err_deg = yaw_error_rad(&res.pose, &gt).to_degrees();
+            assert!(
+                xy_err < 0.15,
+                "true_yaw={:.1}deg xy_err={:.3}m got=({:.3},{:.3},{:.1}deg)",
+                true_yaw.to_degrees(),
+                xy_err,
+                res.pose.x,
+                res.pose.y,
+                res.pose.yaw.to_degrees()
+            );
+            assert!(
+                yaw_err_deg < 4.0,
+                "true_yaw={:.1}deg yaw_err={:.2}deg got={:.1}deg",
+                true_yaw.to_degrees(),
+                yaw_err_deg,
+                res.pose.yaw.to_degrees()
+            );
+        }
     }
 }

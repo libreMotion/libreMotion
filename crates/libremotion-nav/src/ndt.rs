@@ -414,6 +414,53 @@ impl MultiResNdtMap {
         self.align_scan_with_options(body_scan, initial_guess, &NdtAlignOptions::default())
     }
 
+    /// Score only elevated 3D structure (walls, hedges, trees with `body_z >= min_body_z`)
+    /// to disambiguate yaw on flat lawn scans where ground points dominate correspondence ratio.
+    pub fn score_elevated_structure(
+        &self,
+        body_scan: &[[f32; 3]],
+        pose: Pose3D,
+        min_body_z: f32,
+    ) -> (f64, usize) {
+        if self.grids.is_empty() || !pose.is_finite() {
+            return (0.0, 0);
+        }
+        let elevated: Vec<[f32; 3]> = body_scan
+            .iter()
+            .copied()
+            .filter(|p| {
+                p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[2] >= min_body_z
+            })
+            .collect();
+        if elevated.len() < 20 {
+            return (0.0, 0);
+        }
+        let downsampled = voxel_downsample(&elevated, 0.35, 360);
+        if downsampled.len() < 20 {
+            return (0.0, downsampled.len());
+        }
+        let rot = pose.rotation_matrix();
+        let t = pose.translation();
+        let mut weighted_score = 0.0;
+        for grid in &self.grids {
+            if grid.is_empty() {
+                continue;
+            }
+            let res = grid.resolution();
+            let weight = if (res - 1.0).abs() < 0.15 {
+                1.0
+            } else if res <= 2.05 {
+                0.5
+            } else {
+                continue;
+            };
+            let (d1, d2) = magnusson_params(DEFAULT_OUTLIER_RATIO, res);
+            weighted_score += weight
+                * evaluate_score_only(grid, &downsampled, &rot, t, d1, d2, res >= 4.0);
+        }
+        (weighted_score, downsampled.len())
+    }
+
     pub fn align_scan_with_options(
         &self,
         body_scan: &[[f32; 3]],

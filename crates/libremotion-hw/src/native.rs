@@ -143,12 +143,15 @@ pub struct NativeHardwareBackend {
     lift_stuck_elapsed_s: f64,
     lift_motor_stuck: bool,
     last_wheel_odom: Option<WheelOdomSample>,
+    last_wheel_odom_at: Option<Instant>,
     last_maintain: Option<MaintainData>,
     ekf: EkfPoseEstimator,
     shield: ObstacleShield,
     navigator: AutonomousNavigator,
     ndt_map: Option<MultiResNdtMap>,
     sc_db: Option<ScanContextDb>,
+    initial_reloc_done: bool,
+    ndt_reject_streak: u32,
     last_body_scan: Vec<[f32; 3]>,
     last_nearest_obstacle_m: f32,
     last_cte_m: f32,
@@ -278,12 +281,15 @@ impl NativeHardwareBackend {
             lift_stuck_elapsed_s: 0.0,
             lift_motor_stuck: false,
             last_wheel_odom: None,
+            last_wheel_odom_at: None,
             last_maintain: None,
             ekf: EkfPoseEstimator::new(init_pose),
             shield: ObstacleShield::new(ObstacleShieldConfig::default()),
             navigator: AutonomousNavigator::new(NavigatorConfig::default()),
             ndt_map: None,
             sc_db: None,
+            initial_reloc_done: false,
+            ndt_reject_streak: 0,
             last_body_scan: Vec::new(),
             last_nearest_obstacle_m: f32::INFINITY,
             last_cte_m: 0.0,
@@ -311,6 +317,9 @@ impl NativeHardwareBackend {
             live_trail: Vec::new(),
             manual_drive_cmd: None,
         };
+        if backend.devices_ready() {
+            backend.ensure_ndt_ready();
+        }
         backend.maybe_query_mcu_dev_info();
         backend
     }
@@ -343,6 +352,59 @@ impl NativeHardwareBackend {
                 self.sc_db = Some(ScanContextDb::build_from_point_cloud(cloud, &[]));
             }
         }
+    }
+
+    fn is_stationary(&self) -> bool {
+        !matches!(
+            self.shadow.get_state().mode,
+            MowerMode::Mowing | MowerMode::Returning
+        ) && self.manual_drive_cmd.is_none()
+            && self.last_chassis_state.rc_lin.abs() < 0.02
+            && self.last_chassis_state.rc_ang.abs() < 0.03
+    }
+
+    fn run_best_relocalize(
+        &mut self,
+        body_scan: &[[f32; 3]],
+    ) -> Option<(&'static str, libremotion_nav::NdtAlignmentResult)> {
+        self.ensure_ndt_ready();
+        let ndt = self.ndt_map.as_ref()?;
+        let ch = &self.shadow.garden().charger_pose.charge_pos_0;
+        let dock_pose = libremotion_nav::Pose2D::new(ch.x, ch.y, ch.yaw);
+
+        let score_rank = |res: &libremotion_nav::NdtAlignmentResult| -> f64 {
+            let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.18);
+            if elev_n >= 20 {
+                elev_score + 0.15 * res.score
+            } else {
+                res.score
+            }
+        };
+
+        let dock_cand = relocalize_on_dock(ndt, body_scan, dock_pose);
+        let global_cand = self
+            .sc_db
+            .as_ref()
+            .and_then(|sc| sc.relocalize_global(ndt, body_scan));
+
+        let winner = match (dock_cand, global_cand) {
+            (Some(d), Some(g)) => {
+                if score_rank(&d) >= score_rank(&g) {
+                    ("on_dock_ndt_360", d)
+                } else {
+                    ("live_ak1_scan_context_plus_ndt", g)
+                }
+            }
+            (Some(d), None) => ("on_dock_ndt_360", d),
+            (None, Some(g)) => ("live_ak1_scan_context_plus_ndt", g),
+            (None, None) => return None,
+        };
+
+        self.ekf.reset(winner.1.pose);
+        let _ = self.ekf.update_ndt(&winner.1);
+        self.ndt_reject_streak = 0;
+        self.initial_reloc_done = true;
+        Some(winner)
     }
 
     fn maybe_query_mcu_dev_info(&mut self) {
@@ -384,7 +446,7 @@ impl NativeHardwareBackend {
         }
     }
 
-    fn process_mcu_bytes(&mut self, bytes: &[u8], dt_secs: f64) {
+    fn process_mcu_bytes(&mut self, bytes: &[u8], _dt_secs: f64) {
         let frames = self.mcu_decoder.push(bytes);
         self.mcu_frames_rx += frames.len() as u64;
         for frame in frames {
@@ -454,11 +516,24 @@ impl NativeHardwareBackend {
                 }
                 MSG_TYPE_WHEEL_ODOM_DATA if frame.payload.len() >= WHEEL_ODOM_LEN => {
                     if let Ok(odom) = WheelOdomSample::decode(&frame.payload[..WHEEL_ODOM_LEN]) {
-                        self.ekf.update_wheel_odom(
-                            dt_secs,
-                            self.last_chassis_state.rc_lin,
-                            self.last_chassis_state.rc_ang,
-                        );
+                        let odom_dt = self
+                            .last_wheel_odom_at
+                            .map(|prev| prev.elapsed().as_secs_f64().clamp(0.002, 0.10))
+                            .unwrap_or(0.02);
+                        self.last_wheel_odom_at = Some(Instant::now());
+                        if !self.is_stationary() {
+                            let lin = if self.last_chassis_state.rc_lin.abs() < 0.01 {
+                                0.0
+                            } else {
+                                self.last_chassis_state.rc_lin
+                            };
+                            let ang = if self.last_chassis_state.rc_ang.abs() < 0.015 {
+                                0.0
+                            } else {
+                                self.last_chassis_state.rc_ang
+                            };
+                            self.ekf.update_wheel_odom(odom_dt, lin, ang);
+                        }
                         self.last_wheel_odom = Some(odom);
                     }
                 }
@@ -473,6 +548,7 @@ impl NativeHardwareBackend {
     }
 
     fn drain_imu(&mut self) {
+        let stationary = self.is_stationary();
         let Some(ref rx) = self.imu_rx else {
             return;
         };
@@ -491,7 +567,12 @@ impl NativeHardwareBackend {
                     };
                     self.last_imu_stamp_s = Some(real_stamp);
                     self.imu_samples_rx += 1;
-                    self.ekf.update_imu(imu_dt, r.accel_mps2, r.gyro_rads);
+                    if stationary {
+                        self.ekf
+                            .update_stationary_zupt(imu_dt, r.accel_mps2, r.gyro_rads);
+                    } else {
+                        self.ekf.update_imu(imu_dt, r.accel_mps2, r.gyro_rads);
+                    }
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
@@ -561,11 +642,32 @@ impl NativeHardwareBackend {
             };
             let directive = self.shield.evaluate(&body_scan);
             self.last_nearest_obstacle_m = directive.nearest_obstacle_m;
-            if let Some(ndt) = self.ndt_map.as_ref() {
+            self.ensure_ndt_ready();
+            if !self.initial_reloc_done && body_scan.len() >= 150 {
+                if let Some((mode, res)) = self.run_best_relocalize(&body_scan) {
+                    eprintln!(
+                        "libremotion-hw: boot relocalize {mode} -> x={:.3} y={:.3} yaw={:.1}deg corr={:.3}",
+                        res.pose.x,
+                        res.pose.y,
+                        res.pose.yaw.to_degrees(),
+                        res.correspondence_ratio
+                    );
+                }
+            } else if let Some(ndt) = self.ndt_map.as_ref() {
                 if body_scan.len() >= 40 {
                     let guess = self.ekf.pose();
                     let aligned = ndt.align_scan(&body_scan, guess);
-                    let _ = self.ekf.update_ndt(&aligned);
+                    if self.ekf.update_ndt(&aligned) {
+                        self.ndt_reject_streak = 0;
+                    } else {
+                        self.ndt_reject_streak = self.ndt_reject_streak.saturating_add(1);
+                        if self.is_stationary()
+                            && self.ndt_reject_streak >= 15
+                            && body_scan.len() >= 150
+                        {
+                            let _ = self.run_best_relocalize(&body_scan);
+                        }
+                    }
                 }
             }
             self.last_body_scan = body_scan;
@@ -1214,64 +1316,28 @@ impl HardwareBackend for NativeHardwareBackend {
     fn relocalize(&mut self) -> Result<serde_json::Value, HardwareError> {
         if self.devices_ready() && self.last_body_scan.len() >= 40 {
             self.ensure_ndt_ready();
-            let ndt = self
-                .ndt_map
-                .as_ref()
-                .ok_or_else(|| HardwareError("global_map.pcd missing".to_string()))?;
-            let ch = &self.shadow.garden().charger_pose.charge_pos_0;
-            let dock_pose = libremotion_nav::Pose2D::new(ch.x, ch.y, ch.yaw);
-            let ep = self.ekf.pose();
-            let near_dock = self.shadow.get_state().mode == MowerMode::Docked
-                || self.last_chassis_state.charge_state != 0
-                || (ep.x - ch.x).hypot(ep.y - ch.y) <= 1.5;
-            if near_dock {
-                if let Some(res) = relocalize_on_dock(ndt, &self.last_body_scan, dock_pose) {
-                    let mut accepted = self.ekf.update_ndt(&res);
-                    if !accepted && res.converged && res.correspondence_ratio >= 0.50 {
-                        // Snap EKF when on-dock NDT converges cleanly beyond the tight tracking gate.
-                        self.ekf.reset(res.pose);
-                        accepted = self.ekf.update_ndt(&res) || true;
-                    }
-                    let conf = if accepted {
-                        self.ekf.confidence().max(res.correspondence_ratio)
-                    } else {
-                        self.ekf.confidence()
-                    };
-                    return Ok(serde_json::json!({
-                        "ok": true,
-                        "mode": "on_dock_ndt",
-                        "converged": res.converged,
-                        "ekf_accepted": accepted,
-                        "score": res.score,
-                        "correspondence_ratio": res.correspondence_ratio,
-                        "iterations": res.iterations,
-                        "confidence": conf,
-                    }));
-                }
+            if self.ndt_map.is_none() {
+                return Err(HardwareError("global_map.pcd missing".to_string()));
             }
-            let sc = self.sc_db.as_ref().unwrap();
-            let res = sc
-                .relocalize_global(ndt, &self.last_body_scan)
-                .ok_or_else(|| HardwareError("ScanContext relocalization failed".to_string()))?;
-            let mut accepted = self.ekf.update_ndt(&res);
-            if !accepted && res.converged && res.correspondence_ratio >= 0.50 {
-                self.ekf.reset(res.pose);
-                accepted = self.ekf.update_ndt(&res) || true;
-            }
-            let conf = if accepted {
-                self.ekf.confidence().max(res.correspondence_ratio)
-            } else {
-                self.ekf.confidence()
-            };
+            let scan = self.last_body_scan.clone();
+            let (mode, res) = self
+                .run_best_relocalize(&scan)
+                .ok_or_else(|| HardwareError("Relocalization failed".to_string()))?;
+            let conf = self.ekf.confidence().max(res.correspondence_ratio);
             return Ok(serde_json::json!({
                 "ok": true,
-                "mode": "live_ak1_scan_context_plus_ndt",
+                "mode": mode,
                 "converged": res.converged,
-                "ekf_accepted": accepted,
+                "ekf_accepted": true,
                 "score": res.score,
                 "correspondence_ratio": res.correspondence_ratio,
                 "iterations": res.iterations,
                 "confidence": conf,
+                "pose": {
+                    "x": res.pose.x,
+                    "y": res.pose.y,
+                    "yaw_deg": res.pose.yaw.to_degrees(),
+                },
             }));
         }
         self.shadow.relocalize()
