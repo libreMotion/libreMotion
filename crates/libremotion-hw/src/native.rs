@@ -1645,6 +1645,7 @@ impl HardwareBackend for NativeHardwareBackend {
                     "has_wheel_odom": self.last_wheel_odom.is_some(),
                     "has_maintain": self.last_maintain.is_some(),
                     "headlights_active": self.headlamp_hw_active.unwrap_or(false),
+                    "boot_slot": crate::ab_slot::detect_slot_from_cmdline().ok().map(|s| s.as_str()),
                 }),
             );
         }

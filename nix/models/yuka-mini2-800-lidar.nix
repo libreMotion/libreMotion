@@ -8,7 +8,7 @@
   configDescription = "X5-EVB-LP4-1_B";
   dtsFile = ../../firmware/extracted/kernel/x5-yuka-mini2-0x0202.dts;
   stockKernelConfig = ../../firmware/extracted/kernel/stock-6.1.83.config;
-  rootDevice = "/dev/mmcblk0p12";
+  rootDevice = "/dev/root";
   maxBootBytes = 134217728;
   maxSystemBytes = 536870912;
 }

@@ -12,8 +12,8 @@ Before touching any mower or submitting code, enforce these invariants:
 
 1. **Never commit vendor firmware, private dumps, or secrets.**
    Keep `.ota` files, unpacked rootfs trees, DTS extracts containing device serials, Wi-Fi PSKs, SSH private keys, MQTT/cloud credentials, RSA keys, and personal lawn maps out of Git (`firmware/`, `campaign-private/`, `handoff/`, and `security/` are local-only).
-2. **Never write to `miniboot`, `uboot`, `ubootenv`, `vbmeta`, `factory`, or the inactive fallback slot (`slot_b`).**
-   Install libreMotion exclusively on Slot `_a` via `scripts/flash-mower.sh` after verifying `slot_b` is a healthy fallback (`successful_boot=true`, `tries_remaining >= 1`).
+2. **Never write to `miniboot`, `uboot`, `ubootenv`, `vbmeta`, `factory`, or the currently booted active slot.**
+   Install and upgrade `libreMotion` exclusively via `scripts/flash-mower.sh`, which flashes only the unmounted inactive peer slot (`slot_a` <-> `slot_b`) after verifying the active slot is confirmed healthy (`successful_boot=true`, `tries_remaining >= 1`).
 3. **Keep blades disarmed (`blades_armed: false`) through bring-up Stage 6.**
    Never test drive or blade commands near people, pets, or fragile objects.
 4. **Never substitute unguarded flashing commands** or bypass `SHA256SUMS` / readback verification.
@@ -133,7 +133,7 @@ For **Horizon X5** models (once `boardid`, FIT node, DTS, and partitions are con
   configDescription = "...";
   dtsFile = ../../firmware/extracted/kernel/<model>.dts;
   stockKernelConfig = ../../firmware/extracted/kernel/stock-6.1.83.config;
-  rootDevice = "/dev/mmcblk0p12";
+  rootDevice = "/dev/root";
   maxBootBytes = 134217728;
   maxSystemBytes = 536870912;
 }
@@ -193,9 +193,9 @@ Only proceed when **both** the board/DTS match and offline checks pass, and the 
 
 `scripts/flash-mower.sh` enforces:
 - Local `SHA256SUMS` verification and partition-size bounds (`boot_a <= 128 MiB`, `system_a <= 512 MiB`)
-- Stock fallback verification (`slot_b` `successful_boot=true`, `tries_remaining >= 1`)
-- Bounce through `slot_b:2222` so `boot_a` and `system_a` are written unmounted with readback SHA-256 verification
-- Trial boot armed with `--tries 3` and 90s auto-confirm soak (automatic rollback on failure)
+- Active fallback verification (`successful_boot=true`, `tries_remaining >= 1` on the currently booted slot)
+- Direct inactive-slot write (`slot_a` -> `slot_b` or `slot_b` -> `slot_a`) with `blockdev --setrw`/`--setro` bracket and full readback SHA-256 verification
+- Trial boot armed with `--tries 3`, single reboot, and 90s auto-confirm soak (automatic rollback to the previous confirmed `libreMotion` slot on failure)
 
 ### 7-Stage Bring-Up Checklist
 

@@ -24,11 +24,11 @@
 
 Just as *de-googling* reclaims phones from cloud lock-in, **de-chinesing** and **de-clouding** a connected lawn robot means:
 
-- **Zero mandatory cloud:** no vendor account, no remote MQTT relay, no phone-home telemetry, and no forced OTA updates.
+- **Zero mandatory cloud (opt-in Mammotion App works without backdoors):** run 100% offline on your LAN with no vendor account, OR toggle the official Mammotion app/cloud bridge on at runtime (`--mammotion-compat`) with remote SSH backdoors, forced OTAs, file transfers, and telemetry permanently blocked.
 - **Full local ownership:** your lawn maps, LiDAR point clouds, live camera feed, schedules, and logs stay on the mower and inside your home network.
 - **Pure-source bootable firmware:** Linux kernel (`x5-kernel`), out-of-tree compatibility drivers (`agilex-compat`, `rtl8733bu`, `rtk-btusb`), `systemd`, and `libremotiond` built reproducibly from source with Nix.
-- **Local-first smart home:** built-in brokerless **ESPHome Native API** (`:6053`), companion Home Assistant integration, custom Lovelace card, and HTTP/Web Studio (`:8080`).
-- **Dual-slot reversible installation:** runs on Slot `_a` while keeping the stock firmware on Slot `_b` write-protected at the kernel level so you can roll back anytime.
+- **Local-first smart home:** built-in brokerless **ESPHome Native API** (`:6053`), companion Home Assistant integration, custom Lovelace card, and HTTP/Web Studio (`:8080`) with automatic headlights in darkness.
+- **True dual-slot native A/B (`slot_a` <-> `slot_b`):** runs `libreMotion` symmetrically on **both** slots for single-reboot upgrades and instant rollbacks/downgrades, leaving zero stock firmware on `slot_b` that could trigger surprise vendor OTAs.
 
 > **Project scope & legal notice:** libreMotion distributes **no** vendor firmware images, proprietary binaries, keys, or cloud credentials. All runtime components built into the default NixOS image (`--backend native`, `mountVendorHbre = false`) are compiled from source.
 
@@ -45,8 +45,8 @@ Just as *de-googling* reclaims phones from cloud lock-in, **de-chinesing** and *
 | On-Mower Web Studio & REST API | No | No | **Yes (`http://<mower-ip>:8080`)** |
 | Live Camera + LiDAR Overlay | Cloud stream | Cloud / limited | **Yes (local `GET /api/snapshot.png`)** |
 | Home Assistant Integration | None natively | Community cloud/BLE bridge | **Brokerless ESPHome `:6053` + custom card** |
-| Safe Stock Rollback | N/A | N/A | **6-layer A/B failsafe, `slot_b` kept RO** |
-| Optional Legacy App Bridge | Built-in | N/A | **Opt-in firewall (`--mammotion-compat`)** |
+| Dual-Slot A/B Upgrades & Rollback | Closed vendor updater | N/A | **Native `libreMotion` on both `_a` & `_b` (1-reboot upgrade/downgrade)** |
+| Official Mammotion App & Cloud | Built-in with vendor backdoors | N/A | **Opt-in & toggleable, SSH/OTA/telemetry stripped** |
 
 ---
 
@@ -79,7 +79,7 @@ We actively want owners of these Mammotion mowers to help verify board IDs, devi
 
 ## I have a Mammotion that's not listed as supported, what can I do?
 
-You do not need to be a kernel hacker to help add your mower. If you have local access to your mower on your home network and use an AI coding agent (Claude Code, Codex, Cursor, etc.), clone this repository and paste this prompt:
+You do not need to be a kernel hacker to help add your mower. If you have local access to your mower on your home network and use an AI coding agent (Codex, Gemini, Cursor, etc.), clone this repository and paste this prompt:
 
 ```text
 I own a Mammotion <MODEL NAME> at <MOWER_IP> on my home network.
@@ -148,6 +148,22 @@ flowchart LR
 
 ---
 
+## Optional Mammotion App & Cloud Compatibility (Without the Backdoors)
+
+Want to keep using the official Mammotion mobile app over **BLE or Cloud** just like stock firmware? You can, **strictly opt-in** and toggleable at runtime (`--mammotion-compat`, Home Assistant switches, or Web Studio sidebar). It is never mandatory for local operation.
+
+When enabled, `libremotion-mammotion` speaks the native protocol behind the hard-coded firewall in [`crates/libremotion-mammotion/src/security_filter.rs`](crates/libremotion-mammotion/src/security_filter.rs) (zero shell or subprocess APIs):
+
+| Allowed (Normal App Controls) | Permanently Blocked (Backdoors & Telemetry) |
+| :--- | :--- |
+| Mowing start/pause/stop/dock & zone selection | **Remote root/SSH activation** (`device_config_resp_service` / `device_config_req` `code=7`) |
+| Map/pose reporting, schedules, cutting height | **Forced cloud OTA flashes** (`ota_upgrade_service`, `MctlOta` `3/4/5`); manifests archived passively to `/userdata/ota-manifests/` |
+| Headlights / auto-headlights, rain protection | **Arbitrary file transfers & off-chip flash writes** (`device_file_config_service`, `DrvUploadFile*`, `FileTransferRequest`, `SysOffChipFlash`, `cfg_restore`) |
+| Reverse safety mode, child protection, audio volume | **Raw `msgbus_pkt` & DDS debug injection** (`MctlSys 53..55, 57..58`, `DrvDebugDdsZmq`, `PdtMessage`, `MctlCfg`) |
+| Local BLE setup & status updates | **Blackbox uploads** (`code=16`, `data_trace_service`), **cloud Wi-Fi mutations**, and **uninvited FPV camera streaming** (`SocMul 3..6, 11`) |
+
+---
+
 ## Home Assistant
 
 libreMotion works out of the box with **Home Assistant** over your LAN with no MQTT broker required:
@@ -163,18 +179,18 @@ Full setup instructions live in [`docs/home-assistant.md`](docs/home-assistant.m
 
 ---
 
-## 6-Layer A/B Failsafe
+## 6-Layer Dual-Slot A/B Failsafe & Upgrades
 
-On the verified YUKA mini 2 layout, libreMotion flashes only **Slot `_a`** (`boot_a` + `system_a`) and keeps stock firmware untouched on **Slot `_b`**:
+`libreMotion` runs symmetrically on **both** Slot `_a` (`boot_a` / `system_a`) and Slot `_b` (`boot_b` / `system_b`), resolving `/` dynamically via `/dev/root`. No stock firmware stays behind on `slot_b` to accidentally run vendor `fota`, and upgrades or downgrades alternate cleanly between confirmed `libreMotion` generations in a single reboot:
 
-1. **Kernel-level read-only locks (`preInitScript`):** locks `GPT`, `miniboot`, `uboot_a/b`, `ubootenv`, `vbmeta_a/b`, `factory`, active `boot`/`system`, and every inactive `slot_b` partition via `blockdev --setro` before Stage 2.
+1. **Kernel-level read-only locks (`preInitScript`):** locks `GPT`, `miniboot`, `uboot_a/b`, `ubootenv`, `vbmeta_a/b`, `factory`, both `boot`/`system`/`hbre`/`app` A/B pairs (`p10..p17`), and the peer `liferec` slot via `blockdev --setro` before Stage 2.
 2. **U-Boot `ab_select` + hardware watchdog:** trial boots arm `--tries 3`, `dw-wdt` (`15s` runtime / `30s` reboot), and `panic=5`.
-3. **Stage-2 dead-man backstop (`135s`):** logs diagnostics and rolls back `misc` BCB if neither Phase 1 nor local readiness signals appear.
+3. **Stage-2 dead-man backstop (`135s`):** logs diagnostics and rolls back `misc` BCB to the confirmed peer slot if neither Phase 1 nor local readiness signals appear.
 4. **Auto-confirm soak (`90s`):** confirms `successful_boot=true` only after sustained network and control-plane health checks; rolls back on the final try.
 5. **Always-on `yuka-runtime-guardian`:** RescueParty boot-streak rollback (`> 3`), local daemon watchdog (`50s` restart / `180s` rollback), and two-tier Wi-Fi self-healing (`30s` restart / `90s` USB `gpio499` power cycle).
 6. **STM32H5 power-off handshake (`0x4C`):** cleanly latches battery state, logs power events, and calls `sync()` before the MCU cuts DC power.
 
-See [`docs/boot-flow.md`](docs/boot-flow.md) for full details and [`scripts/flash-mower.sh`](scripts/flash-mower.sh) for the guarded A/B bounce updater.
+See [`docs/boot-flow.md`](docs/boot-flow.md) for full details and [`scripts/flash-mower.sh`](scripts/flash-mower.sh) for the dual-slot ping-pong updater.
 
 ---
 
@@ -213,7 +229,7 @@ This produces `boot.fit`, `system.img` (checked `< 512 MiB` with `e2fsck -nf`), 
 ./scripts/flash-mower.sh ./result <mower-ip>
 ```
 
-The script validates SHA-256 checksums locally, verifies `slot_b` is a healthy fallback, writes `boot_a`/`system_a` unmounted via `slot_b:2222` with readback verification, arms `--tries 3`, and waits for the 90s auto-confirm soak.
+The script validates SHA-256 checksums locally, detects the active slot (`a` or `b`), verifies it is confirmed healthy, writes `boot`/`system` directly to the unmounted inactive peer slot with `blockdev --setrw`/`--setro` bracketing and full readback SHA-256 verification, arms `--tries 3`, reboots once, and waits for the 90s auto-confirm soak.
 
 ---
 
@@ -233,8 +249,8 @@ The script validates SHA-256 checksums locally, verifies `slot_b` is a healthy f
 
 ## FAQ
 
-**Does libreMotion brick my mower or erase the factory firmware?**
-No, provided you follow the guarded Slot `_a` workflow and never write to `miniboot`, `uboot`, `vbmeta`, `factory`, or `slot_b`. Those partitions are locked read-only by the kernel during boot.
+**Does libreMotion brick my mower or prevent downgrades?**
+No, provided you follow the dual-slot updater (`scripts/flash-mower.sh`) and never write to `miniboot`, `uboot`, `vbmeta`, `factory`, or the currently booted active slot. Both `slot_a` and `slot_b` run `libreMotion` symmetrically and are locked read-only by the kernel during boot, so you can upgrade or roll back in a single reboot.
 
 **Why does `system_a` / `libremotiond` use lowercase while docs say `libreMotion`?**
 **libreMotion** is the project and org name; Rust crates (`libremotion-*`), binary (`libremotiond`), and Nix option namespaces (`libremotion.*`) stay lowercase to follow Rust and Nix conventions.
@@ -249,4 +265,4 @@ No. libreMotion is an independent community project. Mammotion, LUBA, and YUKA a
 
 ## License
 
-[MIT](Cargo.toml) for libreMotion source code. External kernel/driver inputs (`x5-kernel`, `x5-drv-camsys`, `rtl8733bu`) retain their upstream licenses.
+[MIT + No Claude (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) for libreMotion source code, documentation, and assets. External kernel/driver inputs (`x5-kernel`, `x5-drv-camsys`, `rtl8733bu`) retain their upstream licenses.

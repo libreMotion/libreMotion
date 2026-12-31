@@ -8,13 +8,14 @@ fi
 
 BUNDLE_DIR="${1%/}"
 MOWER_IP="${2:-172.16.1.122}"
+MOWER_SSH_PORT="${MOWER_SSH_PORT:-22}"
 BOOT_FIT="$BUNDLE_DIR/boot.fit"
 SYSTEM_IMG="$BUNDLE_DIR/system.img"
 SHA_FILE="$BUNDLE_DIR/SHA256SUMS"
-MAX_BOOT_BYTES=134217728   # 128 MiB (boot_a, mmcblk0p10)
-MAX_SYS_BYTES=536870912    # 512 MiB (system_a, mmcblk0p12)
+MAX_BOOT_BYTES=134217728   # 128 MiB (boot_a p10 / boot_b p11)
+MAX_SYS_BYTES=536870912    # 512 MiB (system_a p12 / system_b p13)
 
-SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new)
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -p "$MOWER_SSH_PORT")
 STAGING="/userdata/libremotion-staging"
 
 sha256_file() {
@@ -29,13 +30,18 @@ file_size() {
   python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$1"
 }
 
-patch_misc_trial_a() {
+patch_misc_trial_slot() {
   local in_path="$1"
   local out_path="$2"
-  python3 - "$in_path" "$out_path" <<'PY'
+  local active_slot="$3"
+  local target_slot="$4"
+  python3 - "$in_path" "$out_path" "$active_slot" "$target_slot" <<'PY'
 import struct, sys, zlib
 
-in_path, out_path = sys.argv[1], sys.argv[2]
+in_path, out_path, active_slot, target_slot = sys.argv[1:5]
+if active_slot not in ("a", "b") or target_slot not in ("a", "b") or active_slot == target_slot:
+    raise SystemExit(f"invalid slot pair: active={active_slot} target={target_slot}")
+
 raw = bytearray(open(in_path, "rb").read())
 if len(raw) < 0x0C30:
     raise SystemExit(f"misc image too short: {len(raw)} < {0x0C30}")
@@ -53,40 +59,64 @@ calc_crc = zlib.crc32(bcb[:28]) & 0xFFFFFFFF
 if stored_crc != calc_crc:
     raise SystemExit(f"BCB CRC32 mismatch: stored=0x{stored_crc:08x} calc=0x{calc_crc:08x}")
 
-# Require slot_b to be a usable fallback (successful_boot=true, tries_remaining >= 1).
-b_meta0, b_meta1 = bcb[14], bcb[15]
-b_tries = (b_meta0 >> 4) & 0x07
-b_succ = (b_meta0 & 0x80) != 0
-if not b_succ or b_tries < 1:
-    raise SystemExit(f"refusing flash: slot_b fallback not healthy (successful_boot={b_succ}, tries_remaining={b_tries})")
+active_idx = 0 if active_slot == "a" else 1
+target_idx = 0 if target_slot == "a" else 1
+a_off = 12 + active_idx * 2
+t_off = 12 + target_idx * 2
 
-# Schedule slot_a trial boot: priority=15, tries_remaining=3, successful_boot=false, verity_corrupted=false.
-bcb[0:4] = b"a\x00\x00\x00"
-bcb[12] = 15 | (3 << 4)
-bcb[13] = 0x00
+# Require active slot to be a confirmed healthy fallback (successful_boot=true, tries_remaining >= 1).
+a_meta0, a_meta1 = bcb[a_off], bcb[a_off + 1]
+a_tries = (a_meta0 >> 4) & 0x07
+a_succ = (a_meta0 & 0x80) != 0
+if not a_succ or a_tries < 1:
+    raise SystemExit(
+        f"refusing flash: active slot_{active_slot} fallback not healthy "
+        f"(successful_boot={a_succ}, tries_remaining={a_tries})"
+    )
 
-# Keep slot_b at priority=14 while preserving successful_boot and tries_remaining >= 1.
-bcb[14] = 14 | (max(1, b_tries) << 4) | 0x80
-bcb[15] = b_meta1 & ~0x01
+# Schedule target slot trial boot: priority=15, tries_remaining=3, successful_boot=false, verity_corrupted=false.
+bcb[0:4] = target_slot.encode("ascii") + b"\x00\x00\x00"
+bcb[t_off] = 15 | (3 << 4)
+bcb[t_off + 1] = 0x00
+
+# Keep active slot as standby fallback: priority=14, successful_boot=true, tries_remaining >= 2.
+bcb[a_off] = 14 | (max(2, a_tries) << 4) | 0x80
+bcb[a_off + 1] = a_meta1 & ~0x01
 
 struct.pack_into("<I", bcb, 28, zlib.crc32(bcb[:28]) & 0xFFFFFFFF)
 raw[BCB_OFF:BCB_OFF + 32] = bcb
 
-# Update Hobot expected_slot block (0x0C00..0x0C30) with expected_slot=0 (slot_a).
+# Update Hobot expected_slot block (0x0C00..0x0C30): 0 = slot_a, 1 = slot_b.
 hb = bytearray(raw[HOBOT_OFF:HOBOT_OFF + 48])
 hb_stored = struct.unpack_from("<I", hb, 44)[0]
 hb_calc = zlib.crc32(hb[:44]) & 0xFFFFFFFF
 if hb_stored == hb_calc:
-    struct.pack_into("<I", hb, 4, 0)
+    struct.pack_into("<I", hb, 4, target_idx)
 else:
     hb = bytearray(48)
-    struct.pack_into("<II", hb, 0, 0, 0)
+    struct.pack_into("<II", hb, 0, 0, target_idx)
 struct.pack_into("<I", hb, 44, zlib.crc32(hb[:44]) & 0xFFFFFFFF)
 raw[HOBOT_OFF:HOBOT_OFF + 48] = hb
 
 open(out_path, "wb").write(raw)
-print(f"patched trial-a BCB: crc32=0x{struct.unpack_from('<I', bcb, 28)[0]:08x} slot_a=0x{bcb[12]:02x} slot_b=0x{bcb[14]:02x}")
+print(
+    f"patched trial-{target_slot} BCB: crc32=0x{struct.unpack_from('<I', bcb, 28)[0]:08x} "
+    f"slot_a=0x{bcb[12]:02x} slot_b=0x{bcb[14]:02x} expected_slot={target_idx}"
+)
 PY
+}
+
+detect_remote_slot() {
+  local cmdline
+  cmdline="$(ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'cat /proc/cmdline')"
+  case "$cmdline" in
+    *"hobotboot.slot_suffix=_a"*) echo "a" ;;
+    *"hobotboot.slot_suffix=_b"*) echo "b" ;;
+    *)
+      echo "error: could not detect hobotboot.slot_suffix from cmdline: $cmdline" >&2
+      return 1
+      ;;
+  esac
 }
 
 # 1. Validate local bundle artifacts and SHA256SUMS.
@@ -125,180 +155,158 @@ echo "bundle ok: boot.fit=${BOOT_BYTES}B (${BOOT_SHA}), system.img=${SYS_BYTES}B
 TMPDIR_LOCAL="$(mktemp -d)"
 trap 'rm -rf -- "$TMPDIR_LOCAL"' EXIT
 
-# 2. Detect whether the mower is currently on libreMotion slot_a (SSH 22) or stock slot_b (SSH 2222).
-MODE=""
-if ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" 'true' >/dev/null 2>&1; then
-  MODE="slot_a"
-elif ssh "${SSH_OPTS[@]}" -p 2222 "root@${MOWER_IP}" 'true' >/dev/null 2>&1; then
-  MODE="slot_b"
-else
-  echo "error: mower ${MOWER_IP} unreachable on both SSH port 22 (slot_a) and 2222 (slot_b)" >&2
+# 2. Verify SSH connectivity and safety state (if libreMotion HTTP API is running).
+if ! ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'true' >/dev/null 2>&1; then
+  echo "error: mower ${MOWER_IP} unreachable on SSH port ${MOWER_SSH_PORT}" >&2
   exit 1
 fi
-echo "detected active mower slot: ${MODE}"
 
-upload_and_verify() {
-  local port="$1"
-  echo "uploading boot.fit, system.img, SHA256SUMS to ${MOWER_IP}:${port}:${STAGING}..."
-  ssh "${SSH_OPTS[@]}" -p "$port" "root@${MOWER_IP}" "mkdir -p '$STAGING'"
-  ssh "${SSH_OPTS[@]}" -p "$port" "root@${MOWER_IP}" "cat > '$STAGING/boot.fit'" < "$BOOT_FIT"
-  ssh "${SSH_OPTS[@]}" -p "$port" "root@${MOWER_IP}" "cat > '$STAGING/system.img'" < "$SYSTEM_IMG"
-  ssh "${SSH_OPTS[@]}" -p "$port" "root@${MOWER_IP}" "cat > '$STAGING/SHA256SUMS'" < "$SHA_FILE"
-  ssh "${SSH_OPTS[@]}" -p "$port" "root@${MOWER_IP}" "set -eu
-    set -- \$(sha256sum '$STAGING/boot.fit'); test \"\$1\" = '$BOOT_SHA'
-    set -- \$(sha256sum '$STAGING/system.img'); test \"\$1\" = '$SYS_SHA'
-    sync
-    echo 'staging SHA-256 verified'"
-}
-
-wait_for_port() {
-  local port="$1"
-  local max_sec="$2"
-  local start
-  start="$(date +%s)"
-  while true; do
-    if ssh "${SSH_OPTS[@]}" -p "$port" "root@${MOWER_IP}" 'true' >/dev/null 2>&1; then
-      return 0
-    fi
-    if [ $(( $(date +%s) - start )) -ge "$max_sec" ]; then
-      return 1
-    fi
-    sleep 5
-  done
-}
-
-# 3. If currently on slot_a, verify safety + slot_b fallback, stage images, and bounce into slot_b.
-if [ "$MODE" = "slot_a" ]; then
+if STATE_JSON="$(curl -sfS --connect-timeout 3 "http://${MOWER_IP}:8080/api/state" 2>/dev/null)"; then
   curl -sfS -X POST -H 'Content-Type: application/json' -d '{"action":"stop"}' "http://${MOWER_IP}:8080/api/control" >/dev/null || true
-  STATE_JSON="$(curl -sfS "http://${MOWER_IP}:8080/api/state")"
   python3 - "$STATE_JSON" <<'PY'
 import json, sys
-s = json.loads(sys.argv[1])
-if s.get("mowing_active") or s.get("settings", {}).get("blades_armed"):
-    raise SystemExit(f"refusing flash while active: mowing_active={s.get('mowing_active')} blades_armed={s.get('settings', {}).get('blades_armed')}")
+st = json.loads(sys.argv[1])["state"]
+if st.get("mowing_active"):
+    raise SystemExit("refusing flash: mower is currently mowing")
+if st.get("settings", {}).get("blades_armed"):
+    raise SystemExit("refusing flash: blades_armed is true")
 print("mower safety check ok: mowing_active=false blades_armed=false")
 PY
-
-  ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" 'set -eu
-    test -x /userdata/device_messaging_bridge
-    test -s /userdata/.ssh/authorized_keys
-    SLOT_ST="$(libremotiond slot status --device /dev/mmcblk0p4)"
-    echo "$SLOT_ST"
-    echo "$SLOT_ST" | grep -q "slot_b:.*successful_boot=true"
-    test "$(blockdev --getsize64 /dev/mmcblk0p10)" -ge '"$BOOT_BYTES"'
-    test "$(blockdev --getsize64 /dev/mmcblk0p12)" -ge '"$SYS_BYTES"'
-  '
-
-  upload_and_verify 22
-
-  ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" 'dd if=/dev/mmcblk0p4 bs=4096 count=1 2>/dev/null' > "$TMPDIR_LOCAL/misc-orig.bin"
-  patch_misc_trial_a "$TMPDIR_LOCAL/misc-orig.bin" "$TMPDIR_LOCAL/misc-trial-a.bin"
-  ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" "cat > '$STAGING/misc-trial-a.bin'" < "$TMPDIR_LOCAL/misc-trial-a.bin"
-
-  echo "switching to fallback slot_b (port 2222) so boot_a/system_a can be written unmounted..."
-  ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" 'set -eu
-    libremotiond slot rollback --device /dev/mmcblk0p4
-    libremotiond slot status --device /dev/mmcblk0p4
-    sync
-    nohup sh -c "sleep 1; systemctl --force --force reboot" >/dev/null 2>&1 &
-  '
-  sleep 10
-  wait_for_port 2222 150 || {
-    echo "error: timed out waiting for stock slot_b on port 2222" >&2
-    exit 1
-  }
-  echo "stock slot_b is online on port 2222"
-else
-  upload_and_verify 2222
-  ssh "${SSH_OPTS[@]}" -p 2222 "root@${MOWER_IP}" 'dd if=/dev/mmcblk0p4 bs=4096 count=1 2>/dev/null' > "$TMPDIR_LOCAL/misc-orig.bin"
-  patch_misc_trial_a "$TMPDIR_LOCAL/misc-orig.bin" "$TMPDIR_LOCAL/misc-trial-a.bin"
-  ssh "${SSH_OPTS[@]}" -p 2222 "root@${MOWER_IP}" "cat > '$STAGING/misc-trial-a.bin'" < "$TMPDIR_LOCAL/misc-trial-a.bin"
 fi
 
-# 4. On stock slot_b: verify p10/p12 unmounted, flash, readback SHA-256 verify, and arm tries=3 trial boot.
-ssh "${SSH_OPTS[@]}" -p 2222 "root@${MOWER_IP}" "set -eu
-  if grep -qE '^/dev/mmcblk0p1[02] ' /proc/mounts; then
-    echo 'error: mmcblk0p10 or mmcblk0p12 is mounted!' >&2
+# 3. Determine active slot and inactive peer target partitions.
+ACTIVE_SLOT="$(detect_remote_slot)"
+if [ "$ACTIVE_SLOT" = "a" ]; then
+  TARGET_SLOT="b"
+  TARGET_BOOT="/dev/mmcblk0p11"
+  TARGET_SYS="/dev/mmcblk0p13"
+else
+  TARGET_SLOT="a"
+  TARGET_BOOT="/dev/mmcblk0p10"
+  TARGET_SYS="/dev/mmcblk0p12"
+fi
+echo "dual-slot ping-pong plan: active slot_${ACTIVE_SLOT} -> target slot_${TARGET_SLOT} (${TARGET_BOOT}, ${TARGET_SYS})"
+
+# 4. Verify active fallback health, target partitions unmounted, and partition sizes.
+ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" "set -eu
+  if command -v libremotiond >/dev/null 2>&1; then
+    libremotiond slot status --device /dev/mmcblk0p4
+    libremotiond slot is-confirmed --device /dev/mmcblk0p4 >/dev/null
+  fi
+  if grep -qE '^(${TARGET_BOOT}|${TARGET_SYS}) ' /proc/mounts; then
+    echo 'error: target partition ${TARGET_BOOT} or ${TARGET_SYS} is mounted!' >&2
     exit 1
   fi
-  test -s '$STAGING/boot.fit'
-  test -s '$STAGING/system.img'
-  test -s '$STAGING/misc-trial-a.bin'
+  test \"\$(blockdev --getsize64 '${TARGET_BOOT}')\" -ge '${BOOT_BYTES}'
+  test \"\$(blockdev --getsize64 '${TARGET_SYS}')\" -ge '${SYS_BYTES}'
+  echo 'target partition checks ok'"
 
-  echo 'writing boot_a (/dev/mmcblk0p10)...'
-  dd if='$STAGING/boot.fit' of=/dev/mmcblk0p10 bs=1M conv=fsync
-  echo 'writing system_a (/dev/mmcblk0p12)...'
-  dd if='$STAGING/system.img' of=/dev/mmcblk0p12 bs=4M conv=fsync
+# 5. Pull current misc, patch trial target slot, upload images to /userdata staging, and verify SHA-256.
+ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'dd if=/dev/mmcblk0p4 bs=4096 count=1 2>/dev/null' > "$TMPDIR_LOCAL/misc-orig.bin"
+patch_misc_trial_slot "$TMPDIR_LOCAL/misc-orig.bin" "$TMPDIR_LOCAL/misc-trial.bin" "$ACTIVE_SLOT" "$TARGET_SLOT"
 
-  echo 'verifying readback SHA-256...'
-  set -- \$(head -c '$BOOT_BYTES' /dev/mmcblk0p10 | sha256sum)
-  if [ \"\$1\" != '$BOOT_SHA' ]; then
-    echo \"error: boot_a readback mismatch: got \$1 expected $BOOT_SHA (staying on slot_b)\" >&2
-    exit 1
-  fi
-  set -- \$(head -c '$SYS_BYTES' /dev/mmcblk0p12 | sha256sum)
-  if [ \"\$1\" != '$SYS_SHA' ]; then
-    echo \"error: system_a readback mismatch: got \$1 expected $SYS_SHA (staying on slot_b)\" >&2
-    exit 1
-  fi
-  echo 'readback SHA-256 OK for boot_a and system_a'
+echo "uploading boot.fit, system.img, SHA256SUMS, misc-trial.bin to ${MOWER_IP}:${MOWER_SSH_PORT}:${STAGING}..."
+ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" "mkdir -p '$STAGING'"
+ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" "cat > '$STAGING/boot.fit'" < "$BOOT_FIT"
+ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" "cat > '$STAGING/system.img'" < "$SYSTEM_IMG"
+ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" "cat > '$STAGING/SHA256SUMS'" < "$SHA_FILE"
+ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" "cat > '$STAGING/misc-trial.bin'" < "$TMPDIR_LOCAL/misc-trial.bin"
 
-  echo 'writing misc-trial-a.bin (tries=3, successful_boot=false) and rebooting into slot_a...'
-  dd if='$STAGING/misc-trial-a.bin' of=/dev/mmcblk0p4 bs=4096 count=1 conv=fsync
+ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" "set -eu
+  set -- \$(sha256sum '$STAGING/boot.fit'); test \"\$1\" = '$BOOT_SHA'
+  set -- \$(sha256sum '$STAGING/system.img'); test \"\$1\" = '$SYS_SHA'
   sync
-  nohup sh -c 'sleep 1; reboot -f' >/dev/null 2>&1 &
-"
+  echo 'staging SHA-256 verified'"
 
-# 5. Wait for either new slot_a (port 22 + HTTP /api/status) or auto-rollback to slot_b (port 2222).
-sleep 12
+# 6. Unlock only inactive target partitions, write images, re-lock, and verify readback SHA-256.
+ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" "set -eu
+  if grep -qE '^(${TARGET_BOOT}|${TARGET_SYS}) ' /proc/mounts; then
+    echo 'error: target partition ${TARGET_BOOT} or ${TARGET_SYS} became mounted!' >&2
+    exit 1
+  fi
+  trap 'blockdev --setro \"${TARGET_BOOT}\" \"${TARGET_SYS}\" 2>/dev/null || true' EXIT
+  blockdev --setrw '${TARGET_BOOT}' '${TARGET_SYS}'
+  echo 'writing boot_${TARGET_SLOT} (${TARGET_BOOT})...'
+  dd if='$STAGING/boot.fit' of='${TARGET_BOOT}' bs=1M conv=fsync
+  echo 'writing system_${TARGET_SLOT} (${TARGET_SYS})...'
+  dd if='$STAGING/system.img' of='${TARGET_SYS}' bs=4M conv=fsync
+  blockdev --setro '${TARGET_BOOT}' '${TARGET_SYS}'
+  echo 'verifying readback SHA-256...'
+  set -- \$(head -c '${BOOT_BYTES}' '${TARGET_BOOT}' | sha256sum)
+  if [ \"\$1\" != '${BOOT_SHA}' ]; then
+    echo \"error: boot_${TARGET_SLOT} readback mismatch: got \$1 expected ${BOOT_SHA} (staying on slot_${ACTIVE_SLOT})\" >&2
+    rm -rf -- '$STAGING'
+    exit 1
+  fi
+  set -- \$(head -c '${SYS_BYTES}' '${TARGET_SYS}' | sha256sum)
+  if [ \"\$1\" != '${SYS_SHA}' ]; then
+    echo \"error: system_${TARGET_SLOT} readback mismatch: got \$1 expected ${SYS_SHA} (staying on slot_${ACTIVE_SLOT})\" >&2
+    rm -rf -- '$STAGING'
+    exit 1
+  fi
+  echo 'readback SHA-256 OK for boot_${TARGET_SLOT} and system_${TARGET_SLOT}'
+  echo 'writing misc-trial.bin (target=slot_${TARGET_SLOT}, tries=3, successful_boot=false) and rebooting...'
+  dd if='$STAGING/misc-trial.bin' of=/dev/mmcblk0p4 bs=4096 count=1 conv=fsync
+  rm -rf -- '$STAGING'
+  sync
+  (sleep 1; reboot) >/dev/null 2>&1 &"
+
+# 7. Wait for target slot (or automatic rollback back to active fallback slot).
+sleep 8
+START="$(date +%s)"
 BOOTED=""
-START_WAIT="$(date +%s)"
 while true; do
-  if ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" 'true' >/dev/null 2>&1 && \
-     curl -sfS --max-time 2 "http://${MOWER_IP}:8080/api/status" >/dev/null 2>&1; then
-    BOOTED="slot_a"
-    break
+  if ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'true' >/dev/null 2>&1 \
+     && curl -sfS --connect-timeout 2 "http://${MOWER_IP}:8080/api/status" >/dev/null 2>&1; then
+    CUR_SLOT="$(detect_remote_slot)"
+    if [ "$CUR_SLOT" = "$TARGET_SLOT" ]; then
+      BOOTED="target"
+      break
+    elif [ "$CUR_SLOT" = "$ACTIVE_SLOT" ]; then
+      BOOTED="rollback"
+      break
+    fi
   fi
-  if ssh "${SSH_OPTS[@]}" -p 2222 "root@${MOWER_IP}" 'true' >/dev/null 2>&1; then
-    BOOTED="slot_b"
-    break
-  fi
-  if [ $(( $(date +%s) - START_WAIT )) -ge 240 ]; then
-    echo "error: timed out (240s) waiting for mower on slot_a (22) or slot_b (2222)" >&2
+  if [ $(( $(date +%s) - START )) -ge 240 ]; then
+    echo "error: timed out (240s) waiting for mower on SSH ${MOWER_SSH_PORT} and HTTP :8080" >&2
     exit 1
   fi
   sleep 5
 done
 
-if [ "$BOOTED" = "slot_b" ]; then
-  echo "AUTO-ROLLBACK SUCCEEDED -> mower recovered to stock slot_b (port 2222)" >&2
-  ssh "${SSH_OPTS[@]}" -p 2222 "root@${MOWER_IP}" 'cat /userdata/libremotion-last-failure.log 2>/dev/null || true' >&2
+if [ "$BOOTED" = "rollback" ]; then
+  echo "AUTO-ROLLBACK SUCCEEDED -> mower recovered to fallback slot_${ACTIVE_SLOT}" >&2
+  ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'cat /userdata/libremotion-last-failure.log 2>/dev/null || true' >&2
   exit 1
 fi
 
-echo "slot_a booted and responding on HTTP :8080 and SSH :22; waiting for auto-confirm soak..."
+# 8. Wait for auto-confirm soak so the new slot reaches successful_boot=true.
+echo "slot_${TARGET_SLOT} booted and responding on HTTP :8080 and SSH :${MOWER_SSH_PORT}; waiting for auto-confirm soak..."
 SOAK_START="$(date +%s)"
 while true; do
-  if ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" 'libremotiond slot is-confirmed --device /dev/mmcblk0p4' >/dev/null 2>&1; then
-    echo "slot_a confirmed good!"
-    break
+  if ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'true' >/dev/null 2>&1; then
+    CUR_SLOT="$(detect_remote_slot)"
+    if [ "$CUR_SLOT" = "$ACTIVE_SLOT" ]; then
+      echo "AUTO-ROLLBACK SUCCEEDED -> mower recovered to fallback slot_${ACTIVE_SLOT}" >&2
+      ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'cat /userdata/libremotion-last-failure.log 2>/dev/null || true' >&2
+      exit 1
+    fi
+    if [ "$CUR_SLOT" = "$TARGET_SLOT" ] \
+       && ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'libremotiond slot is-confirmed --device /dev/mmcblk0p4' >/dev/null 2>&1; then
+      echo "slot_${TARGET_SLOT} confirmed good!"
+      break
+    fi
   fi
-  if ssh "${SSH_OPTS[@]}" -p 2222 "root@${MOWER_IP}" 'true' >/dev/null 2>&1; then
-    echo "AUTO-ROLLBACK SUCCEEDED -> mower recovered to stock slot_b (port 2222)" >&2
-    ssh "${SSH_OPTS[@]}" -p 2222 "root@${MOWER_IP}" 'cat /userdata/libremotion-last-failure.log 2>/dev/null || true' >&2
+  if [ $(( $(date +%s) - SOAK_START )) -ge 240 ]; then
+    echo "error: timed out (240s) waiting for slot_${TARGET_SLOT} confirmation" >&2
+    ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'libremotiond slot status --device /dev/mmcblk0p4; journalctl -u yuka-boot-healthcheck -n 30 --no-pager' >&2 || true
     exit 1
   fi
-  if [ $(( $(date +%s) - SOAK_START )) -ge 260 ]; then
-    echo "error: timed out (260s) waiting for slot_a confirmation" >&2
-    ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" 'libremotiond slot status --device /dev/mmcblk0p4; journalctl -u yuka-boot-healthcheck -n 30 --no-pager' >&2 || true
-    exit 1
-  fi
-  sleep 8
+  sleep 5
 done
 
-ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" "set -eu
-  rm -rf -- '$STAGING'
-  echo '=== FINAL SLOT STATUS ==='
+echo "=== FINAL SLOT STATUS ==="
+ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" '
   libremotiond slot status --device /dev/mmcblk0p4
-  echo 'current-system:' \$(readlink -f /run/current-system)
-"
+  echo "cmdline: $(cat /proc/cmdline)"
+  echo "current-system: $(readlink -f /run/current-system || true)"'

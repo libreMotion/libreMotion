@@ -26,29 +26,28 @@ From `firmware/extracted/app-startup/` (vendor scripts, installed 2.3.30.39):
 - `start_agl_pre.sh`: restores `/usr/liferec/shadow` from defaults if missing, **starts sshd**
   (`/etc/init.d/S50sshd start`), sets a minimal firewall (rejects only UDP 7400-7401 and UDP 9001),
   kills `telnetd`/`adbd`.
-- `start_agl_application.sh`: starts navigation/perception/fota/etc. Line ~296 runs
-  `/userdata/device_messaging_bridge` if present - this is the hook OUR persistent SSH uses.
+- `start_agl_application.sh`: starts the vendor navigation, perception, and OTA daemons.
 
 ## Boot FIT
 
 `firmware/extracted/boot-fit/boot.fit` is the extracted boot partition (FIT container with the kernel
 image and device tree). Inspect with `dumpimage`/`fdtget` to pull the kernel and DTB for an own build.
 
-## libreMotion 6-Layer Failover & Resilience Architecture
+## libreMotion 6-Layer Dual-Slot Native A/B Failsafe (`slot_a` <-> `slot_b`)
 
-When running libreMotion on Slot `_a`, six independent layers guard against bricks, hangs, Wi-Fi loss, and accidental corruption of stock Slot `_b`:
+`libreMotion` uses **both** Slot `_a` (`boot_a` `p10` / `system_a` `p12`) and Slot `_b` (`boot_b` `p11` / `system_b` `p13`) symmetrically with `/dev/root` resolving dynamically from `hobotboot.slot_suffix`. Keeping `libreMotion` on both slots enables single-reboot upgrades and instant downgrades between confirmed `libreMotion` generations while eliminating any risk of a vendor fallback boot running stock `fota`. Six independent layers guard every boot and update:
 
-1. **Kernel-level partition write protection (`preInitScript`)**: Immediately in PID 1 before Stage 2, `blockdev --setro` locks MBR/GPT (`p1`), `miniboot`/`bak1` (`p2..p3`), `uboot_a/b` (`p5..p6`), `ubootenv` (`p7`), `vbmeta_a/b` (`p8..p9`), `factory` (`p18`), the active rootfs, active `boot`/`hbre`/`app`, and every inactive fallback slot partition (`slot_b`: `p11`, `p13`, `p15`, `p17`, `p21` when running `_a`). Only `misc` (`p4`), `config` (`p19`), active `liferec`, `colmap_data` (`p22`), `fota` (`p23`), and `userdata` (`p24`) remain writable.
-2. **U-Boot `ab_select` + `dw-wdt` hardware watchdog + `panic=5`**: Trial boots use `--tries 3` (`successful_boot=false`) so U-Boot falls back automatically even if the kernel never starts; `dw-wdt` (`RuntimeWatchdogSec=15s`, `RebootWatchdogSec=30s`) and `PANIC_TIMEOUT=5` reset frozen kernels or wedged `systemd` in hardware.
+1. **Kernel-level partition write protection (`preInitScript`)**: Immediately in PID 1 before Stage 2, `blockdev --setro` locks MBR/GPT (`p1`), `miniboot`/`bak1` (`p2..p3`), `uboot_a/b` (`p5..p6`), `ubootenv` (`p7`), `vbmeta_a/b` (`p8..p9`), `factory` (`p18`), both `boot`/`system`/`hbre`/`app` A/B partition pairs (`p10..p17`), and the peer `liferec` slot (`p21` on `_a`, `p20` on `_b`). Only `misc` (`p4`), `config` (`p19`), active `liferec`, `colmap_data` (`p22`), `fota` (`p23`), and `userdata` (`p24`) remain writable.
+2. **U-Boot `ab_select` + `dw-wdt` hardware watchdog + `panic=5`**: Trial boots use `--tries 3` (`successful_boot=false`) so U-Boot falls back automatically to the confirmed peer slot even if the kernel never starts; `dw-wdt` (`RuntimeWatchdogSec=15s`, `RebootWatchdogSec=30s`) and `PANIC_TIMEOUT=5` reset frozen kernels or wedged `systemd` in hardware.
 3. **Stage-2 dead-man backstop (`135s`)**: Disarms on either `/run/libremotion-phase1-ok` or `/run/libremotion-local-ok`. If neither appears within `135s`, it logs diagnostics to `/userdata/libremotion-logs/deadman-stage2.log`, rolls back `misc` BCB when unconfirmed or on a repeated streak (`>= 2`), and reboots.
 4. **Trial-boot auto-confirm soak (`yuka-boot-healthcheck`)**: Defaults to `requireManualConfirm = false`, `networkTimeoutSec = 120`, and `autoConfirmSteadySec = 90`. Phase 1 triggers one Wi-Fi restart at `45s` if needed and explicitly rolls back on the final try (`tries_remaining <= 1`).
 5. **Always-on `yuka-runtime-guardian`**: Runs even *after* `successful_boot=true`:
    - RescueParty boot streak (`maxBootFailStreak = 3`): increments `/userdata/libremotion-logs/boot-streak.count` once per boot and rolls back automatically on crash-loop boot #4 before clearing the streak after `120s` of healthy local probes.
-   - Local control-plane watchdog (`--local-only`): restarts `sshd` and `libremotiond` at `50s` of failure and rolls back to the fallback slot at `runtimeLocalFailRollbackSec` (`180s`).
+   - Local control-plane watchdog (`--local-only`): restarts `sshd` and `libremotiond` at `50s` of failure and rolls back to the peer slot at `runtimeLocalFailRollbackSec` (`180s`).
    - Two-tier Wi-Fi self-healing: Tier 1 (`30s` gateway loss while local daemons are healthy) restarts `wpa-supplicant-wlan0` and reconfigures `wlan0`; Tier 2 (`90s`, max once per `180s`) unloads `8733bu`, power-cycles `gpio499`, reloads `8733bu`, and brings `wlan0` back up.
 6. **STM32H5 power-off handshake (`MSG_TYPE_MCU_POWEROFF_INFORM = 0x4C`)**: Acknowledges MCU sleep/power-button notifications (matching `embed_service`), latches the last valid `battery_val`, logs to `/userdata/libremotion-logs/power-events.log`, surfaces the reason in `/api/state` / Home Assistant, and calls `sync()` before the STM32H5 cuts the DC rail (~30 min idle off-charger).
 
-Flash updates exclusively via `scripts/flash-mower.sh <bundle-dir> [mower-ip]`, which validates SHA-256 locally, verifies the `slot_b` fallback, bounces through `slot_b:2222` so `boot_a`/`system_a` are written unmounted with readback SHA-256 checks, arms `--tries 3`, and waits for the 90s auto-confirm soak (or prints the rollback log if auto-rollback triggers).
+Flash updates and downgrades exclusively via `scripts/flash-mower.sh <bundle-dir> [mower-ip]`, which validates SHA-256 locally, detects the active slot (`a` or `b`), verifies the active slot is confirmed healthy, temporarily unlocks only the unmounted inactive peer partitions (`p11`/`p13` when on `a`, `p10`/`p12` when on `b`), writes `boot.fit` and `system.img`, re-locks read-only, verifies readback SHA-256, arms `--tries 3`, reboots once, and waits for the 90s auto-confirm soak (or prints the rollback log if auto-rollback triggers).
 
 ## Open questions before flashing an own image
 

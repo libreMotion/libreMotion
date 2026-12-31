@@ -298,11 +298,15 @@ pub fn mark_current_slot_good(path: &Path, current_slot: BootSlot) -> Result<Mis
     let idx = current_slot.index();
     state.bcb.slot_suffix = [current_slot.suffix_byte(), 0, 0, 0];
     state.bcb.slots[idx].successful_boot = true;
-    state.bcb.slots[idx].tries_remaining = state.bcb.slots[idx].tries_remaining.max(1);
+    state.bcb.slots[idx].tries_remaining = state.bcb.slots[idx].tries_remaining.max(3);
     state.bcb.slots[idx].priority = 15;
     let other_idx = current_slot.other().index();
     if state.bcb.slots[other_idx].priority >= 15 {
         state.bcb.slots[other_idx].priority = 14;
+    }
+    if state.bcb.slots[other_idx].successful_boot {
+        state.bcb.slots[other_idx].tries_remaining =
+            state.bcb.slots[other_idx].tries_remaining.max(2);
     }
 
     let hb = state.hobot.get_or_insert(HobotExpectedSlot {
@@ -332,6 +336,11 @@ pub fn set_active_slot(path: &Path, target_slot: BootSlot, tries: u8) -> Result<
     state.bcb.slots[target_idx].verity_corrupted = false;
 
     state.bcb.slots[other_idx].priority = 14;
+    if state.bcb.slots[other_idx].successful_boot {
+        state.bcb.slots[other_idx].tries_remaining =
+            state.bcb.slots[other_idx].tries_remaining.max(2);
+        state.bcb.slots[other_idx].verity_corrupted = false;
+    }
 
     let hb = state.hobot.get_or_insert(HobotExpectedSlot {
         flags: 0,
@@ -487,14 +496,63 @@ mod tests {
         assert_eq!(rolled.bcb.slots[0].priority, 14);
         assert_eq!(rolled.bcb.slots[0].tries_remaining, 0);
         assert!(!rolled.bcb.slots[0].successful_boot);
-        assert_eq!(rolled.bcb.slots[1].to_bytes(), [0x9f, 0x00]);
+        assert_eq!(rolled.bcb.slots[1].to_bytes(), [0xaf, 0x00]);
         assert_eq!(rolled.bcb.slots[1].priority, 15);
-        assert_eq!(rolled.bcb.slots[1].tries_remaining, 1);
+        assert_eq!(rolled.bcb.slots[1].tries_remaining, 2);
         assert!(rolled.bcb.slots[1].successful_boot);
         assert_eq!(rolled.hobot.as_ref().unwrap().expected_slot, 1);
 
         let (confirmed_b, _) = is_slot_confirmed(&tmp, BootSlot::B).unwrap();
         assert!(confirmed_b);
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ping_pong_ab_upgrade_and_downgrade_roundtrip() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("libremotion_misc_pp_{}.bin", nonce));
+        let mut img = vec![0u8; 4096];
+        img[BCB_OFFSET..BCB_OFFSET + BCB_LEN].copy_from_slice(&STOCK_BCB);
+        img[HOBOT_AB_OFFSET..HOBOT_AB_OFFSET + HOBOT_AB_LEN].copy_from_slice(&stock_hobot());
+        fs::write(&tmp, &img).unwrap();
+
+        let good_a = mark_current_slot_good(&tmp, BootSlot::A).unwrap();
+        assert!(good_a.bcb.slots[0].successful_boot);
+        assert!(good_a.bcb.slots[0].tries_remaining >= 3);
+        assert!(good_a.bcb.slots[1].tries_remaining >= 2);
+
+        let trial_b = set_active_slot(&tmp, BootSlot::B, 3).unwrap();
+        assert_eq!(trial_b.bcb.active_slot(), Some(BootSlot::B));
+        assert_eq!(trial_b.bcb.slots[1].priority, 15);
+        assert_eq!(trial_b.bcb.slots[1].tries_remaining, 3);
+        assert!(!trial_b.bcb.slots[1].successful_boot);
+        assert!(trial_b.bcb.slots[0].successful_boot);
+        assert!(trial_b.bcb.slots[0].tries_remaining >= 2);
+        assert_eq!(trial_b.hobot.as_ref().unwrap().expected_slot, 1);
+
+        let good_b = mark_current_slot_good(&tmp, BootSlot::B).unwrap();
+        assert!(good_b.bcb.slots[1].successful_boot);
+        assert!(good_b.bcb.slots[1].tries_remaining >= 3);
+        assert!(good_b.bcb.slots[0].successful_boot);
+        assert!(good_b.bcb.slots[0].tries_remaining >= 2);
+
+        let trial_a = set_active_slot(&tmp, BootSlot::A, 3).unwrap();
+        assert_eq!(trial_a.bcb.active_slot(), Some(BootSlot::A));
+        assert_eq!(trial_a.bcb.slots[0].priority, 15);
+        assert!(!trial_a.bcb.slots[0].successful_boot);
+        assert!(trial_a.bcb.slots[1].successful_boot);
+        assert!(trial_a.bcb.slots[1].tries_remaining >= 2);
+        assert_eq!(trial_a.hobot.as_ref().unwrap().expected_slot, 0);
+
+        let rolled = rollback_to_other_slot(&tmp, BootSlot::A).unwrap();
+        assert_eq!(rolled.bcb.active_slot(), Some(BootSlot::B));
+        assert!(rolled.bcb.slots[1].successful_boot);
+        assert!(rolled.bcb.slots[1].tries_remaining >= 2);
+        assert_eq!(rolled.hobot.as_ref().unwrap().expected_slot, 1);
 
         let _ = fs::remove_file(&tmp);
     }

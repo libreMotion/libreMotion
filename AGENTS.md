@@ -43,7 +43,7 @@ Follow [`CONTRIBUTING.md`](CONTRIBUTING.md) step by step:
 ## Hard Safety Boundaries
 
 - **Never** commit vendor firmware dumps, `.ota` files, private keys, Wi-Fi PSKs, serials, tokens, or personal maps (`firmware/`, `campaign-private/`, `handoff/`, `security/` stay local and gitignored).
-- **Never** write to `miniboot`, `uboot`, `ubootenv`, `vbmeta`, `factory`, or stock fallback `slot_b`.
+- **Never** write to `miniboot`, `uboot`, `ubootenv`, `vbmeta`, `factory`, or the currently booted active slot (`scripts/flash-mower.sh` writes only the unmounted inactive peer slot).
 - **Never** arm blades (`blades_armed: true`) during bring-up Stages 0 through 5 or without explicit owner confirmation.
 - **Never** bypass `scripts/flash-mower.sh` SHA-256 / fallback / readback checks.
 - Stage specific files only (never `git add .` or `git add -A`) and keep commits focused and reversible.

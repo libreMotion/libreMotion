@@ -123,15 +123,19 @@ let
     # falling back to /lib/firmware (where regulatory.db resides).
     bt_fw_extracted=0
     if ${pkgs.util-linuxMinimal}/bin/mountpoint -q /userdata && \
-       [ ! -s /userdata/firmware/rtl8723fu_fw ] && \
-       [ -b /dev/mmcblk0p13 ]; then
-      ${pkgs.coreutils}/bin/mkdir -p -m 0755 /userdata/firmware
-      ${pkgs.e2fsprogs}/bin/debugfs -R "dump /lib/firmware/rtl_bt/rtl8733bu_fw.bin /userdata/firmware/rtl8723fu_fw" /dev/mmcblk0p13 >/dev/null 2>&1 || true
-      ${pkgs.e2fsprogs}/bin/debugfs -R "dump /lib/firmware/rtl_bt/rtl8733bu_config.bin /userdata/firmware/rtl8723fu_config" /dev/mmcblk0p13 >/dev/null 2>&1 || true
-      ${pkgs.coreutils}/bin/chmod 0644 /userdata/firmware/rtl8723fu_fw /userdata/firmware/rtl8723fu_config 2>/dev/null || true
-      if [ -s /userdata/firmware/rtl8723fu_fw ]; then
-        bt_fw_extracted=1
-      fi
+       [ ! -s /userdata/firmware/rtl8723fu_fw ]; then
+      for sys_part in /dev/mmcblk0p13 /dev/mmcblk0p12; do
+        if [ -b "$sys_part" ]; then
+          ${pkgs.coreutils}/bin/mkdir -p -m 0755 /userdata/firmware
+          ${pkgs.e2fsprogs}/bin/debugfs -R "dump /lib/firmware/rtl_bt/rtl8733bu_fw.bin /userdata/firmware/rtl8723fu_fw" "$sys_part" >/dev/null 2>&1 || true
+          ${pkgs.e2fsprogs}/bin/debugfs -R "dump /lib/firmware/rtl_bt/rtl8733bu_config.bin /userdata/firmware/rtl8723fu_config" "$sys_part" >/dev/null 2>&1 || true
+          ${pkgs.coreutils}/bin/chmod 0644 /userdata/firmware/rtl8723fu_fw /userdata/firmware/rtl8723fu_config 2>/dev/null || true
+          if [ -s /userdata/firmware/rtl8723fu_fw ]; then
+            bt_fw_extracted=1
+            break
+          fi
+        fi
+      done
     fi
 
     # Extract device BLE RSA private key read-only from stock app partition onto /userdata/firmware (0400).
@@ -226,7 +230,7 @@ let
       );
 
   # Persistent flight recorder writing journald logs, pstore panic dumps, and optional netconsole
-  # onto the shared /userdata partition (mmcblk0p24) so logs survive fallback to stock slot _b.
+  # onto the shared /userdata partition (mmcblk0p24) so logs survive fallback to the standby A/B slot.
   flightRecorderScript = pkgs.writeShellScript "yuka-flight-recorder" ''
     set -u
 
@@ -726,22 +730,22 @@ let
     mountpoint -q /tmp || mount -n -t tmpfs -o nosuid,nodev,mode=1777,size=64M tmpfs /tmp
     mountpoint -q /var || mount -n -t tmpfs -o nosuid,nodev,mode=0755,size=64M tmpfs /var
 
-    # Keep bootloaders, factory, rootfs, and the inactive fallback slot write-protected at the
-    # kernel block layer so nothing in userspace can ever corrupt the golden fallback slot.
+    # Keep bootloaders, factory, rootfs, and both system/boot/hbre/app A/B partitions write-protected
+    # at the kernel block layer so nothing in userspace can accidentally corrupt either slot.
     slot_suffix=""
     for tok in $(cat /proc/cmdline 2>/dev/null || true); do
       case "$tok" in
         hobotboot.slot_suffix=*) slot_suffix="''${tok#*=}" ;;
       esac
     done
-    ro_parts="/dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p5 /dev/mmcblk0p6 /dev/mmcblk0p7 /dev/mmcblk0p8 /dev/mmcblk0p9 /dev/mmcblk0p18 ${cfg.rootDevice}"
     case "$slot_suffix" in
-      _a)
-        ro_parts="$ro_parts /dev/mmcblk0p10 /dev/mmcblk0p11 /dev/mmcblk0p13 /dev/mmcblk0p14 /dev/mmcblk0p15 /dev/mmcblk0p16 /dev/mmcblk0p17 /dev/mmcblk0p21"
-        ;;
-      _b)
-        ro_parts="$ro_parts /dev/mmcblk0p10 /dev/mmcblk0p11 /dev/mmcblk0p12 /dev/mmcblk0p14 /dev/mmcblk0p15 /dev/mmcblk0p16 /dev/mmcblk0p17 /dev/mmcblk0p20"
-        ;;
+      _a) [ -e /dev/root ] || ln -s /dev/mmcblk0p12 /dev/root 2>/dev/null || true ;;
+      _b) [ -e /dev/root ] || ln -s /dev/mmcblk0p13 /dev/root 2>/dev/null || true ;;
+    esac
+    ro_parts="/dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p5 /dev/mmcblk0p6 /dev/mmcblk0p7 /dev/mmcblk0p8 /dev/mmcblk0p9 /dev/mmcblk0p10 /dev/mmcblk0p11 /dev/mmcblk0p12 /dev/mmcblk0p13 /dev/mmcblk0p14 /dev/mmcblk0p15 /dev/mmcblk0p16 /dev/mmcblk0p17 /dev/mmcblk0p18"
+    case "$slot_suffix" in
+      _a) ro_parts="$ro_parts /dev/mmcblk0p21" ;;
+      _b) ro_parts="$ro_parts /dev/mmcblk0p20" ;;
     esac
     for p in $ro_parts; do
       [ -b "$p" ] && blockdev --setro "$p" 2>/dev/null || true
@@ -897,8 +901,8 @@ in
 
     rootDevice = lib.mkOption {
       type = lib.types.str;
-      default = "/dev/mmcblk0p12";
-      description = "Block device for read-only rootfs (default mmcblk0p12 = system_a).";
+      default = "/dev/root";
+      description = "Block device for read-only rootfs (/dev/root resolves dynamically to system_a p12 or system_b p13).";
     };
 
     wifiCountry = lib.mkOption {
