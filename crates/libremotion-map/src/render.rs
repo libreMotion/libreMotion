@@ -488,3 +488,223 @@ pub fn render_map_png(
 
     canvas.encode_png()
 }
+
+/// Encode a tightly packed RGBA8 buffer (`w * h * 4` bytes) to PNG.
+pub fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((w as usize) * (h as usize) / 2 + 256);
+    {
+        let bw = BufWriter::new(&mut out);
+        let mut encoder = png::Encoder::new(bw, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().expect("valid PNG header");
+        writer
+            .write_image_data(rgba)
+            .expect("valid PNG pixel buffer");
+    }
+    out
+}
+
+#[inline]
+pub fn blend_rgba_px(buf: &mut [u8], w: usize, h: usize, x: i32, y: i32, rgba: [u8; 4]) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+        return;
+    }
+    let idx = ((y as usize) * w + (x as usize)) * 4;
+    let sa = rgba[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        buf[idx..idx + 4].copy_from_slice(&rgba);
+        return;
+    }
+    let inv = 255 - sa;
+    buf[idx] = ((rgba[0] as u32 * sa + buf[idx] as u32 * inv) / 255) as u8;
+    buf[idx + 1] = ((rgba[1] as u32 * sa + buf[idx + 1] as u32 * inv) / 255) as u8;
+    buf[idx + 2] = ((rgba[2] as u32 * sa + buf[idx + 2] as u32 * inv) / 255) as u8;
+    buf[idx + 3] = 255;
+}
+
+pub fn draw_line_rgba(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    a: [f32; 2],
+    b: [f32; 2],
+    radius: f32,
+    rgba: [u8; 4],
+) {
+    let x0 = ((a[0].min(b[0]) - radius - 1.0).floor() as i32).max(0);
+    let x1 = ((a[0].max(b[0]) + radius + 1.0).ceil() as i32).min(w as i32 - 1);
+    let y0 = ((a[1].min(b[1]) - radius - 1.0).floor() as i32).max(0);
+    let y1 = ((a[1].max(b[1]) + radius + 1.0).ceil() as i32).min(h as i32 - 1);
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len_sq = dx * dx + dy * dy;
+    let r_pad = radius + 0.5;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let t = if len_sq < 1e-6 {
+                0.0
+            } else {
+                (((px - a[0]) * dx + (py - a[1]) * dy) / len_sq).clamp(0.0, 1.0)
+            };
+            let cx = a[0] + t * dx;
+            let cy = a[1] + t * dy;
+            let d = (px - cx).hypot(py - cy);
+            if d <= r_pad {
+                let edge = ((r_pad - d) / 0.8).clamp(0.0, 1.0);
+                let mut c = rgba;
+                c[3] = ((c[3] as f32) * edge) as u8;
+                blend_rgba_px(buf, w, h, x, y, c);
+            }
+        }
+    }
+}
+
+pub fn draw_rect_outline_rgba(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: i32,
+    rgba: [u8; 4],
+) {
+    let t = thickness.max(1);
+    let lx = x0.min(x1);
+    let rx = x0.max(x1);
+    let ty = y0.min(y1);
+    let by = y0.max(y1);
+    for k in 0..t {
+        for x in lx..=rx {
+            blend_rgba_px(buf, w, h, x, ty + k, rgba);
+            blend_rgba_px(buf, w, h, x, by - k, rgba);
+        }
+        for y in ty..=by {
+            blend_rgba_px(buf, w, h, lx + k, y, rgba);
+            blend_rgba_px(buf, w, h, rx - k, y, rgba);
+        }
+    }
+}
+
+pub fn fill_rect_rgba(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    rgba: [u8; 4],
+) {
+    let lx = x0.min(x1).max(0);
+    let rx = x0.max(x1).min(w as i32 - 1);
+    let ty = y0.min(y1).max(0);
+    let by = y0.max(y1).min(h as i32 - 1);
+    for y in ty..=by {
+        for x in lx..=rx {
+            blend_rgba_px(buf, w, h, x, y, rgba);
+        }
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        _ => [0x00; 7],
+    }
+}
+
+/// Draw crisp 5x7 bitmap ASCII text with optional background pill.
+pub fn draw_text_5x7(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    text: &str,
+    scale: i32,
+    fg: [u8; 4],
+    bg: Option<[u8; 4]>,
+) {
+    let s = scale.max(1);
+    let len = text.chars().count() as i32;
+    if len == 0 {
+        return;
+    }
+    let total_w = len * 6 * s - s;
+    let total_h = 7 * s;
+    if let Some(bg_col) = bg {
+        fill_rect_rgba(buf, w, h, x - 2, y - 2, x + total_w + 1, y + total_h + 1, bg_col);
+    }
+    let mut cx = x;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if ((bits >> (4 - rx)) & 1) != 0 {
+                    for sy in 0..s {
+                        for sx in 0..s {
+                            blend_rgba_px(buf, w, h, cx + rx * s + sx, y + (ry as i32) * s + sy, fg);
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * s;
+    }
+}

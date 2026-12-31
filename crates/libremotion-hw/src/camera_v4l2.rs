@@ -781,8 +781,27 @@ mod linux_v4l2 {
         }
 
         pub fn capture_frame(&mut self) -> io::Result<V4l2Frame> {
+            self.capture_frame_timeout(600)
+        }
+
+        pub fn capture_frame_timeout(&mut self, timeout_ms: i32) -> io::Result<V4l2Frame> {
             if !self.streaming {
                 return Err(io::Error::new(io::ErrorKind::NotConnected, "stream not started"));
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&mut pfd, 1, timeout_ms.max(10)) };
+            if prc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "V4L2 frame poll timed out",
+                ));
+            }
+            if prc < 0 {
+                return Err(io::Error::last_os_error());
             }
             let mut buf: V4l2BufferRaw = unsafe { mem::zeroed() };
             buf.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -908,6 +927,255 @@ mod stub_v4l2 {
 pub use linux_v4l2::V4l2MmapCapture;
 #[cfg(not(target_os = "linux"))]
 pub use stub_v4l2::V4l2MmapCapture;
+
+/// Convert a captured V4L2 frame (`GREY`, `NV12`, or `SBGGR10`) into 8-bit grayscale luminance.
+pub fn frame_to_gray8(width: u32, height: u32, pixel_format: u32, data: &[u8]) -> Option<Vec<u8>> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    if pixels == 0 {
+        return None;
+    }
+    if pixel_format == V4L2_PIX_FMT_GREY || pixel_format == V4L2_PIX_FMT_NV12 {
+        if data.len() >= pixels {
+            return Some(data[..pixels].to_vec());
+        }
+        return None;
+    }
+    if pixel_format == V4L2_PIX_FMT_SBGGR10 && data.len() >= pixels * 2 {
+        let mut out = Vec::with_capacity(pixels);
+        for pair in data[..pixels * 2].chunks_exact(2) {
+            let v10 = u16::from_le_bytes([pair[0], pair[1]]) & 0x03FF;
+            out.push((v10 >> 2) as u8);
+        }
+        return Some(out);
+    }
+    if data.len() >= pixels {
+        return Some(data[..pixels].to_vec());
+    }
+    None
+}
+
+/// Capture a single 8-bit grayscale frame from `cam0` with a hard 600 ms poll timeout so it
+/// can never stall callers. Falls back cleanly with an `io::Error` if V4L2 is absent or idle.
+pub fn capture_single_cam0_gray(cam_dev: &Path, i2c_bus: &Path) -> io::Result<(u32, u32, Vec<u8>)> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cam_dev, i2c_bus);
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "V4L2 capture is only supported on Linux",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !cam_dev.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} absent", cam_dev.display()),
+            ));
+        }
+        let mut try_capture = |init_i2c: bool| -> io::Result<(u32, u32, Vec<u8>)> {
+            if init_i2c && i2c_bus.exists() {
+                let sensor = Sc132GsSensorInit::new(i2c_bus, SC132GS_I2C_ADDR_LEFT);
+                let _ = sensor.init_linear_master();
+                let _ = sensor.set_streaming(true);
+            }
+            let mut cap = V4l2MmapCapture::open(cam_dev, V4l2Config::default())?;
+            cap.start()?;
+            let frame = cap.capture_frame_timeout(600)?;
+            let w = cap.config().width;
+            let h = cap.config().height;
+            let fmt = cap.config().pixel_format;
+            let _ = cap.stop();
+            let gray = frame_to_gray8(w, h, fmt, &frame.data).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "unexpected V4L2 frame format")
+            })?;
+            Ok((w, h, gray))
+        };
+        match try_capture(false) {
+            Ok(ok) => Ok(ok),
+            Err(_) => try_capture(true),
+        }
+    }
+}
+
+/// Annotate either a real grayscale camera frame (projected via `body_t_cam0^-1` and
+/// `KannalaBrandtCamera::project`) or a crisp synthetic ego-centric LiDAR perspective +
+/// top-down sector diagnostic frame (`640x544`) for the vision triage model.
+pub fn render_triage_snapshot_png(
+    ctx: &crate::types::TriageCaptureContext,
+    live_gray: Option<(u32, u32, &[u8])>,
+) -> (Vec<u8>, String) {
+    use libremotion_map::{
+        blend_rgba_px, draw_line_rgba, draw_rect_outline_rgba, draw_text_5x7, encode_rgba_png,
+        fill_rect_rgba,
+    };
+
+    let (w, h, mut buf, source) = if let Some((cw, ch, gray)) = live_gray {
+        let uw = cw.max(64) as usize;
+        let uh = ch.max(64) as usize;
+        let mut rgba = vec![0u8; uw * uh * 4];
+        for i in 0..(uw * uh).min(gray.len()) {
+            let g = gray[i];
+            rgba[i * 4] = g;
+            rgba[i * 4 + 1] = g;
+            rgba[i * 4 + 2] = g;
+            rgba[i * 4 + 3] = 255;
+        }
+        (uw, uh, rgba, "cam0_v4l2_gray".to_string())
+    } else {
+        let uw = 640usize;
+        let uh = 544usize;
+        let mut rgba = vec![0u8; uw * uh * 4];
+        for p in rgba.chunks_exact_mut(4) {
+            p.copy_from_slice(&[13, 20, 30, 255]);
+        }
+        // Subtle horizon grid for synthetic view (left: front perspective, right: top-down).
+        fill_rect_rgba(&mut rgba, uw, uh, 0, 0, 399, 543, [15, 25, 36, 255]);
+        fill_rect_rgba(&mut rgba, uw, uh, 400, 0, 639, 543, [11, 16, 23, 255]);
+        draw_line_rgba(&mut rgba, uw, uh, [400.0, 0.0], [400.0, 543.0], 1.0, [45, 62, 85, 255]);
+        draw_line_rgba(&mut rgba, uw, uh, [0.0, 240.0], [399.0, 240.0], 0.8, [45, 62, 85, 190]);
+        for i in 1..6 {
+            let y = 240.0 + (i as f32) * 50.0;
+            draw_line_rgba(&mut rgba, uw, uh, [0.0, y], [399.0, y], 0.5, [30, 46, 66, 150]);
+        }
+        // Plot ego-centric top-down grid on right pane (center at (520, 420), 110 px/m).
+        let ox = 520.0f32;
+        let oy = 420.0f32;
+        let scale = 110.0f32;
+        for r_m in [0.5f32, 1.0, 1.5, 2.0] {
+            let rr = r_m * scale;
+            draw_rect_outline_rgba(
+                &mut rgba,
+                uw,
+                uh,
+                (ox - rr) as i32,
+                (oy - rr) as i32,
+                (ox + rr) as i32,
+                (oy + rr) as i32,
+                1,
+                [28, 42, 60, 120],
+            );
+        }
+        // Mower body box.
+        draw_rect_outline_rgba(
+            &mut rgba,
+            uw,
+            uh,
+            (ox - 0.255 * scale) as i32,
+            (oy - 0.345 * scale) as i32,
+            (ox + 0.255 * scale) as i32,
+            (oy + 0.345 * scale) as i32,
+            2,
+            [52, 211, 153, 255],
+        );
+        // Project body scan points into both synthetic views.
+        for &p in &ctx.body_scan {
+            let (x, y, z) = (p[0], p[1], p[2]);
+            if x > 0.1 && x < 4.0 {
+                let u = 200.0 - (y / x) * 180.0;
+                let v = 240.0 - ((z - 0.22) / x) * 180.0;
+                let col = if z > 0.14 { [250, 204, 21, 220] } else { [56, 189, 248, 160] };
+                fill_rect_rgba(&mut rgba, uw, uh, u as i32 - 2, v as i32 - 2, u as i32 + 2, v as i32 + 2, col);
+            }
+            let tx = ox - y * scale;
+            let ty = oy - x * scale;
+            if tx >= 402.0 && tx < 638.0 && ty >= 30.0 && ty < 540.0 {
+                let col = if z > 0.14 { [251, 146, 60, 230] } else { [56, 189, 248, 150] };
+                fill_rect_rgba(&mut rgba, uw, uh, tx as i32 - 1, ty as i32 - 1, tx as i32 + 1, ty as i32 + 1, col);
+            }
+        }
+        // Highlight front cluster bounding box in both panes.
+        let c = &ctx.cluster;
+        let cx0 = (200.0 - (c.max_xyz[1] / c.min_xyz[0].max(0.2)) * 180.0).clamp(10.0, 389.0) as i32;
+        let cx1 = (200.0 - (c.min_xyz[1] / c.min_xyz[0].max(0.2)) * 180.0).clamp(10.0, 389.0) as i32;
+        let cy0 = (240.0 - ((c.max_xyz[2] - 0.22) / c.min_xyz[0].max(0.2)) * 180.0).clamp(32.0, 500.0) as i32;
+        let cy1 = (240.0 - ((c.min_xyz[2] - 0.22) / c.min_xyz[0].max(0.2)) * 180.0).clamp(32.0, 500.0) as i32;
+        draw_rect_outline_rgba(&mut rgba, uw, uh, cx0 - 6, cy0 - 6, cx1 + 6, cy1 + 6, 2, [239, 68, 68, 255]);
+        draw_text_5x7(&mut rgba, uw, uh, 12, 34, "LIDAR FRONT VIEW (NO LIVE CAM0)", 1, [203, 213, 225, 255], Some([11, 16, 23, 200]));
+        draw_text_5x7(&mut rgba, uw, uh, 412, 34, "TOP-DOWN BODY FRAME", 1, [203, 213, 225, 255], Some([11, 16, 23, 200]));
+        let bx0 = (ox - c.max_xyz[1] * scale) as i32 - 4;
+        let bx1 = (ox - c.min_xyz[1] * scale) as i32 + 4;
+        let by0 = (oy - c.max_xyz[0] * scale) as i32 - 4;
+        let by1 = (oy - c.min_xyz[0] * scale) as i32 + 4;
+        draw_rect_outline_rgba(&mut rgba, uw, uh, bx0, by0, bx1, by1, 2, [239, 68, 68, 255]);
+        (uw, uh, rgba, "synthetic_lidar_snapshot".to_string())
+    };
+
+    // If real cam0 image + calibration are available, project LiDAR points and cluster box onto cam0.
+    if live_gray.is_some() {
+        if let Some(calib) = ctx.cam_calib.as_ref() {
+            let cam0_t_body = calib.body_t_cam0.inverse_rigid();
+            let stride = (ctx.body_scan.len() / 600).max(1);
+            for p in ctx.body_scan.iter().step_by(stride) {
+                let pc = cam0_t_body.transform_point_f64([p[0] as f64, p[1] as f64, p[2] as f64]);
+                if pc[2] <= 0.12 {
+                    continue;
+                }
+                if let Some([u, v]) = calib.cam0.project(pc) {
+                    let ui = u.round() as i32;
+                    let vi = v.round() as i32;
+                    if ui >= 0 && vi >= 0 && ui < w as i32 && vi < h as i32 {
+                        let col = if p[2] > 0.14 {
+                            [251, 146, 60, 210]
+                        } else {
+                            [56, 189, 248, 160]
+                        };
+                        blend_rgba_px(&mut buf, w, h, ui, vi, col);
+                        blend_rgba_px(&mut buf, w, h, ui + 1, vi, col);
+                    }
+                }
+            }
+            let c = &ctx.cluster;
+            let mut min_u = f64::INFINITY;
+            let mut max_u = f64::NEG_INFINITY;
+            let mut min_v = f64::INFINITY;
+            let mut max_v = f64::NEG_INFINITY;
+            for x in [c.min_xyz[0], c.max_xyz[0]] {
+                for y in [c.min_xyz[1], c.max_xyz[1]] {
+                    for z in [c.min_xyz[2], c.max_xyz[2]] {
+                        let pc = cam0_t_body.transform_point_f64([x as f64, y as f64, z as f64]);
+                        if pc[2] > 0.10 {
+                            if let Some([u, v]) = calib.cam0.project(pc) {
+                                min_u = min_u.min(u);
+                                max_u = max_u.max(u);
+                                min_v = min_v.min(v);
+                                max_v = max_v.max(v);
+                            }
+                        }
+                    }
+                }
+            }
+            if min_u.is_finite() && max_u.is_finite() && min_v.is_finite() && max_v.is_finite() {
+                draw_rect_outline_rgba(
+                    &mut buf,
+                    w,
+                    h,
+                    (min_u as i32 - 8).max(4),
+                    (min_v as i32 - 8).max(24),
+                    (max_u as i32 + 8).min(w as i32 - 5),
+                    (max_v as i32 + 8).min(h as i32 - 5),
+                    2,
+                    [239, 68, 68, 255],
+                );
+            }
+        }
+    }
+
+    // Top telemetry HUD bar.
+    fill_rect_rgba(&mut buf, w, h, 0, 0, w as i32 - 1, 22, [11, 16, 23, 220]);
+    let hud = format!(
+        "D={:.2}M H={:.2}M PTS={} X={:.2} Y={:.2} SRC={}",
+        ctx.cluster.edge_distance_m,
+        ctx.cluster.height_above_ground_m,
+        ctx.cluster.point_count,
+        ctx.pose.x,
+        ctx.pose.y,
+        source.to_ascii_uppercase()
+    );
+    draw_text_5x7(&mut buf, w, h, 8, 7, &hud, 1, [226, 232, 240, 255], None);
+
+    (encode_rgba_png(w as u32, h as u32, &buf), source)
+}
 
 #[cfg(test)]
 mod tests {

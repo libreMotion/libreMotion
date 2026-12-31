@@ -361,6 +361,113 @@ impl AutonomousNavigator {
         }
     }
 
+    /// Splice a blades-off lateral bypass arc around a detected world-frame obstacle.
+    /// Returns `true` if a valid detour was inserted into the active leg list.
+    pub fn splice_local_bypass(
+        &mut self,
+        pose: Pose3D,
+        obstacle_world: Point2,
+        clear_radius_m: f64,
+        outer_zone: Option<&[Point2]>,
+        holes: &[Vec<Point2>],
+    ) -> bool {
+        if matches!(self.phase, NavPhase::EmergencyLatched | NavPhase::Idle)
+            || self.finished
+            || self.leg_idx >= self.legs.len()
+        {
+            return false;
+        }
+        let radius = (clear_radius_m + 0.32).clamp(0.42, 1.50);
+        let cur = [pose.x, pose.y];
+        let to_obs_x = obstacle_world[0] - cur[0];
+        let to_obs_y = obstacle_world[1] - cur[1];
+        let base_len = to_obs_x.hypot(to_obs_y);
+        let (fwd_x, fwd_y) = if base_len > 1e-3 {
+            (to_obs_x / base_len, to_obs_y / base_len)
+        } else {
+            (pose.yaw.cos(), pose.yaw.sin())
+        };
+        let left_n = [-fwd_y, fwd_x];
+
+        // Choose a side whose 5-point bypass arc stays inside the zone and outside holes.
+        let mut chosen_arc: Option<Vec<Point2>> = None;
+        let mut rejoin_pt = cur;
+        for side in [1.0f64, -1.0f64] {
+            let nx = left_n[0] * side;
+            let ny = left_n[1] * side;
+            let p0 = cur;
+            let p1 = [
+                obstacle_world[0] - fwd_x * (radius * 0.65) + nx * (radius * 0.72),
+                obstacle_world[1] - fwd_y * (radius * 0.65) + ny * (radius * 0.72),
+            ];
+            let p2 = [
+                obstacle_world[0] + nx * radius,
+                obstacle_world[1] + ny * radius,
+            ];
+            let p3 = [
+                obstacle_world[0] + fwd_x * (radius * 0.65) + nx * (radius * 0.72),
+                obstacle_world[1] + fwd_y * (radius * 0.65) + ny * (radius * 0.72),
+            ];
+            let p4 = [
+                obstacle_world[0] + fwd_x * (radius + 0.15),
+                obstacle_world[1] + fwd_y * (radius + 0.15),
+            ];
+            let arc = vec![p0, p1, p2, p3, p4];
+            let valid = if let Some(outer) = outer_zone {
+                outer.len() < 3
+                    || arc
+                        .iter()
+                        .skip(1)
+                        .all(|&pt| libremotion_map::geometry::point_in_region(pt, outer, holes))
+            } else {
+                true
+            };
+            if valid {
+                rejoin_pt = p4;
+                chosen_arc = Some(arc);
+                break;
+            }
+        }
+
+        let Some(arc) = chosen_arc else {
+            return false;
+        };
+
+        let leg = &self.legs[self.leg_idx];
+        let orig_phase = leg.phase;
+        let orig_speed = leg.speed_mps;
+        let orig_reverse = leg.reverse;
+        let resume_start_idx = (leg.seg_idx + 1).min(leg.points.len());
+        let mut remaining_pts: Vec<Point2> = vec![rejoin_pt];
+        let rejoin_clear = (clear_radius_m + 0.12).max(0.25);
+        for &pt in &leg.points[resume_start_idx..] {
+            if remaining_pts.len() == 1 && dist2(pt, obstacle_world) < rejoin_clear {
+                continue;
+            }
+            remaining_pts.push(pt);
+        }
+
+        let Some(detour_leg) = Leg::new(
+            NavPhase::TransitingChannel,
+            arc,
+            self.config.transit_speed_mps.min(0.45),
+            false,
+        ) else {
+            return false;
+        };
+
+        let tail_leg = Leg::new(orig_phase, remaining_pts, orig_speed, orig_reverse);
+        self.legs.remove(self.leg_idx);
+        if let Some(tail) = tail_leg {
+            self.legs.insert(self.leg_idx, tail);
+        }
+        self.legs.insert(self.leg_idx, detour_leg);
+        self.turning_in_place = false;
+        self.phase = NavPhase::TransitingChannel;
+        self.pre_hold_phase = NavPhase::TransitingChannel;
+        true
+    }
+
     pub fn progress_pct(&self) -> f32 {
         if self.finished {
             return 100.0;
@@ -813,5 +920,33 @@ mod tests {
         assert_eq!(latched.phase, NavPhase::EmergencyLatched);
         nav.clear_emergency();
         assert_eq!(nav.phase(), NavPhase::Idle);
+    }
+
+    #[test]
+    fn splice_local_bypass_disables_blades_and_keeps_tail() {
+        let plan = CoveragePlan {
+            zone_id: Some(1),
+            angle_deg: 0.0,
+            spacing_m: 0.25,
+            border_laps: 0,
+            speed_mps: 0.4,
+            border_paths: Vec::new(),
+            stripes: vec![[[0.0, 0.0], [6.0, 0.0]]],
+            execution_path: vec![[0.0, 0.0], [6.0, 0.0]],
+            total_length_m: 6.0,
+            estimated_minutes: 0.25,
+            area_m2: 2.0,
+        };
+        let outer = vec![[-1.0, -3.0], [7.0, -3.0], [7.0, 3.0], [-1.0, 3.0]];
+        let mut nav = AutonomousNavigator::default();
+        nav.start_plan(&plan, &[], None);
+        let pose = Pose3D::from_xyz_rpy(1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(nav.splice_local_bypass(pose, [1.6, 0.0], 0.30, Some(&outer), &[]));
+        assert_eq!(nav.phase(), NavPhase::TransitingChannel);
+        let cmd = nav.step(0.05, pose, SafetyInputs::default());
+        assert_eq!(cmd.blade_rpm_cmd, 0);
+        // Should still have a mowing tail after the detour leg.
+        assert!(nav.legs.len() >= 2);
+        assert_eq!(nav.legs[1].phase, NavPhase::MowingStripe);
     }
 }

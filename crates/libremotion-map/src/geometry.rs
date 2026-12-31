@@ -358,6 +358,121 @@ fn lerp(a: Point2, b: Point2, t: f64) -> Point2 {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
+/// Shift each edge `i -> (i + 1) % n` of a polygon inward by `edge_offsets_m[i]`
+/// (clamped to `[0.0, 0.60]`), intersecting consecutive shifted lines.
+pub fn inset_polygon_per_edge(poly: &[Point2], edge_offsets_m: &[f64]) -> Vec<Point2> {
+    let ccw = normalize_ccw(poly);
+    let n = ccw.len();
+    if n < 3 || edge_offsets_m.is_empty() {
+        return ccw;
+    }
+    let mut normals: Vec<Point2> = Vec::with_capacity(n);
+    let mut offsets: Vec<f64> = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = ccw[i];
+        let b = ccw[(i + 1) % n];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy).max(1e-9);
+        normals.push([-dy / len, dx / len]);
+        offsets.push(edge_offsets_m.get(i).copied().unwrap_or(0.0).clamp(0.0, 0.60));
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        let curr = i;
+        let p_prev = [
+            ccw[i][0] + normals[prev][0] * offsets[prev],
+            ccw[i][1] + normals[prev][1] * offsets[prev],
+        ];
+        let p_curr = [
+            ccw[i][0] + normals[curr][0] * offsets[curr],
+            ccw[i][1] + normals[curr][1] * offsets[curr],
+        ];
+        let d_prev = {
+            let a = ccw[prev];
+            let b = ccw[i];
+            let l = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+            [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
+        };
+        let d_curr = {
+            let a = ccw[i];
+            let b = ccw[(i + 1) % n];
+            let l = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+            [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
+        };
+        let denom = d_prev[0] * d_curr[1] - d_prev[1] * d_curr[0];
+        let max_shift = offsets[prev].max(offsets[curr]) * 2.5;
+        let candidate = if denom.abs() < 1e-6 {
+            let avg_d = 0.5 * (offsets[prev] + offsets[curr]);
+            let mut bx = normals[prev][0] + normals[curr][0];
+            let mut by = normals[prev][1] + normals[curr][1];
+            let bl = bx.hypot(by);
+            if bl < 1e-6 {
+                [ccw[i][0] + normals[curr][0] * avg_d, ccw[i][1] + normals[curr][1] * avg_d]
+            } else {
+                bx /= bl;
+                by /= bl;
+                [ccw[i][0] + bx * avg_d, ccw[i][1] + by * avg_d]
+            }
+        } else {
+            let qpx = p_curr[0] - p_prev[0];
+            let qpy = p_curr[1] - p_prev[1];
+            let t = (qpx * d_curr[1] - qpy * d_curr[0]) / denom;
+            let hit = [p_prev[0] + t * d_prev[0], p_prev[1] + t * d_prev[1]];
+            let shift = (hit[0] - ccw[i][0]).hypot(hit[1] - ccw[i][1]);
+            if shift > max_shift && shift > 1e-6 {
+                let s = max_shift / shift;
+                [
+                    ccw[i][0] + (hit[0] - ccw[i][0]) * s,
+                    ccw[i][1] + (hit[1] - ccw[i][1]) * s,
+                ]
+            } else {
+                hit
+            }
+        };
+        if candidate[0].is_finite()
+            && candidate[1].is_finite()
+            && (point_in_or_on_polygon(candidate, &ccw, 1e-6) || max_shift < 1e-6)
+        {
+            out.push(candidate);
+        } else {
+            out.push(ccw[i]);
+        }
+    }
+    if out.len() >= 3 && polygon_area(&out) > 0.2 {
+        out
+    } else {
+        ccw
+    }
+}
+
+fn point_in_or_on_polygon(pt: Point2, poly: &[Point2], eps: f64) -> bool {
+    if point_in_polygon(pt, poly) {
+        return true;
+    }
+    let eps_sq = eps * eps;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let len_sq = abx * abx + aby * aby;
+        let t = if len_sq < 1e-12 {
+            0.0
+        } else {
+            (((pt[0] - a[0]) * abx + (pt[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0)
+        };
+        let dx = pt[0] - (a[0] + t * abx);
+        let dy = pt[1] - (a[1] + t * aby);
+        if dx * dx + dy * dy <= eps_sq {
+            return true;
+        }
+    }
+    false
+}
+
 /// Generate a boustrophedon coverage mowing plan clipped against outer boundary,
 /// obstacle holes (inner_boundary + manual_no_go_zones), and virtual walls.
 pub fn plan_coverage(
@@ -367,6 +482,27 @@ pub fn plan_coverage(
     virtual_walls: &[Vec<Point2>],
     options: &PlanOptions,
 ) -> CoveragePlan {
+    plan_coverage_with_edge_margins(zone_id, outer, None, holes, virtual_walls, options)
+}
+
+/// Generate a boustrophedon coverage plan after optionally applying per-edge inward margins
+/// (for example `0.0 m` on flush patio pavers and `+0.22 m` along gravel beds).
+pub fn plan_coverage_with_edge_margins(
+    zone_id: Option<i64>,
+    raw_outer: &[Point2],
+    edge_margins_m: Option<&[f64]>,
+    holes: &[Vec<Point2>],
+    virtual_walls: &[Vec<Point2>],
+    options: &PlanOptions,
+) -> CoveragePlan {
+    let adjusted_outer: Vec<Point2>;
+    let outer: &[Point2] = match edge_margins_m {
+        Some(margins) if raw_outer.len() >= 3 && !margins.is_empty() => {
+            adjusted_outer = inset_polygon_per_edge(raw_outer, margins);
+            &adjusted_outer
+        }
+        _ => raw_outer,
+    };
     let spacing = options.spacing_m.clamp(0.08, 0.50);
     let speed = options.speed_mps.clamp(0.1, 1.2);
     let border_laps = options.border_laps.min(3);
@@ -542,5 +678,30 @@ pub fn plan_coverage(
         total_length_m,
         estimated_minutes,
         area_m2: net_area,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inset_polygon_per_edge_preserves_flush_and_insets_gravel() {
+        let sq = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        // Edge 0 (bottom y=0): 0.0 m (flush pavers)
+        // Edge 1 (right x=10): 0.25 m (gravel)
+        // Edge 2 (top y=10): 0.0 m
+        // Edge 3 (left x=0): 0.20 m (mulch)
+        let margins = [0.0, 0.25, 0.0, 0.20];
+        let inset = inset_polygon_per_edge(&sq, &margins);
+        assert_eq!(inset.len(), 4);
+        assert!((inset[0][0] - 0.20).abs() < 1e-6);
+        assert!((inset[0][1] - 0.00).abs() < 1e-6);
+        assert!((inset[1][0] - 9.75).abs() < 1e-6);
+        assert!((inset[1][1] - 0.00).abs() < 1e-6);
+        assert!((inset[2][0] - 9.75).abs() < 1e-6);
+        assert!((inset[2][1] - 10.00).abs() < 1e-6);
+        assert!((inset[3][0] - 0.20).abs() < 1e-6);
+        assert!((inset[3][1] - 10.00).abs() < 1e-6);
     }
 }

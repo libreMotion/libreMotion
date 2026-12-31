@@ -55,6 +55,7 @@ async fn rest_api_smoke_test() {
             node_name: "libremotion".to_string(),
             esphome_port: 6053,
             mammotion: None,
+            ai: None,
         },
         shared,
     ));

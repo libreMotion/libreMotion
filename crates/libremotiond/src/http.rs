@@ -1,3 +1,4 @@
+use crate::ai::AiController;
 use libremotion_esphome::SharedBackend;
 use libremotion_hw::{MowerCommand, ParamUpdate, RainTactics};
 use libremotion_mammotion::config::DEFAULT_PAIRING_WINDOW_SEC;
@@ -23,6 +24,7 @@ pub struct HttpConfig {
     pub node_name: String,
     pub esphome_port: u16,
     pub mammotion: Option<Arc<MammotionCompatController>>,
+    pub ai: Option<Arc<AiController>>,
 }
 
 pub async fn run_http_server(
@@ -341,6 +343,154 @@ async fn handle_connection(
                 ctrl.set_pairing_window(en, DEFAULT_PAIRING_WINDOW_SEC);
             }
             write_json(&mut stream, 200, &json!({"ok": true, "mammotion": ctrl.snapshot()})).await
+        }
+        ("GET", "/api/ai") => {
+            if let Some(ai) = config.ai.as_ref() {
+                write_json(&mut stream, 200, &json!(ai.snapshot())).await
+            } else {
+                write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "configured": false,
+                        "key_loaded": false,
+                        "base_url": "",
+                        "triage_model": "",
+                        "automap_model": "",
+                        "triage_enabled": false,
+                        "last_verdict": "disabled",
+                        "last_error": "",
+                        "events_count": 0,
+                        "events": [],
+                        "has_pending_automap": false,
+                        "pending_automap": null
+                    }),
+                )
+                .await
+            }
+        }
+        ("POST", "/api/ai") | ("PUT", "/api/ai") => {
+            let Some(ai) = config.ai.as_ref() else {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error": "AI integration is disabled"}),
+                )
+                .await;
+            };
+            let v: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_json(&mut stream, 400, &json!({"ok": false, "error": e.to_string()})).await;
+                }
+            };
+            if let Some(en) = v.get("triage_enabled").and_then(Value::as_bool) {
+                libremotion_esphome::AiBridgeHook::set_triage_enabled(ai.as_ref(), en);
+            }
+            if v.get("clear_events").and_then(Value::as_bool) == Some(true) {
+                ai.clear_events();
+            }
+            ai.sync_backend_status(&backend).await;
+            write_json(&mut stream, 200, &json!({"ok": true, "ai": ai.snapshot()})).await
+        }
+        ("POST", "/api/ai/triage-now") => {
+            let Some(ai) = config.ai.as_ref() else {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error": "AI integration is disabled"}),
+                )
+                .await;
+            };
+            let apply = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("apply").and_then(Value::as_bool))
+                .unwrap_or(false);
+            match ai.triage_now(&backend, apply).await {
+                Ok(evt) => write_json(&mut stream, 200, &json!({"ok": true, "event": evt})).await,
+                Err(e) => write_json(&mut stream, 500, &json!({"ok": false, "error": e})).await,
+            }
+        }
+        ("GET", "/api/ai/event.png") => {
+            let Some(ai) = config.ai.as_ref() else {
+                return write_json(&mut stream, 404, &json!({"error": "AI disabled"})).await;
+            };
+            let Some(id) = req.query.get("id") else {
+                return write_json(&mut stream, 400, &json!({"error": "missing id query parameter"})).await;
+            };
+            match ai.read_event_png(id) {
+                Ok(bytes) => {
+                    write_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "image/png",
+                        &bytes,
+                        &[("Cache-Control", "no-store")],
+                    )
+                    .await
+                }
+                Err(e) => write_json(&mut stream, 404, &json!({"error": e})).await,
+            }
+        }
+        ("POST", "/api/ai/automap/propose") => {
+            let Some(ai) = config.ai.as_ref() else {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error": "AI integration is disabled"}),
+                )
+                .await;
+            };
+            match ai.propose_automap(&backend).await {
+                Ok(prop) => write_json(&mut stream, 200, &json!({"ok": true, "proposal": prop})).await,
+                Err(e) => write_json(&mut stream, 500, &json!({"ok": false, "error": e})).await,
+            }
+        }
+        ("GET", "/api/ai/automap/bev.png") => {
+            let Some(ai) = config.ai.as_ref() else {
+                return write_json(&mut stream, 404, &json!({"error": "AI disabled"})).await;
+            };
+            match ai.read_pending_bev_png() {
+                Some(bytes) => {
+                    write_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "image/png",
+                        &bytes,
+                        &[("Cache-Control", "no-store")],
+                    )
+                    .await
+                }
+                None => write_json(&mut stream, 404, &json!({"error": "no pending BEV proposal"})).await,
+            }
+        }
+        ("POST", "/api/ai/automap/apply") => {
+            let Some(ai) = config.ai.as_ref() else {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error": "AI integration is disabled"}),
+                )
+                .await;
+            };
+            match ai.apply_automap(&backend).await {
+                Ok(summary) => write_json(&mut stream, 200, &json!({"ok": true, "applied": summary})).await,
+                Err(e) => write_json(&mut stream, 400, &json!({"ok": false, "error": e})).await,
+            }
+        }
+        ("POST", "/api/ai/automap/discard") => {
+            let Some(ai) = config.ai.as_ref() else {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error": "AI integration is disabled"}),
+                )
+                .await;
+            };
+            let discarded = ai.discard_automap();
+            write_json(&mut stream, 200, &json!({"ok": true, "discarded": discarded})).await
         }
         ("GET", "/api/localization") => {
             let loc = backend.lock().await.localization_summary();

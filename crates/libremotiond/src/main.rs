@@ -1,6 +1,6 @@
 use libremotion_esphome::{
-    run_esphome_server, run_mdns_responder, run_mqtt_bridge, CompatBridgeHook, EspHomeConfig,
-    MdnsConfig, MqttConfig, SharedBackend,
+    run_esphome_server, run_mdns_responder, run_mqtt_bridge, AiBridgeHook, CompatBridgeHook,
+    EspHomeConfig, MdnsConfig, MqttConfig, SharedBackend,
 };
 use libremotion_hw::{
     build_wpa_supplicant_conf_with_declarative, detect_slot_from_cmdline, is_slot_confirmed,
@@ -18,7 +18,7 @@ use libremotion_mammotion::{
     MammotionCompatController, MammotionDeviceCreds,
 };
 use libremotion_map::GardenMap;
-use libremotiond::{run_http_server, HttpConfig};
+use libremotiond::{run_ai_triage_worker, run_http_server, AiConfig, AiController, HttpConfig};
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -45,6 +45,14 @@ struct CliArgs {
     mammotion_ble_rsa_key: PathBuf,
     mammotion_default_cloud: bool,
     mammotion_default_ble: bool,
+    ai_enable: bool,
+    ai_base_url: String,
+    ai_key_file: Option<PathBuf>,
+    ai_triage_model: String,
+    ai_automap_model: String,
+    ai_state: PathBuf,
+    ai_events_dir: PathBuf,
+    ai_default_triage: bool,
 }
 
 fn handle_slot_subcommand(args: Vec<String>) -> Result<i32, String> {
@@ -334,6 +342,14 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut mammotion_ble_rsa_key = PathBuf::from(DEFAULT_BLE_RSA_KEY_PATH);
     let mut mammotion_default_cloud = true;
     let mut mammotion_default_ble = true;
+    let mut ai_enable = false;
+    let mut ai_base_url = "https://pwnry.ai/api/ai/v1".to_string();
+    let mut ai_key_file: Option<PathBuf> = None;
+    let mut ai_triage_model = "gemini-3.8-flash".to_string();
+    let mut ai_automap_model = "claude-sonnet-5.5".to_string();
+    let mut ai_state = PathBuf::from("/userdata/libremotion-ai.json");
+    let mut ai_events_dir = PathBuf::from("/userdata/ai-events");
+    let mut ai_default_triage = true;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -408,6 +424,36 @@ fn parse_args() -> Result<CliArgs, String> {
                     .ok_or("missing value for --mammotion-default-ble")?;
                 mammotion_default_ble = matches!(s.as_str(), "true" | "1" | "yes");
             }
+            "--ai-enable" => {
+                ai_enable = true;
+            }
+            "--ai-base-url" => {
+                ai_base_url = args.next().ok_or("missing value for --ai-base-url")?;
+            }
+            "--ai-key-file" => {
+                ai_key_file = Some(PathBuf::from(
+                    args.next().ok_or("missing value for --ai-key-file")?,
+                ));
+            }
+            "--ai-triage-model" => {
+                ai_triage_model = args.next().ok_or("missing value for --ai-triage-model")?;
+            }
+            "--ai-automap-model" => {
+                ai_automap_model = args.next().ok_or("missing value for --ai-automap-model")?;
+            }
+            "--ai-state" => {
+                ai_state = PathBuf::from(args.next().ok_or("missing value for --ai-state")?);
+            }
+            "--ai-events-dir" => {
+                ai_events_dir =
+                    PathBuf::from(args.next().ok_or("missing value for --ai-events-dir")?);
+            }
+            "--ai-default-triage" => {
+                let s = args
+                    .next()
+                    .ok_or("missing value for --ai-default-triage")?;
+                ai_default_triage = matches!(s.as_str(), "true" | "1" | "yes");
+            }
             "-h" | "--help" => {
                 println!(
                     "libremotiond\n\
@@ -436,7 +482,15 @@ fn parse_args() -> Result<CliArgs, String> {
                        --mammotion-soc-uid <path>    SoC UID sysfs path\n\
                        --mammotion-ble-rsa-key <p>   BLE RSA private key PEM path\n\
                        --mammotion-default-cloud <b> Initial cloud toggle (default true)\n\
-                       --mammotion-default-ble <b>   Initial BLE toggle (default true)"
+                       --mammotion-default-ble <b>   Initial BLE toggle (default true)\n\
+                       --ai-enable                   Enable Vision Obstacle Triage and BEV Auto-Mapper\n\
+                       --ai-base-url <url>           OpenAI-compatible HTTPS base URL\n\
+                       --ai-key-file <path>          File containing API bearer token\n\
+                       --ai-triage-model <model>     Vision model for obstacle triage\n\
+                       --ai-automap-model <model>    Vision model for BEV auto-mapping\n\
+                       --ai-state <path>             Persist AI toggle and event history JSON\n\
+                       --ai-events-dir <path>        Directory for triage PNG snapshots\n\
+                       --ai-default-triage <b>       Initial obstacle triage toggle (default true)"
                 );
                 std::process::exit(0);
             }
@@ -464,6 +518,14 @@ fn parse_args() -> Result<CliArgs, String> {
         mammotion_ble_rsa_key,
         mammotion_default_cloud,
         mammotion_default_ble,
+        ai_enable,
+        ai_base_url,
+        ai_key_file,
+        ai_triage_model,
+        ai_automap_model,
+        ai_state,
+        ai_events_dir,
+        ai_default_triage,
     })
 }
 
@@ -601,6 +663,36 @@ async fn main() {
         None
     };
 
+    // Optional Vision AI obstacle triage + BEV semantic auto-mapper.
+    let ai_ctrl: Option<Arc<AiController>> = if args.ai_enable {
+        let ctrl = Arc::new(AiController::new(AiConfig {
+            enabled: true,
+            base_url: args.ai_base_url.clone(),
+            api_key_file: args.ai_key_file.clone(),
+            triage_model: args.ai_triage_model.clone(),
+            automap_model: args.ai_automap_model.clone(),
+            state_file: args.ai_state.clone(),
+            events_dir: args.ai_events_dir.clone(),
+            default_triage_enabled: args.ai_default_triage,
+        }));
+        ctrl.sync_backend_status(&shared).await;
+        println!(
+            "AI bridge enabled -> {} (triage={}, automap={}, key_file={})",
+            args.ai_base_url,
+            args.ai_triage_model,
+            args.ai_automap_model,
+            args.ai_key_file.is_some(),
+        );
+        let worker_ai = Arc::clone(&ctrl);
+        let worker_backend = Arc::clone(&shared);
+        tokio::spawn(async move {
+            run_ai_triage_worker(worker_ai, worker_backend).await;
+        });
+        Some(ctrl)
+    } else {
+        None
+    };
+
     // 30s offline schedule runner + hardware reset button poller.
     let sched_backend = Arc::clone(&shared);
     let sched_ctrl = mammotion_ctrl.clone();
@@ -636,6 +728,9 @@ async fn main() {
         compat_hook: mammotion_ctrl
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn CompatBridgeHook>),
+        ai_hook: ai_ctrl
+            .as_ref()
+            .map(|c| Arc::clone(c) as Arc<dyn AiBridgeHook>),
     };
     println!(
         "ESPHome Native API listening on {} (node: {})",
@@ -688,6 +783,7 @@ async fn main() {
         node_name: args.node_name,
         esphome_port: args.esphome_bind.port(),
         mammotion: mammotion_ctrl,
+        ai: ai_ctrl,
     };
     tokio::select! {
         res = run_http_server(http_listener, http_cfg, shared) => {

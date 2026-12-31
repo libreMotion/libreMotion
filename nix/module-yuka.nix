@@ -779,6 +779,52 @@ in
         description = "Path to device RSA private key PEM extracted read-only for BleSignatureReq.";
       };
     };
+
+    ai = {
+      enable = lib.mkEnableOption "OpenAI-compatible Vision Obstacle Triage and BEV Semantic Auto-Mapper";
+
+      baseUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "https://pwnry.ai/api/ai/v1";
+        description = "Base URL of the OpenAI-compatible vision API endpoint.";
+      };
+
+      apiKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Path to a file containing the API bearer token (for example config.sops.secrets.<name>.path).";
+      };
+
+      triageModel = lib.mkOption {
+        type = lib.types.str;
+        default = "gemini-3.8-flash";
+        description = "Fast vision model identifier used for live obstacle triage.";
+      };
+
+      autoMapModel = lib.mkOption {
+        type = lib.types.str;
+        default = "claude-sonnet-5.5";
+        description = "Reasoning vision model identifier used for BEV semantic auto-mapping.";
+      };
+
+      triageEnable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Initial live obstacle triage toggle when stateFile does not exist yet.";
+      };
+
+      stateFile = lib.mkOption {
+        type = lib.types.str;
+        default = "/userdata/libremotion-ai.json";
+        description = "Persistent JSON file storing AI triage toggle and recent triage event metadata.";
+      };
+
+      eventsDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/userdata/ai-events";
+        description = "Directory storing annotated obstacle triage snapshot PNGs.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -1143,7 +1189,8 @@ in
         "usr-config.mount"
         "usr-colmap_data.mount"
       ]
-      ++ lib.optional cfg.mammotionCompat.enable "userdata.mount";
+      ++ lib.optional (cfg.mammotionCompat.enable || cfg.ai.enable) "userdata.mount"
+      ++ lib.optional cfg.ai.enable "sops-install-secrets.service";
       wants = [ "yuka-bsp-init.service" ];
       unitConfig = {
         RequiresMountsFor = [
@@ -1151,7 +1198,7 @@ in
           "/usr/colmap_data"
           "/usr/factory"
         ]
-        ++ lib.optional cfg.mammotionCompat.enable "/userdata";
+        ++ lib.optional (cfg.mammotionCompat.enable || cfg.ai.enable) "/userdata";
       };
       environment.LIBREMOTION_ALLOW_SYSTEM_REBOOT = "1";
       serviceConfig = {
@@ -1187,6 +1234,27 @@ in
             "--mammotion-default-ble"
             (if cfg.mammotionCompat.bleEnable then "true" else "false")
           ]
+          ++ lib.optionals cfg.ai.enable (
+            [
+              "--ai-enable"
+              "--ai-base-url"
+              cfg.ai.baseUrl
+              "--ai-triage-model"
+              cfg.ai.triageModel
+              "--ai-automap-model"
+              cfg.ai.autoMapModel
+              "--ai-state"
+              cfg.ai.stateFile
+              "--ai-events-dir"
+              cfg.ai.eventsDir
+              "--ai-default-triage"
+              (if cfg.ai.triageEnable then "true" else "false")
+            ]
+            ++ lib.optionals (cfg.ai.apiKeyFile != null) [
+              "--ai-key-file"
+              cfg.ai.apiKeyFile
+            ]
+          )
         );
         Restart = "on-failure";
         RestartSec = "5s";

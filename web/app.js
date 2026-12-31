@@ -26,8 +26,11 @@
       history: true,
       plan: true,
       trail: true,
+      ai: true,
       robot: true,
     },
+    aiSnapshot: null,
+    selectedAiEventId: null,
     view2d: { cx: 0, cy: 0, scale: 18 },
     view3d: { yaw: 0.65, pitch: 0.58, zoom: 1.0, panX: 0, panY: 0 },
     measurePts: [],
@@ -364,6 +367,59 @@
           ctx2d.lineWidth = 2;
           ctx2d.beginPath();
           tracePoly(ctx2d, trail, false);
+          ctx2d.stroke();
+        }
+      }
+
+      // AI triage event pins and pending BEV semantic auto-map diff overlay
+      if (state.layers.ai && state.aiSnapshot) {
+        const prop = state.aiSnapshot.pending_automap;
+        if (prop) {
+          if (Array.isArray(prop.outer_polygon) && prop.outer_polygon.length >= 3) {
+            ctx2d.save();
+            ctx2d.strokeStyle = "#a78bfa";
+            ctx2d.lineWidth = 2.4;
+            ctx2d.setLineDash([8, 6]);
+            ctx2d.beginPath();
+            tracePoly(ctx2d, prop.outer_polygon, true);
+            ctx2d.stroke();
+            ctx2d.setLineDash([]);
+            ctx2d.restore();
+          }
+          if (Array.isArray(prop.proposed_nogo_polygons)) {
+            ctx2d.save();
+            ctx2d.strokeStyle = "#c084fc";
+            ctx2d.fillStyle = "rgba(192, 132, 252, 0.22)";
+            ctx2d.lineWidth = 1.8;
+            ctx2d.setLineDash([5, 4]);
+            for (const poly of prop.proposed_nogo_polygons) {
+              if (!Array.isArray(poly) || poly.length < 3) continue;
+              ctx2d.beginPath();
+              tracePoly(ctx2d, poly, true);
+              ctx2d.fill();
+              ctx2d.stroke();
+            }
+            ctx2d.setLineDash([]);
+            ctx2d.restore();
+          }
+        }
+        const evts = state.aiSnapshot.events || [];
+        const colorByVerdict = {
+          tall_weed_or_grass: "#4ade80",
+          animal_or_person: "#facc15",
+          bypassable_clutter: "#38bdf8",
+          entanglement_or_trap: "#ef4444",
+        };
+        for (const ev of evts) {
+          if (!Array.isArray(ev.world_xy) || ev.world_xy.length < 2) continue;
+          const [ex, ey] = worldToScreen(ev.world_xy[0], ev.world_xy[1]);
+          const col = colorByVerdict[ev.verdict] || "#a78bfa";
+          ctx2d.fillStyle = col;
+          ctx2d.beginPath();
+          ctx2d.arc(ex, ey, state.selectedAiEventId === ev.id ? 7 : 5, 0, Math.PI * 2);
+          ctx2d.fill();
+          ctx2d.strokeStyle = "#0b1017";
+          ctx2d.lineWidth = 1.5;
           ctx2d.stroke();
         }
       }
@@ -1000,7 +1056,9 @@
 
     $("camera-preview").src = `/api/camera.png?t=${Date.now()}`;
     await refreshMammotionStatus();
+    await refreshAiStatus();
     setInterval(refreshMammotionStatus, 4000);
+    setInterval(refreshAiStatus, 5000);
     connectEvents();
   }
 
@@ -1057,6 +1115,104 @@
       }
     } catch (_) {
       toast("Network error updating Mammotion bridge");
+    }
+  }
+
+  async function refreshAiStatus() {
+    if (!$("ai-status")) return;
+    try {
+      const res = await fetch("/api/ai");
+      if (!res.ok) return;
+      const d = await res.json();
+      state.aiSnapshot = d;
+      $("ai-status").textContent = d.configured ? "ENABLED" : "OFF";
+      $("ai-status").style.color = d.configured ? "#6ee7b7" : "#8da0b8";
+      $("ai-key-status").textContent = d.key_loaded ? "LOADED" : "MISSING";
+      $("ai-key-status").style.color = d.key_loaded ? "#6ee7b7" : "#fca5a5";
+      $("ai-triage-model").textContent = d.triage_model || "--";
+      $("ai-automap-model").textContent = d.automap_model || "--";
+      $("ai-last-verdict").textContent = d.last_verdict || "idle";
+      $("ai-base-url").textContent = d.base_url || "--";
+      if ($("sw-ai-triage")) $("sw-ai-triage").checked = Boolean(d.triage_enabled);
+      renderAiEvents(d.events || []);
+      renderAiProposal(d.pending_automap || null);
+      if (state.mode === "2d") draw2d();
+    } catch (_) {}
+  }
+
+  function renderAiEvents(events) {
+    const list = $("ai-events-list");
+    if (!list) return;
+    list.innerHTML = "";
+    if (!events.length) {
+      const empty = document.createElement("div");
+      empty.className = "small-text";
+      empty.textContent = "No triage events yet.";
+      list.appendChild(empty);
+      return;
+    }
+    for (const ev of events) {
+      const row = document.createElement("div");
+      row.className = `ai-event-item${state.selectedAiEventId === ev.id ? " active" : ""}`;
+      const head = document.createElement("div");
+      head.className = "ai-event-head";
+      const title = document.createElement("span");
+      title.textContent = ev.label || ev.verdict;
+      const conf = document.createElement("span");
+      conf.className = "mono";
+      conf.textContent = `${Math.round((ev.confidence || 0) * 100)}%`;
+      head.appendChild(title);
+      head.appendChild(conf);
+      const sub = document.createElement("div");
+      sub.className = "ai-event-sub mono";
+      sub.textContent = `${ev.verdict} | ${ev.action} | ${ev.latency_ms}ms`;
+      row.appendChild(head);
+      row.appendChild(sub);
+      row.onclick = () => {
+        state.selectedAiEventId = ev.id;
+        const img = $("ai-event-preview");
+        if (img) {
+          img.src = `/api/ai/event.png?id=${encodeURIComponent(ev.id)}&t=${Date.now()}`;
+          img.classList.remove("hidden");
+        }
+        renderAiEvents(events);
+        if (state.mode === "2d") draw2d();
+      };
+      list.appendChild(row);
+    }
+  }
+
+  function renderAiProposal(prop) {
+    const box = $("ai-automap-box");
+    if (!box) return;
+    box.classList.toggle("hidden", !prop);
+    if (!prop) return;
+    $("ai-prop-zone").textContent = prop.zone_name || "Main Lawn";
+    $("ai-prop-area").textContent = `${(prop.zone_area_m2 || 0).toFixed(1)} m²`;
+    $("ai-prop-kept").textContent = String(prop.kept_obstacles || 0);
+    $("ai-prop-ignored").textContent = String(prop.ignored_obstacles || 0);
+    $("ai-prop-summary").textContent = prop.summary || "";
+    const bev = $("ai-bev-preview");
+    if (bev) {
+      bev.src = `/api/ai/automap/bev.png?t=${Date.now()}`;
+    }
+    const tbl = $("ai-edge-table");
+    if (tbl) {
+      tbl.innerHTML = "";
+      for (const e of (prop.edge_summaries || [])) {
+        const r = document.createElement("div");
+        r.className = "ai-edge-row";
+        const idEl = document.createElement("span");
+        idEl.textContent = e.id;
+        const typeEl = document.createElement("span");
+        typeEl.textContent = e.edge_type;
+        const mEl = document.createElement("span");
+        mEl.textContent = `${Number(e.margin_m || 0).toFixed(2)}m`;
+        r.appendChild(idEl);
+        r.appendChild(typeEl);
+        r.appendChild(mEl);
+        tbl.appendChild(r);
+      }
     }
   }
 
@@ -1160,6 +1316,105 @@
   }
   if ($("sw-mm-pairing")) {
     $("sw-mm-pairing").onchange = (e) => setMammotionToggle({ ble_pairing_open: e.target.checked });
+  }
+  if ($("sw-ai-triage")) {
+    $("sw-ai-triage").onchange = async (e) => {
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ triage_enabled: e.target.checked }),
+      });
+      if (res.ok) {
+        toast("Updated AI obstacle triage toggle");
+        await refreshAiStatus();
+      } else {
+        toast("Failed updating AI toggle");
+      }
+    };
+  }
+  if ($("btn-ai-triage-now")) {
+    $("btn-ai-triage-now").onclick = async () => {
+      toast("Running AI obstacle triage snapshot...");
+      const res = await fetch("/api/ai/triage-now", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apply: false }),
+      });
+      const d = await res.json();
+      if (res.ok && d.ok && d.event) {
+        state.selectedAiEventId = d.event.id;
+        const img = $("ai-event-preview");
+        if (img) {
+          img.src = `/api/ai/event.png?id=${encodeURIComponent(d.event.id)}&t=${Date.now()}`;
+          img.classList.remove("hidden");
+        }
+        toast(`AI: ${d.event.verdict} (${Math.round((d.event.confidence || 0) * 100)}%)`);
+        await refreshAiStatus();
+      } else {
+        toast(`AI triage failed: ${d.error || res.status}`);
+      }
+    };
+  }
+  if ($("btn-ai-clear-events")) {
+    $("btn-ai-clear-events").onclick = async () => {
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_events: true }),
+      });
+      if (res.ok) {
+        state.selectedAiEventId = null;
+        if ($("ai-event-preview")) $("ai-event-preview").classList.add("hidden");
+        await refreshAiStatus();
+        toast("Cleared AI triage events");
+      }
+    };
+  }
+  if ($("btn-ai-automap")) {
+    $("btn-ai-automap").onclick = async () => {
+      toast("Generating BEV semantic auto-map proposal...");
+      const res = await fetch("/api/ai/automap/propose", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const d = await res.json();
+      if (res.ok && d.ok) {
+        toast("AI map proposal ready to review");
+        await refreshAiStatus();
+      } else {
+        toast(`Auto-map failed: ${d.error || res.status}`);
+      }
+    };
+  }
+  if ($("btn-ai-apply")) {
+    $("btn-ai-apply").onclick = async () => {
+      const res = await fetch("/api/ai/automap/apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const d = await res.json();
+      if (res.ok && d.ok) {
+        toast("Applied AI map proposal");
+        await loadInitial();
+      } else {
+        toast(`Apply failed: ${d.error || res.status}`);
+      }
+    };
+  }
+  if ($("btn-ai-discard")) {
+    $("btn-ai-discard").onclick = async () => {
+      const res = await fetch("/api/ai/automap/discard", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        toast("Discarded AI map proposal");
+        await refreshAiStatus();
+      }
+    };
   }
 
   async function setBladesArmed(armed) {

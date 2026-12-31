@@ -70,6 +70,8 @@ pub const OID_SW_MAMMOTION_CLOUD: &str = "mammotion_cloud_bridge";
 pub const OID_SW_MAMMOTION_BLE: &str = "mammotion_ble_bridge";
 pub const OID_SW_MAMMOTION_PAIRING: &str = "mammotion_ble_pairing";
 pub const OID_MAMMOTION_STATUS: &str = "mammotion_bridge_status";
+pub const OID_SW_AI_TRIAGE: &str = "ai_obstacle_triage";
+pub const OID_AI_LAST_VERDICT: &str = "ai_last_verdict";
 
 pub const OID_CAMERA_MAP: &str = "live_garden_map";
 
@@ -77,14 +79,22 @@ pub struct EntityCatalog;
 
 impl EntityCatalog {
     pub fn list_entities_frames(state: &MowerState) -> Vec<(u32, Vec<u8>)> {
-        Self::list_entities_frames_with_compat(state, None)
+        Self::list_entities_frames_with_hooks(state, None, None)
     }
 
     pub fn list_entities_frames_with_compat(
         state: &MowerState,
         compat: Option<&dyn crate::server::CompatBridgeHook>,
     ) -> Vec<(u32, Vec<u8>)> {
-        let mut out = Vec::with_capacity(44);
+        Self::list_entities_frames_with_hooks(state, compat, None)
+    }
+
+    pub fn list_entities_frames_with_hooks(
+        state: &MowerState,
+        compat: Option<&dyn crate::server::CompatBridgeHook>,
+        ai: Option<&dyn crate::server::AiBridgeHook>,
+    ) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::with_capacity(48);
 
         // Sensors (12).
         out.push(sensor_info(
@@ -386,16 +396,37 @@ impl EntityCatalog {
             ));
         }
 
+        if ai.is_some() {
+            out.push(switch_info(
+                OID_SW_AI_TRIAGE,
+                "AI Obstacle Triage",
+                "mdi:eye-check-outline",
+            ));
+            out.push(text_sensor_info(
+                OID_AI_LAST_VERDICT,
+                "AI Last Verdict",
+                "mdi:robot-outline",
+            ));
+        }
+
         out
     }
 
     pub fn state_frames(state: &MowerState) -> Vec<(u32, Vec<u8>)> {
-        Self::state_frames_with_compat(state, None)
+        Self::state_frames_with_hooks(state, None, None)
     }
 
     pub fn state_frames_with_compat(
         state: &MowerState,
         compat: Option<&dyn crate::server::CompatBridgeHook>,
+    ) -> Vec<(u32, Vec<u8>)> {
+        Self::state_frames_with_hooks(state, compat, None)
+    }
+
+    pub fn state_frames_with_hooks(
+        state: &MowerState,
+        compat: Option<&dyn crate::server::CompatBridgeHook>,
+        ai: Option<&dyn crate::server::AiBridgeHook>,
     ) -> Vec<(u32, Vec<u8>)> {
         let mut out = vec![
             sensor_state(OID_BATTERY_PCT, state.battery_pct),
@@ -436,6 +467,10 @@ impl EntityCatalog {
             out.push(switch_state(OID_SW_MAMMOTION_BLE, c.ble_enabled()));
             out.push(switch_state(OID_SW_MAMMOTION_PAIRING, c.pairing_enabled()));
             out.push(text_sensor_state(OID_MAMMOTION_STATUS, &c.status_summary()));
+        }
+        if let Some(a) = ai {
+            out.push(switch_state(OID_SW_AI_TRIAGE, a.triage_enabled()));
+            out.push(text_sensor_state(OID_AI_LAST_VERDICT, &a.last_verdict()));
         }
         out
     }

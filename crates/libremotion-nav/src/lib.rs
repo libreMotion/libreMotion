@@ -22,7 +22,10 @@ pub use ndt::{
     NdtGrid, NdtVoxel, DEFAULT_MIN_EIGENVALUE, DEFAULT_MIN_POINTS, DEFAULT_OUTLIER_RATIO,
     DEFAULT_RESOLUTIONS,
 };
-pub use obstacle::{ObstacleShield, ObstacleShieldConfig, SafetyDirective, Sector};
+pub use obstacle::{
+    DynamicAvoidZone, ObstacleCluster, ObstacleShield, ObstacleShieldConfig, PassThroughCell,
+    SafetyDirective, Sector,
+};
 pub use scan_context::{
     ScanContextDb, ScanContextDescriptor, ScanContextEntry, ScanContextMatch, SC_MAX_RANGE_M,
     SC_NUM_RINGS, SC_NUM_SECTORS,

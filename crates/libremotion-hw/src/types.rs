@@ -179,6 +179,82 @@ pub struct MowerState {
     pub lifted: bool,
     #[serde(default)]
     pub camera_ready: bool,
+    #[serde(default)]
+    pub ai_enabled: bool,
+    #[serde(default)]
+    pub ai_triage_enabled: bool,
+    #[serde(default)]
+    pub ai_last_verdict: String,
+    #[serde(default)]
+    pub ai_events_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageVerdictKind {
+    TallWeedOrGrass,
+    AnimalOrPerson,
+    BypassableClutter,
+    EntanglementOrTrap,
+}
+
+impl TriageVerdictKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TriageVerdictKind::TallWeedOrGrass => "tall_weed_or_grass",
+            TriageVerdictKind::AnimalOrPerson => "animal_or_person",
+            TriageVerdictKind::BypassableClutter => "bypassable_clutter",
+            TriageVerdictKind::EntanglementOrTrap => "entanglement_or_trap",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tall_weed_or_grass" | "tall_weed" | "weed" | "grass" | "dandelion" => {
+                TriageVerdictKind::TallWeedOrGrass
+            }
+            "animal_or_person" | "animal" | "hedgehog" | "pet" | "person" | "human" => {
+                TriageVerdictKind::AnimalOrPerson
+            }
+            "entanglement_or_trap" | "entanglement" | "wire" | "netting" | "mud" | "trap"
+            | "dropoff" | "hazard" => TriageVerdictKind::EntanglementOrTrap,
+            _ => TriageVerdictKind::BypassableClutter,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriageDirective {
+    pub verdict: TriageVerdictKind,
+    pub label: String,
+    pub confidence: f32,
+    pub safety_margin_m: f64,
+    pub reason: String,
+    pub world_xy: Point2,
+    pub approx_radius_m: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObstacleTriageSnapshot {
+    pub pose: Pose2D,
+    pub world_xy: Point2,
+    pub edge_distance_m: f32,
+    pub height_above_ground_m: f64,
+    pub approx_radius_m: f64,
+    pub point_count: usize,
+    pub camera_source: String,
+    pub png_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TriageCaptureContext {
+    pub pose: Pose2D,
+    pub cluster: libremotion_nav::ObstacleCluster,
+    pub world_xy: Point2,
+    pub body_scan: Vec<[f32; 3]>,
+    pub cam_calib: Option<crate::camera_v4l2::StereoCameraCalibration>,
+    pub cam0_device: Option<std::path::PathBuf>,
+    pub nav_phase: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

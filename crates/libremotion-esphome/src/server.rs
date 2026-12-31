@@ -1,8 +1,9 @@
 use crate::entities::{
     entity_key, EntityCatalog, OID_BTN_DOCK, OID_BTN_PAUSE, OID_BTN_RESUME, OID_BTN_START,
     OID_BTN_STOP, OID_CAMERA_MAP, OID_NUM_ANGLE, OID_NUM_HEIGHT, OID_NUM_SPACING, OID_NUM_SPEED,
-    OID_SEL_RAIN_TACTICS, OID_SEL_ZONE, OID_SW_ANIMAL, OID_SW_BLADES_ARMED, OID_SW_HEADLIGHTS,
-    OID_SW_MAMMOTION_BLE, OID_SW_MAMMOTION_CLOUD, OID_SW_MAMMOTION_PAIRING, OID_SW_RAIN_PROT,
+    OID_SEL_RAIN_TACTICS, OID_SEL_ZONE, OID_SW_AI_TRIAGE, OID_SW_ANIMAL, OID_SW_BLADES_ARMED,
+    OID_SW_HEADLIGHTS, OID_SW_MAMMOTION_BLE, OID_SW_MAMMOTION_CLOUD, OID_SW_MAMMOTION_PAIRING,
+    OID_SW_RAIN_PROT,
 };
 use crate::proto::{
     read_frame, write_frame, FieldValue, ProtoReader, ProtoWriter, MSG_BUTTON_COMMAND_REQUEST,
@@ -38,6 +39,12 @@ pub trait CompatBridgeHook: Send + Sync {
     fn set_pairing_enabled(&self, _enabled: bool) {}
 }
 
+pub trait AiBridgeHook: Send + Sync {
+    fn triage_enabled(&self) -> bool;
+    fn last_verdict(&self) -> String;
+    fn set_triage_enabled(&self, enabled: bool);
+}
+
 #[derive(Clone)]
 pub struct EspHomeConfig {
     pub bind_addr: SocketAddr,
@@ -47,6 +54,7 @@ pub struct EspHomeConfig {
     pub version: String,
     pub webserver_port: u32,
     pub compat_hook: Option<Arc<dyn CompatBridgeHook>>,
+    pub ai_hook: Option<Arc<dyn AiBridgeHook>>,
 }
 
 impl fmt::Debug for EspHomeConfig {
@@ -59,6 +67,7 @@ impl fmt::Debug for EspHomeConfig {
             .field("version", &self.version)
             .field("webserver_port", &self.webserver_port)
             .field("compat_hook", &self.compat_hook.is_some())
+            .field("ai_hook", &self.ai_hook.is_some())
             .finish()
     }
 }
@@ -73,6 +82,7 @@ impl Default for EspHomeConfig {
             version: "2026.12.0".to_string(),
             webserver_port: 8080,
             compat_hook: None,
+            ai_hook: None,
         }
     }
 }
@@ -175,9 +185,10 @@ async fn handle_client(
                     }
                     MSG_LIST_ENTITIES_REQUEST => {
                         let st = backend.lock().await.get_state();
-                        for (msg_type, payload) in EntityCatalog::list_entities_frames_with_compat(
+                        for (msg_type, payload) in EntityCatalog::list_entities_frames_with_hooks(
                             &st,
                             config.compat_hook.as_deref(),
+                            config.ai_hook.as_deref(),
                         ) {
                             write_frame(&mut writer, msg_type, &payload)
                                 .await
@@ -190,9 +201,10 @@ async fn handle_client(
                     MSG_SUBSCRIBE_STATES_REQUEST => {
                         subscribed = true;
                         let st = backend.lock().await.get_state();
-                        for (msg_type, payload) in EntityCatalog::state_frames_with_compat(
+                        for (msg_type, payload) in EntityCatalog::state_frames_with_hooks(
                             &st,
                             config.compat_hook.as_deref(),
+                            config.ai_hook.as_deref(),
                         ) {
                             write_frame(&mut writer, msg_type, &payload)
                                 .await
@@ -250,6 +262,11 @@ async fn handle_client(
                                 hook.set_pairing_enabled(val);
                                 changed = true;
                             }
+                        } else if key == entity_key(OID_SW_AI_TRIAGE) {
+                            if let Some(hook) = config.ai_hook.as_deref() {
+                                hook.set_triage_enabled(val);
+                                changed = true;
+                            }
                         } else {
                             let param = if key == entity_key(OID_SW_ANIMAL) {
                                 Some(ParamUpdate::AnimalFriendlyMode(val))
@@ -270,9 +287,10 @@ async fn handle_client(
                         }
                         if changed && subscribed {
                             let st = backend.lock().await.get_state();
-                            for (msg_type, payload) in EntityCatalog::state_frames_with_compat(
+                            for (msg_type, payload) in EntityCatalog::state_frames_with_hooks(
                                 &st,
                                 config.compat_hook.as_deref(),
+                                config.ai_hook.as_deref(),
                             ) {
                                 write_frame(&mut writer, msg_type, &payload)
                                     .await
@@ -345,9 +363,10 @@ async fn handle_client(
             _ = push_tick.tick() => {
                 if subscribed {
                     let st = backend.lock().await.get_state();
-                    for (msg_type, payload) in EntityCatalog::state_frames_with_compat(
+                    for (msg_type, payload) in EntityCatalog::state_frames_with_hooks(
                         &st,
                         config.compat_hook.as_deref(),
+                        config.ai_hook.as_deref(),
                     ) {
                         write_frame(&mut writer, msg_type, &payload)
                             .await

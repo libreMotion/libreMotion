@@ -19,11 +19,15 @@ use crate::mcu_uart::{
     MSG_TYPE_MCU_RESET_NOTICE, SUB_CMD_MCU_PING,
 };
 use crate::sim::SimulationBackend;
-use crate::types::{HardwareError, MowerCommand, MowerMode, MowerState, ParamUpdate, Pose2D};
+use crate::types::{
+    HardwareError, MowerCommand, MowerMode, MowerState, ParamUpdate, Pose2D, TriageCaptureContext,
+    TriageDirective, TriageVerdictKind,
+};
 use libremotion_map::{CoveragePlan, GardenMap, PlanOptions, Point2};
 use libremotion_nav::{
-    AutonomousNavigator, EkfPoseEstimator, MultiResNdtMap, NavPhase, NavigatorConfig,
-    ObstacleShield, ObstacleShieldConfig, Pose3D, SafetyInputs, ScanContextDb,
+    AutonomousNavigator, DynamicAvoidZone, EkfPoseEstimator, MultiResNdtMap, NavPhase,
+    NavigatorConfig, ObstacleCluster, ObstacleShield, ObstacleShieldConfig, PassThroughCell,
+    Pose3D, SafetyInputs, ScanContextDb,
 };
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -147,6 +151,11 @@ pub struct NativeHardwareBackend {
     mcu_reset_requested: bool,
     boot_instant: Instant,
     diagnostic: String,
+    cam0_device: PathBuf,
+    front_hold_since: Option<Instant>,
+    last_triage_spot: Option<(Point2, Instant)>,
+    pass_cells: Vec<PassThroughCell>,
+    avoid_zones: Vec<DynamicAvoidZone>,
 }
 
 impl NativeHardwareBackend {
@@ -254,6 +263,11 @@ impl NativeHardwareBackend {
             mcu_reset_requested: false,
             boot_instant: Instant::now(),
             diagnostic,
+            cam0_device: cfg.cam0_device,
+            front_hold_since: None,
+            last_triage_spot: None,
+            pass_cells: Vec::new(),
+            avoid_zones: Vec::new(),
         };
         backend.maybe_query_mcu_dev_info();
         backend
@@ -690,8 +704,27 @@ impl HardwareBackend for NativeHardwareBackend {
         self.poll_devices(dt_secs);
 
         if self.devices_ready() {
-            let obstacle = self.shield.evaluate(&self.last_body_scan);
+            let now_s = self.boot_instant.elapsed().as_secs_f64();
+            self.pass_cells.retain(|c| now_s < c.expires_at_s);
+            self.avoid_zones.retain(|z| now_s < z.expires_at_s);
+            let p = self.ekf.pose();
+            let obstacle = self.shield.evaluate_with_world_overrides(
+                &self.last_body_scan,
+                (p.x, p.y, p.yaw),
+                now_s,
+                &self.pass_cells,
+                &self.avoid_zones,
+            );
             self.last_nearest_obstacle_m = obstacle.nearest_obstacle_m;
+            if obstacle.emergency_stop
+                && matches!(self.shadow.get_state().mode, MowerMode::Mowing | MowerMode::Returning)
+            {
+                if self.front_hold_since.is_none() {
+                    self.front_hold_since = Some(Instant::now());
+                }
+            } else {
+                self.front_hold_since = None;
+            }
             let safety = SafetyInputs {
                 bumper_active: self.last_chassis_state.bumper_flags.any_triggered(),
                 lifted: self.last_chassis_state.lock_state.lifted(),
@@ -831,6 +864,166 @@ impl HardwareBackend for NativeHardwareBackend {
 
     fn take_hardware_reset_request(&mut self) -> bool {
         std::mem::take(&mut self.mcu_reset_requested)
+    }
+
+    fn pending_obstacle_triage(&mut self) -> Option<TriageCaptureContext> {
+        let held_since = self.front_hold_since?;
+        if held_since.elapsed() < Duration::from_secs(2) {
+            return None;
+        }
+        let cluster = self.shield.extract_front_cluster(&self.last_body_scan)?;
+        let p = self.ekf.pose();
+        let (sy, cy) = p.yaw.sin_cos();
+        let world_xy = [
+            p.x + cluster.centroid_body[0] * cy - cluster.centroid_body[1] * sy,
+            p.y + cluster.centroid_body[0] * sy + cluster.centroid_body[1] * cy,
+        ];
+        if let Some((last_xy, last_at)) = self.last_triage_spot {
+            if last_at.elapsed() < Duration::from_secs(15)
+                && (last_xy[0] - world_xy[0]).hypot(last_xy[1] - world_xy[1]) < 0.45
+            {
+                return None;
+            }
+        }
+        self.last_triage_spot = Some((world_xy, Instant::now()));
+        Some(TriageCaptureContext {
+            pose: Pose2D {
+                x: p.x,
+                y: p.y,
+                yaw: p.yaw,
+            },
+            cluster,
+            world_xy,
+            body_scan: self.last_body_scan.clone(),
+            cam_calib: self.cam_calib.clone(),
+            cam0_device: self.camera_ready.then(|| self.cam0_device.clone()),
+            nav_phase: format!("{:?}", self.last_nav_phase),
+        })
+    }
+
+    fn prepare_triage_capture(&self) -> TriageCaptureContext {
+        if self.devices_ready() {
+            let p = self.ekf.pose();
+            let cluster = self
+                .shield
+                .extract_front_cluster(&self.last_body_scan)
+                .unwrap_or(ObstacleCluster {
+                    min_xyz: [0.55, -0.18, 0.08],
+                    max_xyz: [0.85, 0.18, 0.34],
+                    centroid_body: [0.70, 0.0, 0.21],
+                    approx_radius_m: 0.22,
+                    height_above_ground_m: 0.34,
+                    edge_distance_m: 0.35,
+                    point_count: self.last_body_scan.len().max(12),
+                });
+            let (sy, cy) = p.yaw.sin_cos();
+            let world_xy = [
+                p.x + cluster.centroid_body[0] * cy - cluster.centroid_body[1] * sy,
+                p.y + cluster.centroid_body[0] * sy + cluster.centroid_body[1] * cy,
+            ];
+            TriageCaptureContext {
+                pose: Pose2D {
+                    x: p.x,
+                    y: p.y,
+                    yaw: p.yaw,
+                },
+                cluster,
+                world_xy,
+                body_scan: self.last_body_scan.clone(),
+                cam_calib: self.cam_calib.clone(),
+                cam0_device: self.camera_ready.then(|| self.cam0_device.clone()),
+                nav_phase: format!("{:?}", self.last_nav_phase),
+            }
+        } else {
+            let mut ctx = self.shadow.prepare_triage_capture();
+            ctx.cam_calib = self.cam_calib.clone();
+            ctx.cam0_device = self.camera_ready.then(|| self.cam0_device.clone());
+            ctx
+        }
+    }
+
+    fn apply_triage_directive(&mut self, directive: &TriageDirective) -> Result<String, HardwareError> {
+        let now_s = self.boot_instant.elapsed().as_secs_f64();
+        self.pass_cells.retain(|c| now_s < c.expires_at_s);
+        self.avoid_zones.retain(|z| now_s < z.expires_at_s);
+        if !self.devices_ready() {
+            return self.shadow.apply_triage_directive(directive);
+        }
+        let action = match directive.verdict {
+            TriageVerdictKind::TallWeedOrGrass => {
+                let r = directive.approx_radius_m.clamp(0.30, 0.55);
+                self.pass_cells.push(PassThroughCell {
+                    cx: directive.world_xy[0],
+                    cy: directive.world_xy[1],
+                    radius_m: r,
+                    max_clear_height_m: 0.45,
+                    expires_at_s: now_s + 120.0,
+                });
+                self.front_hold_since = None;
+                "pass_through_cell_120s".to_string()
+            }
+            TriageVerdictKind::AnimalOrPerson => {
+                self.navigator.pause();
+                self.send_chassis_cmd(0.0, 0.0, false);
+                let r = (directive.approx_radius_m + 0.65).clamp(0.80, 2.00);
+                self.avoid_zones.push(DynamicAvoidZone {
+                    cx: directive.world_xy[0],
+                    cy: directive.world_xy[1],
+                    radius_m: r,
+                    stop_blades: true,
+                    expires_at_s: now_s + 7200.0,
+                });
+                "animal_avoid_zone_2h_blades_off".to_string()
+            }
+            TriageVerdictKind::BypassableClutter => {
+                let r = directive.approx_radius_m + directive.safety_margin_m.clamp(0.15, 0.50);
+                self.avoid_zones.push(DynamicAvoidZone {
+                    cx: directive.world_xy[0],
+                    cy: directive.world_xy[1],
+                    radius_m: r,
+                    stop_blades: false,
+                    expires_at_s: now_s + 1800.0,
+                });
+                let pose3 = self.ekf.pose();
+                let zone = self.shadow.garden().zones.elements.first();
+                let outer = zone.map(|z| z.polygon());
+                let holes = zone
+                    .map(|z| self.shadow.garden().zone_holes(z.id))
+                    .unwrap_or_default();
+                let bypassed = self.navigator.splice_local_bypass(
+                    pose3,
+                    directive.world_xy,
+                    r,
+                    outer.as_deref(),
+                    &holes,
+                );
+                if bypassed {
+                    self.front_hold_since = None;
+                    self.last_nav_phase = self.navigator.phase();
+                    "bypass_arc_spliced".to_string()
+                } else {
+                    "avoid_zone_logged".to_string()
+                }
+            }
+            TriageVerdictKind::EntanglementOrTrap => {
+                self.navigator.pause();
+                self.send_chassis_cmd(0.0, 0.0, false);
+                let _ = self.shadow.send_command(MowerCommand::Pause);
+                "hard_pause_hazard".to_string()
+            }
+        };
+        Ok(action)
+    }
+
+    fn set_ai_status_summary(
+        &mut self,
+        enabled: bool,
+        triage_enabled: bool,
+        last_verdict: &str,
+        events_count: usize,
+    ) {
+        self.shadow
+            .set_ai_status_summary(enabled, triage_enabled, last_verdict, events_count);
     }
 }
 

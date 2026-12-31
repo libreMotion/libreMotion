@@ -367,6 +367,7 @@ html, body {
 .sw-history { background: #94a3b8; }
 .sw-plan { background: #38bdf8; }
 .sw-trail { background: #6ee7b7; }
+.sw-ai { background: #a78bfa; }
 .sw-robot { background: #10b981; border-radius: 50%; }
 
 .kv-grid {
@@ -428,7 +429,7 @@ html, body {
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   border-bottom: 1px solid var(--border);
 }
 
@@ -539,6 +540,73 @@ html, body {
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg);
+}
+
+.ai-event-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.ai-event-item {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 8px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ai-event-item:hover,
+.ai-event-item.active {
+  border-color: #a78bfa;
+}
+
+.ai-event-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ai-event-sub {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.ai-automap-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-edge-table {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+  max-height: 180px;
+  overflow-y: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.ai-edge-row {
+  display: grid;
+  grid-template-columns: 28px 1fr auto;
+  gap: 6px;
+  border-bottom: 1px solid rgba(35, 48, 68, 0.5);
+  padding: 2px 0;
+}
+
+.ai-edge-row:last-child {
+  border-bottom: none;
 }
 
 .schedule-list {

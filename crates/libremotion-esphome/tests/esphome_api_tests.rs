@@ -41,6 +41,7 @@ async fn esphome_native_api_end_to_end() {
         version: "2026.12.0".to_string(),
         webserver_port: 8080,
         compat_hook: None,
+        ai_hook: None,
     };
 
     let server_task = tokio::spawn(run_esphome_server(listener, cfg, shared.clone()));

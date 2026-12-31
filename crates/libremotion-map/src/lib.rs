@@ -1,8 +1,14 @@
+pub mod automap;
 pub mod garden;
 pub mod geometry;
 pub mod pcd;
 pub mod render;
 
+pub use automap::{
+    build_bev_analysis, compile_proposed_map_diff, default_margin_for_edge_type,
+    AutoMapVlmDecision, BevAnalysis, BevEdgeCandidate, BevObstacleCandidate, EdgeMarginSummary,
+    ProjectedGroundPatch, ProposedMapDiff, VlmEdgeDecision, VlmObstacleDecision,
+};
 pub use garden::{
     atomic_write_json, BackupBundle, ChargerPose, ConnectRoad, ConnectRoadFile, CorridorFile,
     ElementEntry, ElementsFile, ElementsHashMapping, ExtendedMapMeta, GardenMap, LocalizationFile,
@@ -10,8 +16,12 @@ pub use garden::{
     RasterMap, TaskScheduleFile, UserParamEntry, UserSystemParamFile, WorkReportSummary,
 };
 pub use geometry::{
-    bbox, normalize_ccw, plan_coverage, point_in_polygon, polygon_area, polygon_perimeter,
-    polygon_signed_area, polyline_length, BBox, CoveragePlan, PlanOptions, Point2,
+    bbox, inset_polygon_per_edge, normalize_ccw, plan_coverage, plan_coverage_with_edge_margins,
+    point_in_polygon, point_in_region, polygon_area, polygon_perimeter, polygon_signed_area,
+    polyline_length, BBox, CoveragePlan, PlanOptions, Point2,
 };
 pub use pcd::{PcdHeader, PointCloud};
-pub use render::{render_map_png, RenderOptions, RobotMarker};
+pub use render::{
+    blend_rgba_px, draw_line_rgba, draw_rect_outline_rgba, draw_text_5x7, encode_rgba_png,
+    fill_rect_rgba, render_map_png, RenderOptions, RobotMarker,
+};

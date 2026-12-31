@@ -28,6 +28,35 @@ impl Default for SafetyDirective {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ObstacleCluster {
+    pub min_xyz: [f32; 3],
+    pub max_xyz: [f32; 3],
+    pub centroid_body: [f64; 3],
+    pub approx_radius_m: f64,
+    pub height_above_ground_m: f64,
+    pub edge_distance_m: f32,
+    pub point_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PassThroughCell {
+    pub cx: f64,
+    pub cy: f64,
+    pub radius_m: f64,
+    pub max_clear_height_m: f64,
+    pub expires_at_s: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DynamicAvoidZone {
+    pub cx: f64,
+    pub cy: f64,
+    pub radius_m: f64,
+    pub stop_blades: bool,
+    pub expires_at_s: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObstacleShieldConfig {
     pub ground_z_m: f64,
@@ -182,6 +211,248 @@ impl ObstacleShield {
             blocked_sector,
         }
     }
+
+    pub fn extract_front_cluster(&self, body_scan: &[[f32; 3]]) -> Option<ObstacleCluster> {
+        let cfg = &self.config;
+        let half_len = cfg.robot_length_m * 0.5;
+        let half_width = cfg.robot_width_m * 0.5;
+        let max_range = cfg.slow_distance_m + 0.25;
+        let max_angle = std::f64::consts::FRAC_PI_3;
+
+        let mut candidates: Vec<([f32; 3], f64)> = Vec::new();
+        let mut seed_idx: Option<usize> = None;
+        let mut seed_dist = f64::INFINITY;
+
+        for &p in body_scan {
+            let x = p[0] as f64;
+            let y = p[1] as f64;
+            let z = p[2] as f64;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                continue;
+            }
+            if z < cfg.ground_z_m + cfg.ground_band_m || z > cfg.ground_z_m + cfg.max_height_m {
+                continue;
+            }
+            if x.abs() <= half_len
+                && y.abs() <= half_width
+                && z <= cfg.ground_z_m + cfg.robot_height_m
+            {
+                continue;
+            }
+            let angle = y.atan2(x);
+            if angle.abs() > max_angle {
+                continue;
+            }
+            let dx = (x.abs() - half_len).max(0.0);
+            let dy = (y.abs() - half_width).max(0.0);
+            let edge_dist = (dx * dx + dy * dy).sqrt();
+            if edge_dist > max_range {
+                continue;
+            }
+            let idx = candidates.len();
+            candidates.push((p, edge_dist));
+            if edge_dist < seed_dist {
+                seed_dist = edge_dist;
+                seed_idx = Some(idx);
+            }
+        }
+
+        let seed = candidates.get(seed_idx?)?.0;
+        let mut min_xyz = [f32::INFINITY; 3];
+        let mut max_xyz = [f32::NEG_INFINITY; 3];
+        let mut sum_xyz = [0.0f64; 3];
+        let mut nearest_edge = f64::INFINITY;
+        let mut count = 0usize;
+
+        for &(p, edge_dist) in &candidates {
+            let dxy = ((p[0] - seed[0]) as f64).hypot((p[1] - seed[1]) as f64);
+            if dxy <= 0.65 {
+                for a in 0..3 {
+                    if p[a] < min_xyz[a] {
+                        min_xyz[a] = p[a];
+                    }
+                    if p[a] > max_xyz[a] {
+                        max_xyz[a] = p[a];
+                    }
+                    sum_xyz[a] += p[a] as f64;
+                }
+                if edge_dist < nearest_edge {
+                    nearest_edge = edge_dist;
+                }
+                count += 1;
+            }
+        }
+
+        if count < 3 {
+            return None;
+        }
+
+        let inv = 1.0 / (count as f64);
+        let centroid_body = [sum_xyz[0] * inv, sum_xyz[1] * inv, sum_xyz[2] * inv];
+        let rx = ((max_xyz[0] - min_xyz[0]) as f64) * 0.5;
+        let ry = ((max_xyz[1] - min_xyz[1]) as f64) * 0.5;
+        let approx_radius_m = rx.hypot(ry).clamp(0.08, 0.85);
+        let height_above_ground_m = ((max_xyz[2] as f64) - cfg.ground_z_m).max(0.0);
+
+        Some(ObstacleCluster {
+            min_xyz,
+            max_xyz,
+            centroid_body,
+            approx_radius_m,
+            height_above_ground_m,
+            edge_distance_m: nearest_edge as f32,
+            point_count: count,
+        })
+    }
+
+    /// Evaluate LiDAR obstacles with world-frame pass-through cells (for AI-cleared tall weeds)
+    /// and dynamic avoidance zones (for animals or bypassed clutter).
+    /// Hard physical safety inputs (`bumper`, `lifted`, `tilt`, `estop`) are enforced separately
+    /// by `AutonomousNavigator` and cannot be overridden here.
+    pub fn evaluate_with_world_overrides(
+        &self,
+        body_scan: &[[f32; 3]],
+        pose_xy_yaw: (f64, f64, f64),
+        now_s: f64,
+        pass_cells: &[PassThroughCell],
+        avoid_zones: &[DynamicAvoidZone],
+    ) -> SafetyDirective {
+        let cfg = &self.config;
+        let (rx, ry, yaw) = pose_xy_yaw;
+        let (sin_y, cos_y) = yaw.sin_cos();
+        let half_len = cfg.robot_length_m * 0.5;
+        let half_width = cfg.robot_width_m * 0.5;
+        let robot_half_extent = half_len.max(half_width);
+        let mut nearest = [f64::INFINITY; 4];
+
+        for &p in body_scan {
+            let x = p[0] as f64;
+            let y = p[1] as f64;
+            let z = p[2] as f64;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                continue;
+            }
+            if (z - cfg.ground_z_m).abs() < cfg.ground_band_m || z < cfg.ground_z_m - cfg.ground_band_m
+            {
+                continue;
+            }
+            if z > cfg.ground_z_m + cfg.max_height_m {
+                continue;
+            }
+            if x.abs() <= half_len
+                && y.abs() <= half_width
+                && z <= cfg.ground_z_m + cfg.robot_height_m
+            {
+                continue;
+            }
+
+            if !pass_cells.is_empty() {
+                let wx = rx + x * cos_y - y * sin_y;
+                let wy = ry + x * sin_y + y * cos_y;
+                let ignored = pass_cells.iter().any(|cell| {
+                    now_s < cell.expires_at_s
+                        && z <= cfg.ground_z_m + cell.max_clear_height_m
+                        && (wx - cell.cx).hypot(wy - cell.cy) <= cell.radius_m
+                });
+                if ignored {
+                    continue;
+                }
+            }
+
+            let dx = (x.abs() - half_len).max(0.0);
+            let dy = (y.abs() - half_width).max(0.0);
+            let edge_dist = (dx * dx + dy * dy).sqrt();
+            if edge_dist > cfg.max_eval_range_m {
+                continue;
+            }
+
+            let angle = y.atan2(x);
+            let idx = if angle.abs() <= FRAC_PI_4 {
+                0
+            } else if angle > FRAC_PI_4 && angle < 3.0 * FRAC_PI_4 {
+                1
+            } else if angle < -FRAC_PI_4 && angle > -3.0 * FRAC_PI_4 {
+                2
+            } else {
+                3
+            };
+            if edge_dist < nearest[idx] {
+                nearest[idx] = edge_dist;
+            }
+        }
+
+        for zone in avoid_zones {
+            if now_s >= zone.expires_at_s {
+                continue;
+            }
+            let d_world_x = zone.cx - rx;
+            let d_world_y = zone.cy - ry;
+            let bx = d_world_x * cos_y + d_world_y * sin_y;
+            let by = -d_world_x * sin_y + d_world_y * cos_y;
+            let dist_center = bx.hypot(by);
+            let virtual_dist = (dist_center - zone.radius_m - robot_half_extent).max(0.0);
+            if virtual_dist > cfg.max_eval_range_m {
+                continue;
+            }
+            let angle = by.atan2(bx);
+            let idx = if angle.abs() <= FRAC_PI_4 {
+                0
+            } else if angle > FRAC_PI_4 && angle < 3.0 * FRAC_PI_4 {
+                1
+            } else if angle < -FRAC_PI_4 && angle > -3.0 * FRAC_PI_4 {
+                2
+            } else {
+                3
+            };
+            if virtual_dist < nearest[idx] {
+                nearest[idx] = virtual_dist;
+            }
+        }
+
+        let front = nearest[0];
+        let mut overall_min = nearest[0] as f32;
+        let mut overall_sector = Sector::Front;
+        for (i, sec) in [Sector::Left, Sector::Right, Sector::Rear].iter().enumerate() {
+            let v = nearest[i + 1] as f32;
+            if v < overall_min {
+                overall_min = v;
+                overall_sector = *sec;
+            }
+        }
+
+        let stop_d = cfg.stop_distance_m;
+        let slow_d = cfg.slow_distance_m.max(stop_d + 1e-3);
+
+        if front < stop_d {
+            return SafetyDirective {
+                emergency_stop: true,
+                speed_scale: 0.0,
+                nearest_obstacle_m: overall_min,
+                blocked_sector: Some(Sector::Front),
+            };
+        }
+
+        let speed_scale = if front < slow_d {
+            ((front - stop_d) / (slow_d - stop_d)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let blocked_sector = if front < slow_d {
+            Some(Sector::Front)
+        } else if (overall_min as f64) < slow_d {
+            Some(overall_sector)
+        } else {
+            None
+        };
+
+        SafetyDirective {
+            emergency_stop: false,
+            speed_scale,
+            nearest_obstacle_m: overall_min,
+            blocked_sector,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -227,5 +498,59 @@ mod tests {
         let d_far = shield.evaluate(&far);
         assert!(!d_far.emergency_stop);
         assert!((d_far.speed_scale - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extract_cluster_and_world_overrides() {
+        let shield = ObstacleShield::default();
+        let half_len = shield.config.robot_length_m as f32 * 0.5;
+        let scan = [
+            [half_len + 0.25, -0.04, 0.22],
+            [half_len + 0.26, 0.00, 0.30],
+            [half_len + 0.24, 0.05, 0.27],
+            [half_len + 0.28, 0.02, 0.35],
+        ];
+        let cl = shield
+            .extract_front_cluster(&scan)
+            .expect("expected front cluster");
+        assert_eq!(cl.point_count, 4);
+        assert!(cl.edge_distance_m < 0.30);
+        assert!(cl.height_above_ground_m >= 0.34);
+
+        // Tall weed pass-through cell ignores points up to max_clear_height_m.
+        let pass = [PassThroughCell {
+            cx: (half_len as f64) + 0.25,
+            cy: 0.0,
+            radius_m: 0.45,
+            max_clear_height_m: 0.45,
+            expires_at_s: 100.0,
+        }];
+        let cleared =
+            shield.evaluate_with_world_overrides(&scan, (0.0, 0.0, 0.0), 10.0, &pass, &[]);
+        assert!(!cleared.emergency_stop);
+        assert!(cleared.nearest_obstacle_m.is_infinite());
+
+        // Tall rigid object above max_clear_height_m is never ignored.
+        let tall_scan = [[half_len + 0.25, 0.0, 0.75]];
+        let tall =
+            shield.evaluate_with_world_overrides(&tall_scan, (0.0, 0.0, 0.0), 10.0, &pass, &[]);
+        assert!(tall.emergency_stop);
+
+        // Expired pass-through stops ignoring.
+        let expired =
+            shield.evaluate_with_world_overrides(&scan, (0.0, 0.0, 0.0), 120.0, &pass, &[]);
+        assert!(expired.emergency_stop);
+
+        // Dynamic avoid zone injects virtual stop in front sector.
+        let avoid = [DynamicAvoidZone {
+            cx: 0.80,
+            cy: 0.0,
+            radius_m: 0.30,
+            stop_blades: true,
+            expires_at_s: 100.0,
+        }];
+        let avoided = shield.evaluate_with_world_overrides(&[], (0.0, 0.0, 0.0), 10.0, &[], &avoid);
+        assert!(avoided.emergency_stop);
+        assert_eq!(avoided.blocked_sector, Some(Sector::Front));
     }
 }

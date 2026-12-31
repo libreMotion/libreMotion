@@ -25,8 +25,9 @@ pub use health_probe::{
 };
 pub use backend::HardwareBackend;
 pub use camera_v4l2::{
-    v4l2_fourcc, KannalaBrandtCamera, Sc132GsSensorInit, StereoCameraCalibration, V4l2Capability,
-    V4l2Config, V4l2Frame, V4l2MmapCapture, DEFAULT_DEV_CAM0, DEFAULT_DEV_CAM1, SC132GS_I2C_ADDR_LEFT,
+    capture_single_cam0_gray, frame_to_gray8, render_triage_snapshot_png, v4l2_fourcc,
+    KannalaBrandtCamera, Sc132GsSensorInit, StereoCameraCalibration, V4l2Capability, V4l2Config,
+    V4l2Frame, V4l2MmapCapture, DEFAULT_DEV_CAM0, DEFAULT_DEV_CAM1, SC132GS_I2C_ADDR_LEFT,
     SC132GS_I2C_ADDR_RIGHT, SC132GS_I2C_BUS, SC132GS_LINEAR_INIT_1088X1280_60FPS_MASTER,
     SC132GS_STREAM_OFF, SC132GS_STREAM_ON, V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_NV12,
     V4L2_PIX_FMT_SBGGR10,
@@ -58,7 +59,8 @@ pub use native::{NativeHardwareBackend, NativeHardwareConfig};
 pub use sim::SimulationBackend;
 pub use types::{
     HardwareError, ManualDriveCmd, MowerCommand, MowerMode, MowerSettings, MowerState,
-    ParamUpdate, Pose2D, RainTactics, ZoneSummary,
+    ObstacleTriageSnapshot, ParamUpdate, Pose2D, RainTactics, TriageCaptureContext,
+    TriageDirective, TriageVerdictKind, ZoneSummary,
 };
 pub use wifi_config::{
     build_wpa_supplicant_conf, build_wpa_supplicant_conf_with_declarative,

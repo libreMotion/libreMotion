@@ -68,6 +68,23 @@ impl Mat4 {
         let out = self.transform_point_f64([p[0] as f64, p[1] as f64, p[2] as f64]);
         [out[0] as f32, out[1] as f32, out[2] as f32]
     }
+
+    /// Invert a rigid homogeneous SE(3) matrix `[R t; 0 1]` -> `[R^T -R^T t; 0 1]`.
+    pub fn inverse_rigid(&self) -> Self {
+        let mut out = [[0.0; 4]; 4];
+        for r in 0..3 {
+            for c in 0..3 {
+                out[r][c] = self.m[c][r];
+            }
+        }
+        for r in 0..3 {
+            out[r][3] = -(out[r][0] * self.m[0][3]
+                + out[r][1] * self.m[1][3]
+                + out[r][2] * self.m[2][3]);
+        }
+        out[3][3] = 1.0;
+        Self { m: out }
+    }
 }
 
 /// Factory LiDAR extrinsic and IMU bias calibration from `/usr/factory/lidar_parameters.yaml`.

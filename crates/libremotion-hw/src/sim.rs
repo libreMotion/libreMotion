@@ -1,13 +1,14 @@
 use crate::backend::HardwareBackend;
 use crate::types::{
     HardwareError, ManualDriveCmd, MowerCommand, MowerMode, MowerSettings, MowerState,
-    ParamUpdate, Pose2D, RainTactics, ZoneSummary,
+    ParamUpdate, Pose2D, RainTactics, TriageCaptureContext, TriageDirective, TriageVerdictKind,
+    ZoneSummary,
 };
-use libremotion_map::{plan_coverage, CoveragePlan, GardenMap, PlanOptions, Point2};
+use libremotion_map::{plan_coverage_with_edge_margins, CoveragePlan, GardenMap, PlanOptions, Point2};
 use libremotion_nav::{
-    extract_local_body_scan, yaw_error_rad, AutonomousNavigator, EkfPoseEstimator, MultiResNdtMap,
-    NavPhase, NavigatorConfig, ObstacleShield, ObstacleShieldConfig, Pose3D, SafetyDirective,
-    SafetyInputs, ScanContextDb,
+    extract_local_body_scan, yaw_error_rad, AutonomousNavigator, DynamicAvoidZone,
+    EkfPoseEstimator, MultiResNdtMap, NavPhase, NavigatorConfig, ObstacleCluster, ObstacleShield,
+    ObstacleShieldConfig, PassThroughCell, Pose3D, SafetyDirective, SafetyInputs, ScanContextDb,
 };
 use std::time::Instant;
 
@@ -38,6 +39,12 @@ pub struct SimulationBackend {
     trail_accum_m: f64,
     prev_trail_xy: Point2,
     sim_time_s: f64,
+    ai_enabled: bool,
+    ai_triage_enabled: bool,
+    ai_last_verdict: String,
+    ai_events_count: usize,
+    pass_cells: Vec<PassThroughCell>,
+    avoid_zones: Vec<DynamicAvoidZone>,
 }
 
 impl SimulationBackend {
@@ -109,6 +116,12 @@ impl SimulationBackend {
             trail_accum_m: 0.0,
             prev_trail_xy: [pose.x, pose.y],
             sim_time_s: 0.0,
+            ai_enabled: false,
+            ai_triage_enabled: false,
+            ai_last_verdict: String::new(),
+            ai_events_count: 0,
+            pass_cells: Vec::new(),
+            avoid_zones: Vec::new(),
         };
         sim.rebuild_plan(None);
         sim
@@ -294,6 +307,10 @@ impl HardwareBackend for SimulationBackend {
             bumper_active: false,
             lifted: false,
             camera_ready: false,
+            ai_enabled: self.ai_enabled,
+            ai_triage_enabled: self.ai_triage_enabled,
+            ai_last_verdict: self.ai_last_verdict.clone(),
+            ai_events_count: self.ai_events_count,
         }
     }
 
@@ -640,11 +657,24 @@ impl HardwareBackend for SimulationBackend {
         };
         if let Some(zone) = target {
             let outer = zone.polygon();
+            let edge_margins: Option<Vec<f64>> = zone
+                .extra
+                .get("edge_margins_m")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect())
+                .filter(|v: &Vec<f64>| v.len() == outer.len());
             let holes = self.garden.zone_holes(zone.id);
             let walls = self.garden.virtual_wall_polylines();
-            plan_coverage(Some(zone.id), &outer, &holes, &walls, options)
+            plan_coverage_with_edge_margins(
+                Some(zone.id),
+                &outer,
+                edge_margins.as_deref(),
+                &holes,
+                &walls,
+                options,
+            )
         } else {
-            plan_coverage(None, &[], &[], &[], options)
+            plan_coverage_with_edge_margins(None, &[], None, &[], &[], options)
         }
     }
 
@@ -747,6 +777,132 @@ impl HardwareBackend for SimulationBackend {
             "elapsed_ms": elapsed_ms,
             "confidence": self.ekf.confidence(),
         }))
+    }
+
+    fn prepare_triage_capture(&self) -> TriageCaptureContext {
+        let body_scan = self
+            .garden
+            .global_map
+            .as_ref()
+            .map(|c| {
+                let pose3 = Pose3D::from_xyz_rpy(self.pose.x, self.pose.y, 0.0, 0.0, 0.0, self.pose.yaw);
+                extract_local_body_scan(c, pose3, 4.5)
+            })
+            .unwrap_or_default();
+        let cluster = self
+            .shield
+            .extract_front_cluster(&body_scan)
+            .unwrap_or(ObstacleCluster {
+                min_xyz: [0.55, -0.18, 0.08],
+                max_xyz: [0.85, 0.18, 0.34],
+                centroid_body: [0.70, 0.0, 0.21],
+                approx_radius_m: 0.22,
+                height_above_ground_m: 0.34,
+                edge_distance_m: 0.35,
+                point_count: body_scan.len().max(12),
+            });
+        let (sy, cy) = self.pose.yaw.sin_cos();
+        let world_xy = [
+            self.pose.x + cluster.centroid_body[0] * cy - cluster.centroid_body[1] * sy,
+            self.pose.y + cluster.centroid_body[0] * sy + cluster.centroid_body[1] * cy,
+        ];
+        TriageCaptureContext {
+            pose: self.pose,
+            cluster,
+            world_xy,
+            body_scan,
+            cam_calib: None,
+            cam0_device: None,
+            nav_phase: format!("{:?}", self.last_nav_phase),
+        }
+    }
+
+    fn apply_triage_directive(&mut self, directive: &TriageDirective) -> Result<String, HardwareError> {
+        let now_s = self.sim_time_s;
+        self.pass_cells.retain(|c| now_s < c.expires_at_s);
+        self.avoid_zones.retain(|z| now_s < z.expires_at_s);
+        let action = match directive.verdict {
+            TriageVerdictKind::TallWeedOrGrass => {
+                let r = directive.approx_radius_m.clamp(0.30, 0.55);
+                self.pass_cells.push(PassThroughCell {
+                    cx: directive.world_xy[0],
+                    cy: directive.world_xy[1],
+                    radius_m: r,
+                    max_clear_height_m: 0.45,
+                    expires_at_s: now_s + 120.0,
+                });
+                "pass_through_cell_120s".to_string()
+            }
+            TriageVerdictKind::AnimalOrPerson => {
+                self.navigator.pause();
+                self.blade_rpm = 0.0;
+                self.ground_speed_mps = 0.0;
+                let r = (directive.approx_radius_m + 0.65).clamp(0.80, 2.00);
+                self.avoid_zones.push(DynamicAvoidZone {
+                    cx: directive.world_xy[0],
+                    cy: directive.world_xy[1],
+                    radius_m: r,
+                    stop_blades: true,
+                    expires_at_s: now_s + 7200.0,
+                });
+                "animal_avoid_zone_2h_blades_off".to_string()
+            }
+            TriageVerdictKind::BypassableClutter => {
+                let r = directive.approx_radius_m + directive.safety_margin_m.clamp(0.15, 0.50);
+                self.avoid_zones.push(DynamicAvoidZone {
+                    cx: directive.world_xy[0],
+                    cy: directive.world_xy[1],
+                    radius_m: r,
+                    stop_blades: false,
+                    expires_at_s: now_s + 1800.0,
+                });
+                let pose3 = Pose3D::from_xyz_rpy(self.pose.x, self.pose.y, 0.0, 0.0, 0.0, self.pose.yaw);
+                let zone = self.garden.zones.elements.first();
+                let outer = zone.map(|z| z.polygon());
+                let holes = zone
+                    .map(|z| self.garden.zone_holes(z.id))
+                    .unwrap_or_default();
+                let bypassed = self.navigator.splice_local_bypass(
+                    pose3,
+                    directive.world_xy,
+                    r,
+                    outer.as_deref(),
+                    &holes,
+                );
+                if bypassed {
+                    self.last_nav_phase = self.navigator.phase();
+                    "bypass_arc_spliced".to_string()
+                } else {
+                    "avoid_zone_logged".to_string()
+                }
+            }
+            TriageVerdictKind::EntanglementOrTrap => {
+                self.navigator.pause();
+                self.blade_rpm = 0.0;
+                self.ground_speed_mps = 0.0;
+                if matches!(self.mode, MowerMode::Mowing | MowerMode::Returning) {
+                    self.previous_mode = Some(self.mode);
+                    self.mode = MowerMode::Paused;
+                }
+                self.error_code = 9001;
+                self.error_message = format!("AI hazard pause: {}", directive.label);
+                "hard_pause_hazard".to_string()
+            }
+        };
+        Ok(action)
+    }
+
+    fn set_ai_status_summary(
+        &mut self,
+        enabled: bool,
+        triage_enabled: bool,
+        last_verdict: &str,
+        events_count: usize,
+    ) {
+        self.ai_enabled = enabled;
+        self.ai_triage_enabled = triage_enabled;
+        self.ai_last_verdict = last_verdict.to_string();
+        self.ai_events_count = events_count;
     }
 }
 
