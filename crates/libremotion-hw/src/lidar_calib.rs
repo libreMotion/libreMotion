@@ -39,6 +39,31 @@ impl Mat4 {
         }
     }
 
+    /// Stock `Options::T_body_to_imu` for `MN260` (YUKA mini 2): rear-axle FLU `body` -> front-nose RFU `imu`.
+    pub const fn yuka_mini2_body_to_imu() -> Self {
+        Self {
+            m: [
+                [0.0, -1.0, 0.0, 0.01203],
+                [1.0, 0.0, 0.0, -0.39251],
+                [0.0, 0.0, 1.0, -0.13445],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    /// Stock `Options::T_imu_to_body = (T_body_to_imu)^(-1)` for `MN260` (YUKA mini 2):
+    /// front-nose RFU `imu` -> rear-axle FLU `body`.
+    pub const fn yuka_mini2_imu_to_body() -> Self {
+        Self {
+            m: [
+                [0.0, 1.0, 0.0, 0.39251],
+                [-1.0, 0.0, 0.0, 0.01203],
+                [0.0, 0.0, 1.0, 0.13445],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
     pub fn from_row_major_slice(vals: &[f64]) -> Result<Self, String> {
         if vals.len() != 16 {
             return Err(format!("expected 16 matrix elements, got {}", vals.len()));
@@ -207,11 +232,11 @@ impl LidarCalibration {
         body_t_cam0.mul(&self.camera_t_lidar)
     }
 
-    /// Compute ROS FLU `flu_body_T_lidar = flu_from_rfu * body_T_cam0 * camera_T_lidar`.
+    /// Compute rear-axle ROS FLU `body_T_lidar = T_imu_to_body(MN260) * Lidar_T_IMU`.
     /// Required for `ObstacleShield`, `EkfPoseEstimator`, and `MultiResNdtMap` (`+X` forward,
-    /// `+Y` left, `+Z` up), matching `GardenMap` and `imu_icm42688.rs`.
-    pub fn flu_body_t_lidar(&self, body_t_cam0: &Mat4) -> Mat4 {
-        Mat4::flu_from_rfu().mul(&self.body_t_lidar(body_t_cam0))
+    /// `+Y` left, `+Z` up, origin at rear axle), matching `GardenMap` and `Options::GetMowerExtrinsics("MN260")`.
+    pub fn flu_body_t_lidar(&self, _body_t_cam0: &Mat4) -> Mat4 {
+        Mat4::yuka_mini2_imu_to_body().mul(&self.lidar_t_imu)
     }
 
     /// Transform a slice of LiDAR-frame points `[x, y, z]` into the body frame using
@@ -313,12 +338,29 @@ mod tests {
             assert!((direct[axis] - chained[axis]).abs() < 1e-12);
         }
 
-        // Verify RFU -> FLU rotation on real factory matrices:
+        // Verify MN260 T_body_to_imu * T_imu_to_body = I and rear-axle FLU lever arm.
+        let prod = Mat4::yuka_mini2_body_to_imu().mul(&Mat4::yuka_mini2_imu_to_body());
+        let id = Mat4::identity();
+        for r in 0..4 {
+            for c in 0..4 {
+                assert!(
+                    (prod.m[r][c] - id.m[r][c]).abs() < 1e-12,
+                    "prod[{r}][{c}] = {}",
+                    prod.m[r][c]
+                );
+            }
+        }
+
+        // Verify RFU -> rear-axle FLU rotation on real factory matrices:
         // LiDAR +Y (forward in cam0 optical +Z) maps to FLU +X (front sector);
         // LiDAR +X (right along stereo baseline) maps to FLU -Y (right sector).
         let flu = lidar.flu_body_t_lidar(&stereo.body_t_cam0);
+        let ft = flu.translation();
+        assert!((ft[0] - 0.3861).abs() < 0.002, "flu t={ft:?}");
+        assert!((ft[1] - (-0.0217)).abs() < 0.002, "flu t={ft:?}");
+        assert!((ft[2] - 0.1429).abs() < 0.002, "flu t={ft:?}");
         let fwd = flu.transform_point_f64([0.0, 1.0, 0.0]);
-        assert!(fwd[0] > 0.95, "expected +X forward in FLU, got {:?}", fwd);
+        assert!(fwd[0] > 1.30, "expected +X forward in FLU (+0.386m lever arm), got {:?}", fwd);
         assert!(fwd[1].abs() < 0.10, "expected |Y| < 0.10 in FLU, got {:?}", fwd);
         let right = flu.transform_point_f64([1.0, 0.0, 0.0]);
         assert!(right[1] < -0.95, "expected -Y right in FLU, got {:?}", right);

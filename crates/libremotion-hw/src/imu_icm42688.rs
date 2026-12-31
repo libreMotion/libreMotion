@@ -45,6 +45,16 @@ pub struct ImuReading {
     pub seq: u32,
 }
 
+impl ImuReading {
+    /// Rotate calibrated VINS `RFU` (`+X` right, `+Y` forward, `+Z` up) IMU measurements into
+    /// rear-axle ROS `FLU` (`+X` forward, `+Y` left, `+Z` up), matching `Options::T_imu_to_body`.
+    pub fn flu_from_rfu(mut self) -> Self {
+        self.accel_mps2 = [self.accel_mps2[1], -self.accel_mps2[0], self.accel_mps2[2]];
+        self.gyro_rads = [self.gyro_rads[1], -self.gyro_rads[0], self.gyro_rads[2]];
+        self
+    }
+}
+
 impl AgilexImuSample {
     /// Convert raw register sample using stock axis remap `(y, -x, z)` and scaling.
     pub fn to_reading(self, calib: Option<&ImuCalibration>) -> ImuReading {

@@ -381,6 +381,20 @@ impl PointCloud {
         }
         (min_p, max_p)
     }
+
+    /// Transform a stock Mammotion `mower_lidar_mapping` PCD from initial-IMU RFU world frame
+    /// (`W_imu`) into rear-axle ROS FLU navigation world frame (`W_body`) using the verified
+    /// `MN260` (YUKA mini 2) `Options::T_imu_to_body` extrinsic.
+    pub fn transform_mn260_w_imu_to_w_body(&mut self) {
+        for p in &mut self.points {
+            let x = p[0] as f64;
+            let y = p[1] as f64;
+            let z = p[2] as f64;
+            p[0] = (y + 0.39251) as f32;
+            p[1] = (-x + 0.01203) as f32;
+            p[2] = (z + 0.13445) as f32;
+        }
+    }
 }
 
 fn read_scalar_f32(row: &[u8], offset: usize, size: usize, ty: char) -> Result<f32, PcdError> {

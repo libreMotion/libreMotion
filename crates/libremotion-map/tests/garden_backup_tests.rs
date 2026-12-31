@@ -171,3 +171,36 @@ fn atomic_write_creates_backup_and_bundle_roundtrips() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn global_map_pcd_aligns_with_zones_in_w_body() {
+    use std::collections::HashSet;
+
+    let garden = GardenMap::load_from_data_dir(backup_dir()).expect("load garden");
+    let cloud = garden.global_map.as_ref().expect("global_map.pcd loaded");
+    let zone_poly = garden.zones.elements[0].polygon();
+    assert!(!zone_poly.is_empty());
+
+    let cells: HashSet<(i32, i32)> = cloud
+        .points
+        .iter()
+        .filter(|p| p[2] >= -1.0 && p[2] <= 2.0)
+        .map(|p| ((p[0] * 2.0).round() as i32, (p[1] * 2.0).round() as i32))
+        .collect();
+
+    let hits = zone_poly
+        .iter()
+        .filter(|v| {
+            let cx = (v[0] * 2.0).round() as i32;
+            let cy = (v[1] * 2.0).round() as i32;
+            (-1..=1).any(|dx| (-1..=1).any(|dy| cells.contains(&(cx + dx, cy + dy))))
+        })
+        .count();
+    let ratio = (hits as f64) / (zone_poly.len() as f64);
+    assert!(
+        ratio >= 0.99,
+        "expected >= 99% zone boundary overlap with W_body global_map.pcd, got {:.1}% ({hits}/{})",
+        ratio * 100.0,
+        zone_poly.len()
+    );
+}

@@ -1099,7 +1099,8 @@ mod tests {
     #[test]
     fn real_garden_multires_ndt_convergence() {
         let pcd_path = backup_map_dir().join("global_map.pcd");
-        let cloud = PointCloud::from_file(&pcd_path).expect("load global_map.pcd");
+        let mut cloud = PointCloud::from_file(&pcd_path).expect("load global_map.pcd");
+        cloud.transform_mn260_w_imu_to_w_body();
         assert_eq!(cloud.points.len(), 54_922);
 
         let ndt = MultiResNdtMap::from_point_cloud(&cloud);

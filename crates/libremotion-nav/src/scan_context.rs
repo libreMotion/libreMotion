@@ -315,7 +315,7 @@ impl ScanContextDb {
             if !res.converged {
                 continue;
             }
-            let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.18);
+            let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.28);
             let rank = if elev_n >= 20 {
                 elev_score + 0.15 * res.score
             } else {
@@ -424,7 +424,7 @@ pub fn relocalize_on_dock(
         {
             continue;
         }
-        let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.18);
+        let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.28);
         let rank = if elev_n >= 20 {
             elev_score + 0.15 * res.score
         } else {
@@ -563,7 +563,8 @@ mod tests {
 
     #[test]
     fn real_garden_global_relocalization() {
-        let cloud = PointCloud::from_file(&map_pcd_path()).expect("load global_map.pcd");
+        let mut cloud = PointCloud::from_file(&map_pcd_path()).expect("load global_map.pcd");
+        cloud.transform_mn260_w_imu_to_w_body();
         let ndt = MultiResNdtMap::from_point_cloud(&cloud);
 
         // Build candidate pose grid across the lawn area and surrounding yard.
@@ -618,7 +619,8 @@ mod tests {
 
     #[test]
     fn real_garden_dock_relocalizes_at_0_90_180_deg_with_rear_blind_zone() {
-        let cloud = PointCloud::from_file(&map_pcd_path()).expect("load global_map.pcd");
+        let mut cloud = PointCloud::from_file(&map_pcd_path()).expect("load global_map.pcd");
+        cloud.transform_mn260_w_imu_to_w_body();
         let ndt = MultiResNdtMap::from_point_cloud(&cloud);
         let charger = Pose2D::new(0.009, -0.011, 0.0);
 

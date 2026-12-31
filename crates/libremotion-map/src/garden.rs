@@ -707,8 +707,14 @@ impl GardenMap {
         let nav_dir = nav_dir.as_ref().to_path_buf();
         let elements_dir = nav_dir.join("elements");
 
-        let global_map = load_optional_pcd(&map_dir.join("global_map.pcd"));
-        let ground_cloud = load_optional_pcd(&map_dir.join("ground_cloud.pcd"));
+        let global_map = load_optional_pcd(&map_dir.join("global_map.pcd")).map(|mut c| {
+            c.transform_mn260_w_imu_to_w_body();
+            c
+        });
+        let ground_cloud = load_optional_pcd(&map_dir.join("ground_cloud.pcd")).map(|mut c| {
+            c.transform_mn260_w_imu_to_w_body();
+            c
+        });
         let map_data = load_optional_json_value(&map_dir.join("map_data.json"))
             .map(MapDataFile::from_json);
 

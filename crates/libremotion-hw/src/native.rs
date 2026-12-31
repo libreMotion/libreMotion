@@ -284,7 +284,7 @@ impl NativeHardwareBackend {
             last_wheel_odom_at: None,
             last_maintain: None,
             ekf: EkfPoseEstimator::new(init_pose),
-            shield: ObstacleShield::new(ObstacleShieldConfig::default()),
+            shield: ObstacleShield::new(ObstacleShieldConfig::yuka_mini2()),
             navigator: AutonomousNavigator::new(NavigatorConfig::default()),
             ndt_map: None,
             sc_db: None,
@@ -373,7 +373,7 @@ impl NativeHardwareBackend {
         let dock_pose = libremotion_nav::Pose2D::new(ch.x, ch.y, ch.yaw);
 
         let score_rank = |res: &libremotion_nav::NdtAlignmentResult| -> f64 {
-            let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.18);
+            let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.28);
             if elev_n >= 20 {
                 elev_score + 0.15 * res.score
             } else {
@@ -571,11 +571,13 @@ impl NativeHardwareBackend {
                     };
                     self.last_imu_stamp_s = Some(real_stamp);
                     self.imu_samples_rx += 1;
+                    let r_flu = r.flu_from_rfu();
                     if stationary {
                         self.ekf
-                            .update_stationary_zupt(imu_dt, r.accel_mps2, r.gyro_rads);
+                            .update_stationary_zupt(imu_dt, r_flu.accel_mps2, r_flu.gyro_rads);
                     } else {
-                        self.ekf.update_imu(imu_dt, r.accel_mps2, r.gyro_rads);
+                        self.ekf
+                            .update_imu(imu_dt, r_flu.accel_mps2, r_flu.gyro_rads);
                     }
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
@@ -671,7 +673,7 @@ impl NativeHardwareBackend {
                         self.ndt_reject_streak = self.ndt_reject_streak.saturating_add(1);
                         if self.is_stationary()
                             && self.ndt_reject_streak >= 15
-                            && body_scan.len() >= 150
+                            && body_scan.len() >= 1800
                         {
                             let _ = self.run_best_relocalize(&body_scan);
                         }

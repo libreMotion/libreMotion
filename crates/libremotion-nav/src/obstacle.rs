@@ -65,6 +65,9 @@ pub struct ObstacleShieldConfig {
     pub robot_length_m: f64,
     pub robot_width_m: f64,
     pub robot_height_m: f64,
+    /// Longitudinal offset of the chassis rectangle center ahead of the origin (rear axle).
+    #[serde(default)]
+    pub robot_center_x_m: f64,
     pub stop_distance_m: f64,
     pub slow_distance_m: f64,
     pub rear_stop_distance_m: f64,
@@ -82,11 +85,23 @@ impl Default for ObstacleShieldConfig {
             robot_length_m: 0.56,
             robot_width_m: 0.42,
             robot_height_m: 0.25,
+            robot_center_x_m: 0.0,
             stop_distance_m: 0.35,
             slow_distance_m: 0.65,
             rear_stop_distance_m: 0.30,
             rear_slow_distance_m: 0.60,
             max_eval_range_m: 5.0,
+        }
+    }
+}
+
+impl ObstacleShieldConfig {
+    /// YUKA mini 2 (`MN260`) footprint in rear-axle FLU frame (`rotationCenterOffset = 0.175 m`,
+    /// spanning `x in [-0.105, +0.455] m`, enclosing the AK1 LiDAR at `x = +0.386 m`).
+    pub fn yuka_mini2() -> Self {
+        Self {
+            robot_center_x_m: 0.175,
+            ..Self::default()
         }
     }
 }
@@ -131,7 +146,8 @@ impl ObstacleShield {
                 continue;
             }
             // Filter self-reflections inside the robot body box.
-            if x.abs() <= half_len
+            let xr = x - cfg.robot_center_x_m;
+            if xr.abs() <= half_len
                 && y.abs() <= half_width
                 && z <= cfg.ground_z_m + cfg.robot_height_m
             {
@@ -139,14 +155,14 @@ impl ObstacleShield {
             }
 
             // Distance from robot footprint rectangle edge.
-            let dx = (x.abs() - half_len).max(0.0);
+            let dx = (xr.abs() - half_len).max(0.0);
             let dy = (y.abs() - half_width).max(0.0);
             let edge_dist = (dx * dx + dy * dy).sqrt();
             if edge_dist > cfg.max_eval_range_m {
                 continue;
             }
 
-            let angle = y.atan2(x);
+            let angle = y.atan2(xr);
             let idx = if angle.abs() <= FRAC_PI_4 {
                 0 // Front
             } else if angle > FRAC_PI_4 && angle < 3.0 * FRAC_PI_4 {
@@ -271,17 +287,18 @@ impl ObstacleShield {
             if z < cfg.ground_z_m + cfg.ground_band_m || z > cfg.ground_z_m + cfg.max_height_m {
                 continue;
             }
-            if x.abs() <= half_len
+            let xr = x - cfg.robot_center_x_m;
+            if xr.abs() <= half_len
                 && y.abs() <= half_width
                 && z <= cfg.ground_z_m + cfg.robot_height_m
             {
                 continue;
             }
-            let angle = y.atan2(x);
+            let angle = y.atan2(xr);
             if angle.abs() > max_angle {
                 continue;
             }
-            let dx = (x.abs() - half_len).max(0.0);
+            let dx = (xr.abs() - half_len).max(0.0);
             let dy = (y.abs() - half_width).max(0.0);
             let edge_dist = (dx * dx + dy * dy).sqrt();
             if edge_dist > max_range {
@@ -399,7 +416,8 @@ impl ObstacleShield {
             if z > cfg.ground_z_m + cfg.max_height_m {
                 continue;
             }
-            if x.abs() <= half_len
+            let xr = x - cfg.robot_center_x_m;
+            if xr.abs() <= half_len
                 && y.abs() <= half_width
                 && z <= cfg.ground_z_m + cfg.robot_height_m
             {
@@ -419,14 +437,14 @@ impl ObstacleShield {
                 }
             }
 
-            let dx = (x.abs() - half_len).max(0.0);
+            let dx = (xr.abs() - half_len).max(0.0);
             let dy = (y.abs() - half_width).max(0.0);
             let edge_dist = (dx * dx + dy * dy).sqrt();
             if edge_dist > cfg.max_eval_range_m {
                 continue;
             }
 
-            let angle = y.atan2(x);
+            let angle = y.atan2(xr);
             let idx = if angle.abs() <= FRAC_PI_4 {
                 0
             } else if angle > FRAC_PI_4 && angle < 3.0 * FRAC_PI_4 {
@@ -449,12 +467,13 @@ impl ObstacleShield {
             let d_world_y = zone.cy - ry;
             let bx = d_world_x * cos_y + d_world_y * sin_y;
             let by = -d_world_x * sin_y + d_world_y * cos_y;
-            let dist_center = bx.hypot(by);
+            let bx_rel = bx - cfg.robot_center_x_m;
+            let dist_center = bx_rel.hypot(by);
             let virtual_dist = (dist_center - zone.radius_m - robot_half_extent).max(0.0);
             if virtual_dist > cfg.max_eval_range_m {
                 continue;
             }
-            let angle = by.atan2(bx);
+            let angle = by.atan2(bx_rel);
             let idx = if angle.abs() <= FRAC_PI_4 {
                 0
             } else if angle > FRAC_PI_4 && angle < 3.0 * FRAC_PI_4 {
@@ -592,5 +611,20 @@ mod tests {
         let avoided = shield.evaluate_with_world_overrides(&[], (0.0, 0.0, 0.0), 10.0, &[], &avoid);
         assert!(avoided.emergency_stop);
         assert_eq!(avoided.blocked_sector, Some(Sector::Front));
+    }
+
+    #[test]
+    fn yuka_mini2_rear_axle_footprint_filters_lidar_self_hit() {
+        let shield = ObstacleShield::new(ObstacleShieldConfig::yuka_mini2());
+        let self_hit = [[0.386f32, 0.0, 0.16]];
+        let d_self = shield.evaluate(&self_hit);
+        assert!(!d_self.emergency_stop);
+        assert!(d_self.nearest_obstacle_m.is_infinite());
+
+        // Front bumper is at 0.175 + 0.28 = 0.455 m; 0.25 m ahead triggers front stop.
+        let front_obj = [[0.455 + 0.25, 0.0, 0.30]];
+        let d_front = shield.evaluate(&front_obj);
+        assert!(d_front.emergency_stop);
+        assert_eq!(d_front.blocked_sector, Some(Sector::Front));
     }
 }
