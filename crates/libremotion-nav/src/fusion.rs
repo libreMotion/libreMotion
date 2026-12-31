@@ -304,18 +304,28 @@ impl EkfPoseEstimator {
         let mut pos_q = (self.config.pos_process_std_per_sqrt_s.powi(2)) * dt
             + (self.config.vel_slip_std_ratio * ds).powi(2);
         // Stock `odom_slip_ratio_threshold`: inflate position process noise when wheel yaw rate diverges from IMU.
-        if self.imu_fresh_timer_s > 0.0 && (angular_vel_radps - self.last_imu_wz).abs() > 0.35 {
+        let wheel_slip = self.imu_fresh_timer_s > 0.0 && (angular_vel_radps - self.last_imu_wz).abs() > 0.35;
+        if wheel_slip {
             pos_q *= 4.0;
         }
+        // Non-holonomic differential-drive covariance: restrict lateral cross-axle drift unless wheel slip is detected.
+        let pos_q_lon = pos_q;
+        let pos_q_lat = if wheel_slip { pos_q } else { 0.08 * pos_q };
+        let q_xx = pos_q_lon * cy * cy + pos_q_lat * sy * sy;
+        let q_yy = pos_q_lon * sy * sy + pos_q_lat * cy * cy;
+        let q_xy = (pos_q_lon - pos_q_lat) * cy * sy;
         let mut q = [0.0f64; 7];
-        q[0] = pos_q;
-        q[1] = pos_q;
+        q[0] = q_xx;
+        q[1] = q_yy;
         q[2] = pos_q * 0.25;
         if use_odom_yaw {
             let yaw_q = (0.04 * dt) + (0.08 * angular_vel_radps * dt).powi(2);
             q[5] = yaw_q;
         }
         self.propagate_cov(&f, &q);
+        self.cov[0][1] += q_xy;
+        self.cov[1][0] += q_xy;
+        symmetrize_cov(&mut self.cov);
     }
 
     /// 10 Hz NDT pose measurement update with 6-DOF Mahalanobis innovation gating.
@@ -807,5 +817,48 @@ mod tests {
         let mut ir_ekf = EkfPoseEstimator::new(Pose3D::from_xyz_rpy(1.80, 0.35, 0.0, 0.0, 0.0, 0.0));
         assert!(ir_ekf.update_dock_ir_centerline(0.0, 0.0, 0.0, 0.14));
         assert!(ir_ekf.pose().y < 0.20, "expected IR centerline pull, got {}", ir_ekf.pose().y);
+    }
+
+    #[test]
+    fn non_holonomic_wheel_odom_suppresses_cross_axle_ndt_crabwalk() {
+        let mut ekf = EkfPoseEstimator::new(Pose3D::identity());
+        ekf.cov = [[0.0; 7]; 7];
+        for i in 0..7 {
+            ekf.cov[i][i] = 1e-4;
+        }
+        let mut x_est = 0.0;
+        for step in 0..250u32 {
+            ekf.update_imu(0.005, [0.0, 0.0, GRAVITY_MPS2], [0.0, 0.0, 0.0]);
+            if (step + 1) % 4 == 0 {
+                ekf.update_wheel_odom(0.02, 0.12, 0.0);
+                x_est += 0.12 * 0.02;
+            }
+        }
+        assert!(
+            ekf.cov[1][1] < 0.25 * ekf.cov[0][0],
+            "expected lateral variance << longitudinal variance: cov_xx={} cov_yy={}",
+            ekf.cov[0][0],
+            ekf.cov[1][1]
+        );
+        // Feed repeated sideways-biased NDT measurements while wheels run straight along X.
+        for _ in 0..10 {
+            let meas = NdtAlignmentResult {
+                pose: Pose3D::from_xyz_rpy(x_est + 0.06, 0.25, 0.0, 0.0, 0.0, 0.0),
+                score: 1.0,
+                correspondence_ratio: 0.45,
+                iterations: 6,
+                converged: true,
+                info_diag: [120.0, 120.0, 200.0, 200.0, 200.0, 400.0],
+                info_offdiag: [0.0; 3],
+            };
+            let _ = ekf.update_ndt(&meas);
+        }
+        let p = ekf.pose();
+        let dx = p.x - x_est;
+        assert!(
+            p.y.abs() < 0.10 && p.y.abs() < dx.abs() + 0.05,
+            "expected non-holonomic resistance to crabwalk: dx={dx:.4} y={:.4}",
+            p.y
+        );
     }
 }

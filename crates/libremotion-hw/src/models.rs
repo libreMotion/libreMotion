@@ -93,8 +93,9 @@ impl MowerModelProfile {
             robot_width_m: self.robot_width_m,
             robot_height_m: self.robot_height_m,
             robot_center_x_m: self.rotation_center_offset_m,
+            max_height_m: (self.robot_height_m + 0.55).clamp(0.75, 0.95),
             voxel_leaf_size_m: 0.12,
-            min_points_per_voxel: 2,
+            min_points_per_voxel: 3,
             ..ObstacleShieldConfig::default()
         }
     }
@@ -727,6 +728,8 @@ mod tests {
         let shield = default_mower_model().to_obstacle_shield_config();
         assert!((shield.robot_center_x_m - 0.175).abs() < 1e-6);
         assert!((shield.robot_length_m - 0.56).abs() < 1e-6);
+        assert!((shield.max_height_m - 0.80).abs() < 1e-6);
+        assert_eq!(shield.min_points_per_voxel, 3);
         let nav = default_mower_model().to_navigator_config();
         assert!((nav.undock_distance_m - 1.30).abs() < 1e-6);
         assert!((nav.docking_speed_mps - 0.20).abs() < 1e-6);

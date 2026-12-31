@@ -354,6 +354,9 @@ pub struct NdtAlignOptions {
     pub min_correspondence_ratio: f32,
     /// Optional XY translation bound relative to `initial_guess` (meters).
     pub max_translation_drift_m: Option<f64>,
+    /// Optional lateral (cross-axle) drift bound perpendicular to `initial_guess.yaw` (meters).
+    #[serde(default)]
+    pub max_lateral_drift_m: Option<f64>,
     /// Optional upper bound on voxel grid resolution (meters) so tracking skips coarse pull.
     pub max_grid_resolution_m: Option<f64>,
     /// Optional Z translation bound relative to `initial_guess` (meters).
@@ -371,6 +374,7 @@ impl Default for NdtAlignOptions {
             convergence_rotation_rad: 3e-4,
             min_correspondence_ratio: 0.20,
             max_translation_drift_m: None,
+            max_lateral_drift_m: None,
             max_grid_resolution_m: None,
             max_z_drift_m: None,
         }
@@ -439,6 +443,7 @@ impl MultiResNdtMap {
             max_step_translation_m: 0.08,
             max_step_rotation_rad: 0.06,
             max_translation_drift_m: Some(0.10),
+            max_lateral_drift_m: Some(0.035),
             max_z_drift_m: Some(0.05),
             ..NdtAlignOptions::default()
         };
@@ -557,7 +562,7 @@ impl MultiResNdtMap {
             } else {
                 0.004
             };
-            let max_trans = (res * 0.45).min(opts.max_step_translation_m).max(0.08);
+            let max_trans = (res * 0.45).min(opts.max_step_translation_m).max(0.01);
             let max_rot = opts.max_step_rotation_rad.clamp(0.05, 0.5);
             let max_iters = if res >= 2.0 {
                 opts.max_iterations_per_level.min(12)
@@ -653,6 +658,15 @@ impl MultiResNdtMap {
                             cand_t.y = anchor.y + dy * scale;
                         }
                     }
+                    if let Some(max_lat) = opts.max_lateral_drift_m {
+                        let (sy0, cy0) = initial_guess.yaw.sin_cos();
+                        let dx = cand_t.x - anchor.x;
+                        let dy = cand_t.y - anchor.y;
+                        let lon = dx * cy0 + dy * sy0;
+                        let lat = (-dx * sy0 + dy * cy0).clamp(-max_lat, max_lat);
+                        cand_t.x = anchor.x + lon * cy0 - lat * sy0;
+                        cand_t.y = anchor.y + lon * sy0 + lat * cy0;
+                    }
                     if let Some(max_z) = opts.max_z_drift_m {
                         cand_t.z = cand_t.z.clamp(anchor.z - max_z, anchor.z + max_z);
                     }
@@ -660,6 +674,7 @@ impl MultiResNdtMap {
                         evaluate_score_only(grid, &downsampled, &cand_rot, cand_t, d1, d2, use_27);
                     if cand_score > eval.score + 1e-9 {
                         let score_gain = cand_score - eval.score;
+                        step_trans_norm = cand_t.sub(t).norm();
                         rot = cand_rot;
                         t = cand_t;
                         eval = evaluate_ndt(grid, &downsampled, &rot, t, d1, d2, use_27, true);
@@ -1229,6 +1244,54 @@ mod tests {
             "xy error too large: ({}, {})",
             res.pose.x,
             res.pose.y
+        );
+    }
+
+    #[test]
+    fn tracking_ndt_clamps_cross_axle_lateral_drift() {
+        let mut pts = Vec::new();
+        for ix in -10..=10 {
+            for iz in 0..=4 {
+                let x = ix as f32 * 0.25;
+                let z = iz as f32 * 0.15;
+                pts.push([x, 2.0, z]);
+                pts.push([x, -2.0, z]);
+            }
+        }
+        for iy in -8..=8 {
+            for iz in 0..=4 {
+                let y = iy as f32 * 0.25;
+                let z = iz as f32 * 0.15;
+                pts.push([2.5, y, z]);
+                pts.push([-2.5, y, z]);
+            }
+        }
+        let ndt = MultiResNdtMap::from_points(&pts);
+        let yaw = 30.0_f64.to_radians();
+        let (sy, cy) = yaw.sin_cos();
+        let gt = Pose3D::from_xyz_rpy(0.0, 0.0, 0.0, 0.0, 0.0, yaw);
+        let inv = gt.inverse();
+        let scan: Vec<[f32; 3]> = pts
+            .iter()
+            .map(|p| inv.transform_point(Vec3::from_f32(*p)).to_f32())
+            .collect();
+        // Shift initial guess 0.12 m laterally (perpendicular to yaw=30 deg).
+        let guess = Pose3D::from_xyz_rpy(-0.12 * sy, 0.12 * cy, 0.0, 0.0, 0.0, yaw);
+        let opts = NdtAlignOptions {
+            max_grid_resolution_m: Some(1.25),
+            max_step_translation_m: 0.08,
+            max_translation_drift_m: Some(0.15),
+            max_lateral_drift_m: Some(0.035),
+            max_z_drift_m: Some(0.05),
+            ..NdtAlignOptions::default()
+        };
+        let res = ndt.align_scan_with_options(&scan, guess, &opts);
+        let dx = res.pose.x - guess.x;
+        let dy = res.pose.y - guess.y;
+        let lat = -dx * sy + dy * cy;
+        assert!(
+            lat.abs() <= 0.0351,
+            "lateral displacement {lat:.4} m exceeded 0.035 m clamp"
         );
     }
 }
