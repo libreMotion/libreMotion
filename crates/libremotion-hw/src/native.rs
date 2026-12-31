@@ -277,6 +277,8 @@ pub struct NativeHardwareBackend {
     diagnostic: String,
     cam0_device: PathBuf,
     front_hold_since: Option<Instant>,
+    held_min_front_m: f32,
+    held_front_cluster: Option<ObstacleCluster>,
     last_local_bypass_at: Option<Instant>,
     last_triage_spot: Option<(Point2, Instant)>,
     checkpoint_path: PathBuf,
@@ -436,6 +438,8 @@ impl NativeHardwareBackend {
             diagnostic,
             cam0_device: cfg.cam0_device,
             front_hold_since: None,
+            held_min_front_m: f32::INFINITY,
+            held_front_cluster: None,
             last_local_bypass_at: None,
             last_triage_spot: None,
             checkpoint_path,
@@ -1739,8 +1743,22 @@ impl HardwareBackend for NativeHardwareBackend {
                 if self.front_hold_since.is_none() {
                     self.front_hold_since = Some(Instant::now());
                 }
+                let fm = self.last_obstacle_sectors_m[0];
+                if fm.is_finite() {
+                    self.held_min_front_m = self.held_min_front_m.min(fm);
+                }
+                if let Some(c) = self.shield.extract_front_cluster(&self.last_body_scan) {
+                    if self
+                        .held_front_cluster
+                        .map_or(true, |prev| c.edge_distance_m <= prev.edge_distance_m)
+                    {
+                        self.held_front_cluster = Some(c);
+                    }
+                }
             } else {
                 self.front_hold_since = None;
+                self.held_min_front_m = f32::INFINITY;
+                self.held_front_cluster = None;
             }
             let safety = SafetyInputs {
                 bumper_active: self.last_chassis_state.bumper_flags.any_triggered(),
@@ -1773,10 +1791,15 @@ impl HardwareBackend for NativeHardwareBackend {
                     && held_since.elapsed() >= hold_limit
                     && matches!(mode, MowerMode::Mowing | MowerMode::Returning)
                 {
-                    let front_m = self.last_obstacle_sectors_m[0];
                     let rear_m = self.last_obstacle_sectors_m[3];
-                    let (obs_world, obs_r) = if let Some(cluster) =
-                        self.shield.extract_front_cluster(&self.last_body_scan)
+                    let latched_front_m = if self.held_min_front_m.is_finite() {
+                        self.held_min_front_m
+                    } else {
+                        self.last_obstacle_sectors_m[0]
+                    };
+                    let (obs_world, obs_r) = if let Some(cluster) = self
+                        .held_front_cluster
+                        .or_else(|| self.shield.extract_front_cluster(&self.last_body_scan))
                     {
                         let (sy, cy) = p.yaw.sin_cos();
                         (
@@ -1787,8 +1810,8 @@ impl HardwareBackend for NativeHardwareBackend {
                             cluster.approx_radius_m,
                         )
                     } else {
-                        let d_est = if front_m.is_finite() {
-                            (front_m as f64).clamp(0.05, 0.55)
+                        let d_est = if latched_front_m.is_finite() {
+                            (latched_front_m as f64).clamp(0.05, 0.55)
                         } else {
                             0.30
                         };
@@ -1798,10 +1821,12 @@ impl HardwareBackend for NativeHardwareBackend {
                         let (sy, cy) = p.yaw.sin_cos();
                         ([p.x + body_x * cy, p.y + body_x * sy], 0.25)
                     };
+                    // Inflate avoid radius for the rear-axle planner so the front bumper clears cleanly.
+                    let bypass_r = (obs_r + 0.54).clamp(0.78, 1.05);
                     self.avoid_zones.push(DynamicAvoidZone {
                         cx: obs_world[0],
                         cy: obs_world[1],
-                        radius_m: (obs_r + 0.24).clamp(0.42, 0.95),
+                        radius_m: bypass_r,
                         stop_blades: false,
                         expires_at_s: now_s + 300.0,
                     });
@@ -1812,15 +1837,17 @@ impl HardwareBackend for NativeHardwareBackend {
                         let _ = self.navigator.splice_local_bypass(
                             p,
                             obs_world,
-                            (obs_r + 0.24).clamp(0.42, 0.95),
+                            bypass_r,
                             outer.as_deref(),
                             &holes,
                         );
                     }
-                    if front_m.is_finite() && front_m < 0.34 && rear_m > 0.45 {
-                        self.navigator.request_recovery_backoff(0.24);
+                    if latched_front_m.is_finite() && latched_front_m < 0.24 && rear_m > 0.65 {
+                        self.navigator.request_recovery_backoff(0.18);
                     }
                     self.front_hold_since = None;
+                    self.held_min_front_m = f32::INFINITY;
+                    self.held_front_cluster = None;
                     self.last_local_bypass_at = Some(Instant::now());
                 }
             }
