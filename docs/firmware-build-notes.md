@@ -28,5 +28,5 @@ You are writing the flake; this is just what is on hand and where, so you can st
 
 ## De-cloud approach
 
-LibreMotion replaces the vendor middleware and cloud stack with the pure-source `libremotiond`
+libreMotion replaces the vendor middleware and cloud stack with the pure-source `libremotiond`
 daemon, offline Web Studio, and ESPHome Native API server (see `docs/nixos-image.md`).

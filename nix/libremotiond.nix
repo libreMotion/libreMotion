@@ -25,7 +25,7 @@ rustPlatform.buildRustPackage {
   doCheck = false;
 
   meta = with lib; {
-    description = "LibreMotion control daemon for Mammotion YUKA mini 2";
+    description = "libreMotion control daemon for Mammotion robotic lawn mowers";
     mainProgram = "libremotiond";
     platforms = platforms.unix;
   };

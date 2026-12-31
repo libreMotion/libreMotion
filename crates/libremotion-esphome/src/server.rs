@@ -88,7 +88,7 @@ impl Default for EspHomeConfig {
         Self {
             bind_addr: "0.0.0.0:6053".parse().unwrap(),
             node_name: "libremotion".to_string(),
-            friendly_name: "LibreMotion".to_string(),
+            friendly_name: "libreMotion".to_string(),
             mac_address: "02:4C:4D:00:00:01".to_string(),
             version: "2026.12.0".to_string(),
             webserver_port: 8080,
@@ -171,7 +171,7 @@ async fn handle_client(
                         w.string(6, "YUKA mini 2");
                         w.bool_field(7, false); // has_deep_sleep
                         w.uint32(10, config.webserver_port);
-                        w.string(12, "LibreMotion");
+                        w.string(12, "libreMotion");
                         w.string(13, &config.friendly_name);
                         w.bool_field(19, false); // api_encryption_supported
                         write_frame(&mut writer, MSG_DEVICE_INFO_RESPONSE, &w.into_bytes())

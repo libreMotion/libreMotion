@@ -1,5 +1,5 @@
 {
-  description = "LibreMotion pure-source NixOS firmware for Mammotion YUKA mini 2 (Horizon X5)";
+  description = "libreMotion: pure-source NixOS firmware and local autonomy for Mammotion robotic lawn mowers";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6";
@@ -242,8 +242,12 @@
         dbus = slimDbus;
       };
 
-      mkYukaSystem =
+      models = import ./nix/models;
+      defaultModel = models.yuka-mini2-800-lidar;
+
+      mkMammotionSystem =
         {
+          model ? "yuka-mini2-800-lidar",
           pkgs ? pkgsAarch64Slim,
           kernelModules ? kernelModulesCross,
           libremotiond ? libremotiondTarget,
@@ -260,10 +264,11 @@
                 nixpkgs.pkgs = pkgs;
               }
             )
-            ./nix/module-yuka.nix
+            ./nix/module-mammotion.nix
             {
               libremotion = {
                 enable = true;
+                inherit model;
                 backend = "native";
                 mountVendorHbre = false;
                 kernel = kernelModules;
@@ -277,8 +282,9 @@
           ++ extraModules;
         };
 
-      mkYukaFirmware =
+      mkMammotionFirmware =
         {
+          model ? "yuka-mini2-800-lidar",
           authorizedKeys ? [ ],
           extraModules ? [ ],
           kernelModules ? kernelModulesCross,
@@ -287,8 +293,9 @@
           builderPkgs ? pkgsX86,
         }:
         let
-          nixos = mkYukaSystem {
+          nixos = mkMammotionSystem {
             inherit
+              model
               kernelModules
               libremotiond
               authorizedKeys
@@ -320,12 +327,16 @@
             systemImage
             firmwareBundle
             ;
+          modelProfile = models.${model} or defaultModel;
           toplevel = nixos.config.system.build.toplevel;
         };
 
-      # Keep NixOS's lockout assertion active for lib.mkYukaFirmware and nixosModules.default;
-      # allow building the unconfigured default bundle without embedding personal keys.
-      yukaFirmwareCross = mkYukaFirmware {
+      mkYukaSystem = args: mkMammotionSystem ({ model = "yuka-mini2-800-lidar"; } // args);
+      mkYukaFirmware = args: mkMammotionFirmware ({ model = "yuka-mini2-800-lidar"; } // args);
+
+      # Keep NixOS's lockout assertion active for lib.mkMammotionFirmware / lib.mkYukaFirmware
+      # and nixosModules.default; allow building the unconfigured default bundle without personal keys.
+      yukaFirmwareCross = mkMammotionFirmware {
         extraModules = [ { users.allowNoPasswordLogin = true; } ];
       };
       yukaSystem = yukaFirmwareCross.nixos;
@@ -339,13 +350,21 @@
       formatterFor = system: nixpkgs.legacyPackages.${system}.nixfmt;
     in
     {
+      inherit models;
+
       nixosModules = {
-        default = ./nix/module-yuka.nix;
+        default = ./nix/module-mammotion.nix;
+        mammotion = ./nix/module-mammotion.nix;
         yuka-mini2 = ./nix/module-yuka.nix;
       };
 
       lib = {
-        inherit mkYukaSystem mkYukaFirmware;
+        inherit
+          mkMammotionSystem
+          mkMammotionFirmware
+          mkYukaSystem
+          mkYukaFirmware
+          ;
       };
 
       nixosConfigurations = {

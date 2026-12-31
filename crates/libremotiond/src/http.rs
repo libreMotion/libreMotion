@@ -1,6 +1,8 @@
 use crate::ai::AiController;
 use libremotion_esphome::SharedBackend;
-use libremotion_hw::{MowerCommand, ParamUpdate, RainTactics};
+use libremotion_hw::{
+    all_mower_models, MowerCommand, MowerModelProfile, ParamUpdate, RainTactics,
+};
 use libremotion_mammotion::config::DEFAULT_PAIRING_WINDOW_SEC;
 use libremotion_mammotion::{perform_safe_user_reset, MammotionCompatController};
 use libremotion_map::{
@@ -23,6 +25,7 @@ const STYLES_CSS: &str = include_str!("../../../web/styles.css");
 pub struct HttpConfig {
     pub node_name: String,
     pub esphome_port: u16,
+    pub model: &'static MowerModelProfile,
     pub mammotion: Option<Arc<MammotionCompatController>>,
     pub ai: Option<Arc<AiController>>,
 }
@@ -272,9 +275,22 @@ async fn handle_connection(
                     "ok": true,
                     "node_name": config.node_name,
                     "esphome_port": config.esphome_port,
+                    "model": config.model.slug,
+                    "model_name": config.model.display_name,
                     "mode": st.mode,
                     "battery_pct": st.battery_pct,
                     "docked": st.docked,
+                }),
+            )
+            .await
+        }
+        ("GET", "/api/models") => {
+            write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "active_model": config.model.slug,
+                    "models": all_mower_models(),
                 }),
             )
             .await

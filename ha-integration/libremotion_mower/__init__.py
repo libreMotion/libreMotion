@@ -1,4 +1,4 @@
-"""LibreMotion Mähroboter wrapper integration (lawn_mower + device_tracker)."""
+"""libreMotion Mähroboter wrapper integration (lawn_mower + device_tracker)."""
 
 from __future__ import annotations
 

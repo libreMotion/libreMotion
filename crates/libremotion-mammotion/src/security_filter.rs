@@ -124,7 +124,7 @@ pub fn inspect_luba_msg(raw_luba: &[u8], source: TransportSource) -> FilterVerdi
                     }
                 }
             }
-            // MctlSys (10): 23/49/65 are routed to LibreMotion's safe idle-gated pure-Rust handlers.
+            // MctlSys (10): 23/49/65 are routed to libreMotion's safe idle-gated pure-Rust handlers.
             10 => {
                 if let Some(inner) = val.as_bytes() {
                     if let Some(sub) = first_inner_tag(inner) {

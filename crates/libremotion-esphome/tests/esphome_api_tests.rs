@@ -41,7 +41,7 @@ async fn esphome_native_api_end_to_end() {
     let cfg = EspHomeConfig {
         bind_addr: addr,
         node_name: "libremotion-test".to_string(),
-        friendly_name: "LibreMotion Test".to_string(),
+        friendly_name: "libreMotion Test".to_string(),
         mac_address: "02:4C:4D:00:00:99".to_string(),
         version: "2026.12.0".to_string(),
         webserver_port: 8080,

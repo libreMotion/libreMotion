@@ -1,4 +1,4 @@
-"""LawnMowerEntity wrapping the LibreMotion ESPHome native entities."""
+"""LawnMowerEntity wrapping the libreMotion ESPHome native entities."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ async def async_setup_entry(
 
 
 class LibreMotionLawnMower(LawnMowerEntity):
-    """Exposes LibreMotion as lawn_mower.mahroboter (including HomeKit support)."""
+    """Exposes libreMotion as lawn_mower.mahroboter (including HomeKit support)."""
 
     _attr_has_entity_name = False
     _attr_name = "Mähroboter"

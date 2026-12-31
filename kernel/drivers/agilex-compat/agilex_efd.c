@@ -717,5 +717,5 @@ module_init(agilex_efd_init);
 module_exit(agilex_efd_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("LibreMotion contributors");
+MODULE_AUTHOR("libreMotion contributors");
 MODULE_DESCRIPTION("AgileX hrtimer, shared-memory mmap, and /dev/efd0 compatibility driver");

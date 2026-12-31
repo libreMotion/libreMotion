@@ -367,7 +367,7 @@ impl MammotionCompatController {
             ble_pairing_remaining_sec: 0,
             device_name: creds
                 .map(|c| c.device_name.clone())
-                .unwrap_or_else(|| "LibreMotion".to_string()),
+                .unwrap_or_else(|| "libreMotion".to_string()),
             product_key: creds.map(|c| c.product_key.clone()).unwrap_or_default(),
             broker_host: creds
                 .map(|c| c.broker_host.clone())

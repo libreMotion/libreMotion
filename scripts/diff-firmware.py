@@ -12,7 +12,7 @@ Layers:
    - Embedded protobuf `FileDescriptorProto` extractor & differ
    - Cross-check coverage against `--proto-dir` (default: `proto/vendor`)
 4. Core ELF function symbol-size & high-signal `.rodata` string diff
-5. Automated LibreMotion impact & action summary
+5. Automated libreMotion impact & action summary
 """
 
 from __future__ import annotations
@@ -907,9 +907,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         else:
             lines.append(f"### `{bd['binary']}` (added, {bd['new_size']} B)")
 
-    lines.extend(["", "## 5. LibreMotion Impact Summary", ""])
+    lines.extend(["", "## 5. libreMotion Impact Summary", ""])
     if not report["impacts"]:
-        lines.append("No LibreMotion subsystem impacts flagged.")
+        lines.append("No libreMotion subsystem impacts flagged.")
     for imp in report["impacts"]:
         lines.append(f"- {imp}")
     lines.append("")
@@ -920,7 +920,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Multi-layer Mammotion firmware differ.")
     ap.add_argument("old_path", help="Old firmware tree (stock dump, unpacked OTA, or OTA dir)")
     ap.add_argument("new_path", help="New firmware tree (unpacked OTA or OTA dir)")
-    ap.add_argument("--proto-dir", default="proto/vendor", help="Path to LibreMotion proto/vendor directory")
+    ap.add_argument("--proto-dir", default="proto/vendor", help="Path to libreMotion proto/vendor directory")
     ap.add_argument("--format", choices=("markdown", "json"), default="markdown")
     ap.add_argument("--out", help="Optional output file path")
     args = ap.parse_args()

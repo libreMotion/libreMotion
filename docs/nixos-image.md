@@ -1,4 +1,4 @@
-# LibreMotion NixOS Firmware Image (Pure-Source)
+# libreMotion NixOS Firmware Image (Pure-Source)
 
 Documentation for the fully open-source NixOS firmware build targeting the Mammotion **YUKA mini 2 800 LiDAR** (Horizon X5, `boardid-0x0202`).
 
@@ -6,7 +6,7 @@ Documentation for the fully open-source NixOS firmware build targeting the Mammo
 
 ## 1. Pure-Source Architecture
 
-In default operation (`mountVendorHbre = false`, `--backend native`), LibreMotion requires no vendor binaries and mounts neither `/usr/hobot` (`hbre_a/b`) nor `/app` (`app_a/b`):
+In default operation (`mountVendorHbre = false`, `--backend native`), libreMotion requires no vendor binaries and mounts neither `/usr/hobot` (`hbre_a/b`) nor `/app` (`app_a/b`):
 
 - No `/usr/hobot/bin/ota_tool` and no `libupdate.so.1`: A/B slot control and network health probing run through `libremotiond slot status|is-confirmed|mark-good|set-active|rollback` on `/dev/mmcblk0p4` and `libremotiond health-probe`.
 - No `mcuproxy`, `lidar`, `imu`, `system_io`, `agilex_navigation`, or `mower_lidar_mapping` binaries:

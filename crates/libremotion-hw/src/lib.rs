@@ -8,6 +8,7 @@ pub mod imu_icm42688;
 pub mod lidar_ak1;
 pub mod lidar_calib;
 pub mod mcu_uart;
+pub mod models;
 pub mod msgbus;
 pub mod native;
 pub mod sim;
@@ -59,6 +60,11 @@ pub use mcu_uart::{
     DEV_INFO_IOT_DEVICE_NAME, DEV_INFO_IOT_DEVICE_SECRET, DEV_INFO_IOT_PRODUCT_KEY,
     DEV_INFO_IOT_PRODUCT_SECRET, MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING,
     MSG_TYPE_MCU_POWEROFF_INFORM, MSG_TYPE_MCU_RESET_NOTICE, SUB_CMD_MCU_PING,
+};
+pub use models::{
+    all_mower_models, default_mower_model, find_mower_model, MowerModelProfile, NavSensorStack,
+    SocFamily, SupportTier, LUBA2_AWD_LIDAR, LUBA3_AWD, LUBA4_AWD, LUBA_MINI2_AWD_LIDAR,
+    YUKA_LIDAR, YUKA_MINI2_800_LIDAR, YUKA_MINI_VISION,
 };
 pub use msgbus::{MsgbusConfig, MsgbusFraming, MsgbusSocketBackend};
 pub use native::{NativeHardwareBackend, NativeHardwareConfig};

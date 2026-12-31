@@ -1,6 +1,6 @@
 {
   "domain": "libremotion_mower",
-  "name": "LibreMotion Mähroboter",
+  "name": "libreMotion Mähroboter",
   "codeowners": [],
   "config_flow": true,
   "dependencies": ["esphome"],

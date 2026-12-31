@@ -239,7 +239,7 @@ where
                                     "code": 403,
                                     "data": {},
                                     "id": req_id,
-                                    "message": "blocked by LibreMotion firewall",
+                                    "message": "blocked by libreMotion firewall",
                                     "version": "1.0"
                                 });
                                 let pkt = build_publish(&reply_topic, deny.to_string().as_bytes(), 0);

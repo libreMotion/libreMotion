@@ -6,6 +6,10 @@
   lz4,
   x5Kernel,
   dtsFile ? ../firmware/extracted/kernel/x5-yuka-mini2-0x0202.dts,
+  boardId ? "boardid-0x0202",
+  fdtNode ? "fdt5",
+  fdtDescription ? "FDT-EVB-LP4-1_B",
+  configDescription ? "X5-EVB-LP4-1_B",
   maxSizeBytes ? 134217728,
 }:
 
@@ -45,7 +49,7 @@ stdenv.mkDerivation {
     /dts-v1/;
 
     / {
-      description = "U-Boot FIT for x5 (LibreMotion)";
+      description = "U-Boot FIT for x5 (libreMotion)";
       #address-cells = <1>;
 
       images {
@@ -60,8 +64,8 @@ stdenv.mkDerivation {
           entry = <0x84000000>;
         };
 
-        fdt5 {
-          description = "FDT-EVB-LP4-1_B";
+        ${fdtNode} {
+          description = "${fdtDescription}";
           data = /incbin/("fdt5.dtb");
           type = "flat_dt";
           arch = "arm64";
@@ -70,12 +74,12 @@ stdenv.mkDerivation {
       };
 
       configurations {
-        default = "boardid-0x0202";
+        default = "${boardId}";
 
-        boardid-0x0202 {
-          description = "X5-EVB-LP4-1_B";
+        ${boardId} {
+          description = "${configDescription}";
           kernel = "kernel";
-          fdt = "fdt5";
+          fdt = "${fdtNode}";
         };
       };
     };
@@ -108,7 +112,7 @@ stdenv.mkDerivation {
   '';
 
   meta = with lib; {
-    description = "Unsigned U-Boot FIT boot image for Mammotion YUKA mini 2 (Horizon X5, boardid 0x0202)";
+    description = "Unsigned U-Boot FIT boot image for Mammotion Horizon X5 mowers (${boardId})";
     platforms = platforms.linux;
   };
 }

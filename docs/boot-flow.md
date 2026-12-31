@@ -34,9 +34,9 @@ From `firmware/extracted/app-startup/` (vendor scripts, installed 2.3.30.39):
 `firmware/extracted/boot-fit/boot.fit` is the extracted boot partition (FIT container with the kernel
 image and device tree). Inspect with `dumpimage`/`fdtget` to pull the kernel and DTB for an own build.
 
-## LibreMotion 6-Layer Failover & Resilience Architecture
+## libreMotion 6-Layer Failover & Resilience Architecture
 
-When running LibreMotion on Slot `_a`, six independent layers guard against bricks, hangs, Wi-Fi loss, and accidental corruption of stock Slot `_b`:
+When running libreMotion on Slot `_a`, six independent layers guard against bricks, hangs, Wi-Fi loss, and accidental corruption of stock Slot `_b`:
 
 1. **Kernel-level partition write protection (`preInitScript`)**: Immediately in PID 1 before Stage 2, `blockdev --setro` locks MBR/GPT (`p1`), `miniboot`/`bak1` (`p2..p3`), `uboot_a/b` (`p5..p6`), `ubootenv` (`p7`), `vbmeta_a/b` (`p8..p9`), `factory` (`p18`), the active rootfs, active `boot`/`hbre`/`app`, and every inactive fallback slot partition (`slot_b`: `p11`, `p13`, `p15`, `p17`, `p21` when running `_a`). Only `misc` (`p4`), `config` (`p19`), active `liferec`, `colmap_data` (`p22`), `fota` (`p23`), and `userdata` (`p24`) remain writable.
 2. **U-Boot `ab_select` + `dw-wdt` hardware watchdog + `panic=5`**: Trial boots use `--tries 3` (`successful_boot=false`) so U-Boot falls back automatically even if the kernel never starts; `dw-wdt` (`RuntimeWatchdogSec=15s`, `RebootWatchdogSec=30s`) and `PANIC_TIMEOUT=5` reset frozen kernels or wedged `systemd` in hardware.

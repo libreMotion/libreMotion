@@ -1,12 +1,12 @@
 # Home Assistant Integration
 
-LibreMotion includes a direct, brokerless **ESPHome Native API server** on TCP port `6053` plus an optional mDNS responder (`_esphomelib._tcp.local.`). No MQTT broker is required.
+libreMotion includes a direct, brokerless **ESPHome Native API server** on TCP port `6053` plus an optional mDNS responder (`_esphomelib._tcp.local.`). No MQTT broker is required.
 
 ## 1. Zero-Config Auto-Discovery via ESPHome Native API
 
 1. Start `libremotiond` (defaults: `--esphome-bind 0.0.0.0:6053 --node-name libremotion`).
 2. On the same LAN, the built-in mDNS responder advertises `libremotion._esphomelib._tcp.local.` on port `6053` without encryption (`api_encryption_supported=false`).
-3. In Home Assistant under **Settings -> Devices & Services**, LibreMotion appears automatically as an ESPHome device. You can also add the **ESPHome** integration manually with the mower's IP address and port `6053`.
+3. In Home Assistant under **Settings -> Devices & Services**, libreMotion appears automatically as an ESPHome device. You can also add the **ESPHome** integration manually with the mower's IP address and port `6053`.
 4. No passwords or MQTT credentials are required.
 
 If UDP port `5353` is already bound on the host (for example by Avahi or mDNSResponder), `libremotiond` logs a warning and continues running. Pass `--disable-mdns` to disable the built-in responder explicitly.
@@ -97,7 +97,7 @@ Add this snippet to `configuration.yaml` to expose a native `lawn_mower.libremot
 ```yaml
 template:
   - lawn_mower:
-      - name: "LibreMotion"
+      - name: "libreMotion"
         unique_id: libremotion_lawn_mower
         activity: "{{ states('sensor.libremotion_mower_state') }}"
         start_mowing:
@@ -123,7 +123,7 @@ libremotiond --data-dir /userdata --mqtt-url mqtt://user:password@192.168.1.10:1
 
 ## 5. Opt-In Mammotion App Compatibility Bridge (`--mammotion-compat`)
 
-When `libremotion.mammotionCompat.enable = true` (or `--mammotion-compat` is passed to `libremotiond`), LibreMotion exposes two extra switches and one status text sensor over the ESPHome Native API (plus matching toggles and counters in the Web Studio sidebar and `/api/mammotion`):
+When `libremotion.mammotionCompat.enable = true` (or `--mammotion-compat` is passed to `libremotiond`), libreMotion exposes two extra switches and one status text sensor over the ESPHome Native API (plus matching toggles and counters in the Web Studio sidebar and `/api/mammotion`):
 
 - Switch `mammotion_cloud_bridge` (**Mammotion Cloud Bridge**): connects outbound to `mqtt-<region>.mammotion.com:3083` over strict verified TLS 1.2/1.3 (OpenSSL 3 via `dlopen`).
 - Switch `mammotion_ble_bridge` (**Mammotion BLE Bridge**): runs a pure-Rust `AF_BLUETOOTH` BluFi GATT peripheral (`0xFFFF` / `0xFF01` / `0xFF02`) without BlueZ.

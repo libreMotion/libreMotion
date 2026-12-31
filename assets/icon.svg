@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="libreMotion icon">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="55%" stop-color="#101E33"/>
+      <stop offset="100%" stop-color="#081421"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="38%" r="48%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0B1220" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="accentSoft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="chassis" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#1E3148"/>
+      <stop offset="55%" stop-color="#132236"/>
+      <stop offset="100%" stop-color="#0C1726"/>
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect x="24" y="24" width="976" height="976" rx="220"/>
+    </clipPath>
+    <clipPath id="lawnClip">
+      <rect x="88" y="450" width="848" height="486" rx="140"/>
+    </clipPath>
+  </defs>
+
+  <!-- Base squircle -->
+  <rect x="24" y="24" width="976" height="976" rx="220" fill="url(#bg)"/>
+  <g clip-path="url(#squircle)">
+    <rect x="24" y="24" width="976" height="976" fill="url(#glow)"/>
+
+    <!-- Subtle lawn stripe pattern behind lower half -->
+    <g opacity="0.14" clip-path="url(#lawnClip)">
+      <rect x="112" y="430" width="72" height="540" fill="#10B981"/>
+      <rect x="256" y="430" width="72" height="540" fill="#10B981"/>
+      <rect x="400" y="430" width="72" height="540" fill="#10B981"/>
+      <rect x="544" y="430" width="72" height="540" fill="#10B981"/>
+      <rect x="688" y="430" width="72" height="540" fill="#10B981"/>
+      <rect x="832" y="430" width="72" height="540" fill="#10B981"/>
+    </g>
+
+    <!-- Subtle lawn horizon line -->
+    <path d="M96 580 Q512 520 928 580" fill="none" stroke="url(#accent)" stroke-width="3" opacity="0.22"/>
+
+    <!-- LiDAR 360 / forward sweep arcs centered on turret (512, 428) -->
+    <circle cx="512" cy="428" r="350" fill="none" stroke="#38BDF8" stroke-width="2" stroke-dasharray="10 18" opacity="0.24"/>
+    <path d="M 278 242 A 298 298 0 0 1 746 242" fill="none" stroke="url(#accent)" stroke-width="10" stroke-linecap="round" opacity="0.48"/>
+    <path d="M 332 292 A 226 226 0 0 1 692 292" fill="none" stroke="url(#accent)" stroke-width="12" stroke-linecap="round" opacity="0.72"/>
+    <path d="M 388 342 A 152 152 0 0 1 636 342" fill="none" stroke="url(#accent)" stroke-width="14" stroke-linecap="round" opacity="0.92"/>
+
+    <!-- Scan point hits on arcs -->
+    <circle cx="312" cy="212" r="10" fill="#38BDF8" opacity="0.88"/>
+    <circle cx="384" cy="166" r="7" fill="#38BDF8" opacity="0.65"/>
+    <circle cx="512" cy="130" r="11" fill="#10B981" opacity="0.95"/>
+    <circle cx="642" cy="166" r="7" fill="#38BDF8" opacity="0.65"/>
+    <circle cx="712" cy="212" r="10" fill="#38BDF8" opacity="0.88"/>
+    <circle cx="242" cy="306" r="8" fill="#10B981" opacity="0.70"/>
+    <circle cx="782" cy="306" r="8" fill="#10B981" opacity="0.70"/>
+
+    <!-- Rear coverage trail / parallel mowing tracks -->
+    <g stroke-linecap="round" opacity="0.58">
+      <line x1="418" y1="774" x2="418" y2="878" stroke="#10B981" stroke-width="14" opacity="0.50"/>
+      <line x1="466" y1="786" x2="466" y2="892" stroke="#10B981" stroke-width="14" opacity="0.70"/>
+      <line x1="512" y1="792" x2="512" y2="900" stroke="url(#accent)" stroke-width="14" opacity="0.90"/>
+      <line x1="558" y1="786" x2="558" y2="892" stroke="#10B981" stroke-width="14" opacity="0.70"/>
+      <line x1="606" y1="774" x2="606" y2="878" stroke="#10B981" stroke-width="14" opacity="0.50"/>
+    </g>
+
+    <!-- Mower shadow -->
+    <ellipse cx="512" cy="760" rx="196" ry="52" fill="#040811" opacity="0.55"/>
+
+    <!-- Rear drive wheels -->
+    <rect x="308" y="618" width="54" height="136" rx="22" fill="#0A1320" stroke="#38BDF8" stroke-width="6" stroke-opacity="0.55"/>
+    <rect x="662" y="618" width="54" height="136" rx="22" fill="#0A1320" stroke="#38BDF8" stroke-width="6" stroke-opacity="0.55"/>
+    <!-- Wheel treads -->
+    <g stroke="#10B981" stroke-width="4" stroke-linecap="round" opacity="0.55">
+      <line x1="320" y1="646" x2="350" y2="646"/>
+      <line x1="320" y1="674" x2="350" y2="674"/>
+      <line x1="320" y1="702" x2="350" y2="702"/>
+      <line x1="320" y1="730" x2="350" y2="730"/>
+      <line x1="674" y1="646" x2="704" y2="646"/>
+      <line x1="674" y1="674" x2="704" y2="674"/>
+      <line x1="674" y1="702" x2="704" y2="702"/>
+      <line x1="674" y1="730" x2="704" y2="730"/>
+    </g>
+
+    <!-- Front caster wheels -->
+    <rect x="348" y="392" width="32" height="72" rx="14" fill="#0A1320" stroke="#38BDF8" stroke-width="4" stroke-opacity="0.4"/>
+    <rect x="644" y="392" width="32" height="72" rx="14" fill="#0A1320" stroke="#38BDF8" stroke-width="4" stroke-opacity="0.4"/>
+
+    <!-- Mower body (top-down aerodynamic shield) -->
+    <path d="M 512 318
+             C 608 318 672 368 672 456
+             L 672 676
+             C 672 738 624 776 562 776
+             L 462 776
+             C 400 776 352 738 352 676
+             L 352 456
+             C 352 368 416 318 512 318 Z"
+          fill="url(#chassis)" stroke="url(#accent)" stroke-width="14"/>
+
+    <!-- Inner hood contour -->
+    <path d="M 512 356
+             C 580 356 626 394 626 462
+             L 626 654
+             C 626 700 592 730 548 730
+             L 476 730
+             C 432 730 398 700 398 654
+             L 398 462
+             C 398 394 444 356 512 356 Z"
+          fill="none" stroke="#38BDF8" stroke-width="3" opacity="0.28"/>
+
+    <!-- Front stereo vision visor -->
+    <path d="M 432 384 Q 512 356 592 384" fill="none" stroke="#38BDF8" stroke-width="10" stroke-linecap="round" opacity="0.9"/>
+    <circle cx="468" cy="379" r="9" fill="#E0F2FE"/>
+    <circle cx="556" cy="379" r="9" fill="#E0F2FE"/>
+
+    <!-- Center open-source spine / cutting deck ring -->
+    <circle cx="512" cy="596" r="68" fill="#0B1626" stroke="#10B981" stroke-width="6" opacity="0.85"/>
+    <circle cx="512" cy="596" r="36" fill="none" stroke="#38BDF8" stroke-width="4" stroke-dasharray="16 14" opacity="0.72"/>
+    <circle cx="512" cy="596" r="10" fill="#10B981"/>
+
+    <!-- Top 360° LiDAR turret -->
+    <circle cx="512" cy="458" r="56" fill="#091321" stroke="url(#accent)" stroke-width="12"/>
+    <circle cx="512" cy="458" r="28" fill="url(#accent)" opacity="0.92"/>
+    <circle cx="512" cy="458" r="12" fill="#0B1220"/>
+
+    <!-- Subtle top-right local-first beacon dot -->
+    <circle cx="792" cy="232" r="20" fill="#10B981" opacity="0.22"/>
+    <circle cx="792" cy="232" r="10" fill="#10B981"/>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="24" y="24" width="976" height="976" rx="220" fill="none" stroke="url(#accentSoft)" stroke-width="8"/>
+</svg>

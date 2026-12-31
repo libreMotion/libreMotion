@@ -1,4 +1,4 @@
-//! Clean-room `LubaMsg` protobuf codec mapped onto LibreMotion's `SharedBackend`.
+//! Clean-room `LubaMsg` protobuf codec mapped onto libreMotion's `SharedBackend`.
 
 use crate::config::{
     unix_timestamp_ms, unix_timestamp_sec, write_json_private, MammotionCompatController,

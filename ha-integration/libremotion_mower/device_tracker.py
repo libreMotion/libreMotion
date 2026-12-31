@@ -1,4 +1,4 @@
-"""TrackerEntity exposing LibreMotion GPS coordinates on the HA map."""
+"""TrackerEntity exposing libreMotion GPS coordinates on the HA map."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ async def async_setup_entry(
 
 
 class LibreMotionTracker(TrackerEntity):
-    """Exposes LibreMotion as device_tracker.mahroboter."""
+    """Exposes libreMotion as device_tracker.mahroboter."""
 
     _attr_has_entity_name = False
     _attr_name = "Mähroboter"

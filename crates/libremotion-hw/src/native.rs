@@ -22,6 +22,7 @@ use crate::mcu_uart::{
     MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING, MSG_TYPE_MCU_POWEROFF_INFORM,
     MSG_TYPE_MCU_RESET_NOTICE, MSG_TYPE_MSGBUS_HEARTBEAT, SUB_CMD_HEARTBEAT_REQ, SUB_CMD_MCU_PING,
 };
+use crate::models::{default_mower_model, MowerModelProfile};
 use crate::sim::SimulationBackend;
 use crate::types::{
     HardwareError, MowerCommand, MowerMode, MowerState, ParamUpdate, Pose2D, TriageCaptureContext,
@@ -30,8 +31,8 @@ use crate::types::{
 use libremotion_map::{CoveragePlan, GardenMap, PlanOptions, Point2};
 use libremotion_nav::{
     relocalize_on_dock, relocalize_pinned_on_dock, AutonomousNavigator, DynamicAvoidZone,
-    EkfPoseEstimator, MultiResNdtMap, NavPhase, NavigatorConfig, NdtAlignOptions, ObstacleCluster,
-    ObstacleShield, ObstacleShieldConfig, PassThroughCell, Pose3D, SafetyInputs, ScanContextDb,
+    EkfPoseEstimator, MultiResNdtMap, NavPhase, NdtAlignOptions, ObstacleCluster,
+    ObstacleShield, PassThroughCell, Pose3D, SafetyInputs, ScanContextDb,
 };
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -50,6 +51,7 @@ pub const DEFAULT_FALLBACK_DEVNAME_PATH: &str = "/userdata/devname";
 
 #[derive(Debug, Clone)]
 pub struct NativeHardwareConfig {
+    pub model: &'static MowerModelProfile,
     pub mcu_uart: PathBuf,
     pub mcu_baud: u32,
     pub lidar_primary: PathBuf,
@@ -67,6 +69,7 @@ pub struct NativeHardwareConfig {
 impl Default for NativeHardwareConfig {
     fn default() -> Self {
         Self {
+            model: default_mower_model(),
             mcu_uart: PathBuf::from(DEFAULT_MCU_DATA_UART),
             mcu_baud: DEFAULT_MCU_BAUD,
             lidar_primary: PathBuf::from(DEFAULT_LIDAR_PORT_PRIMARY),
@@ -120,6 +123,7 @@ struct LidarPortChannel {
 /// RoboSense AiryLite AK1 (`/dev/ttyS1`, `/dev/ttyS7`), ICM-42688 (`/dev/imu_icm42688`),
 /// and Horizon X5 V4L2 (`/dev/vin0_cap`) with zero reliance on vendor binaries.
 pub struct NativeHardwareBackend {
+    model: &'static MowerModelProfile,
     shadow: SimulationBackend,
     mcu_port: Option<File>,
     lidar_channels: Vec<LidarPortChannel>,
@@ -261,6 +265,7 @@ impl NativeHardwareBackend {
         }
 
         let mut backend = Self {
+            model: cfg.model,
             shadow: SimulationBackend::new(garden),
             mcu_port,
             lidar_channels,
@@ -290,8 +295,8 @@ impl NativeHardwareBackend {
             last_wheel_odom_at: None,
             last_maintain: None,
             ekf: EkfPoseEstimator::new(init_pose),
-            shield: ObstacleShield::new(ObstacleShieldConfig::yuka_mini2()),
-            navigator: AutonomousNavigator::new(NavigatorConfig::default()),
+            shield: ObstacleShield::new(cfg.model.to_obstacle_shield_config()),
+            navigator: AutonomousNavigator::new(cfg.model.to_navigator_config()),
             ndt_map: None,
             sc_db: None,
             initial_reloc_done: false,
@@ -1395,6 +1400,16 @@ impl HardwareBackend for NativeHardwareBackend {
             obj.insert(
                 "wifi_rssi_dbm".to_string(),
                 serde_json::json!(self.wifi_rssi_dbm),
+            );
+            obj.insert(
+                "model".to_string(),
+                serde_json::json!({
+                    "slug": self.model.slug,
+                    "display_name": self.model.display_name,
+                    "soc": self.model.soc.as_str(),
+                    "middleware_id": self.model.middleware_id,
+                    "tier": self.model.tier.as_str(),
+                }),
             );
             obj.insert(
                 "calibration".to_string(),

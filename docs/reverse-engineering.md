@@ -63,9 +63,9 @@ checksum passes, and the sha256 of each unpacked Linux image equals the hash in 
    ```sh
    python3 scripts/diff-firmware.py <old-tree> <new-tree> --proto-dir proto/vendor --format markdown
    ```
-   Outputs the 9-module version/rollback matrix, config/script unified diffs, pure-Python nanopb/DDS/embedded-`FileDescriptorProto` diffs with `proto/vendor` coverage status, core ELF `.text`/`.rodata` string diffs, and a LibreMotion crate impact summary.
+   Outputs the 9-module version/rollback matrix, config/script unified diffs, pure-Python nanopb/DDS/embedded-`FileDescriptorProto` diffs with `proto/vendor` coverage status, core ELF `.text`/`.rodata` string diffs, and a libreMotion crate impact summary.
 
-## Key `2.3.30.39 -> 2.3.35.18` Findings Ported to LibreMotion
+## Key `2.3.30.39 -> 2.3.35.18` Findings Ported to libreMotion
 
 - `201-MNWheelfG4` rolled back `1.2.0.486 -> 1.2.0.479`; `203-MNCutterfG4` `1.2.0.483 -> 1.2.0.485`; `1-MNGMcuH5` `5.1.2.2889 -> 5.1.2.3056`; `11-YMNX5RBsp` `1.0.0.438 -> 1.0.0.442` (all 9 FIT DTBs byte-identical); `12-YMNX5RMidware` `6.0.0.1429 -> 6.0.0.2687`.
 - `libagl_capi.so`: added `MctlDriver` `18..21` (`DrvSessionCtrlReq`, `DrvSessionCtrlAck`, `DrvSessionExitAppNfty`, `DrvSessionExitNfty`) and `batchcfg` `12..13` (`ChildProtection`, `ReverseMode`).

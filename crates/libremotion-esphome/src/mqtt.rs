@@ -93,7 +93,7 @@ async fn mqtt_session(cfg: &MqttConfig, backend: &SharedBackend) -> Result<(), S
     let disc_topic = format!("homeassistant/lawn_mower/{}/config", cfg.node_name);
 
     let disc_payload = json!({
-        "name": "LibreMotion",
+        "name": "libreMotion",
         "unique_id": format!("{}_lawn_mower", cfg.node_name),
         "activity_state_topic": state_topic,
         "activity_value_template": "{{ value_json.activity }}",
@@ -106,8 +106,8 @@ async fn mqtt_session(cfg: &MqttConfig, backend: &SharedBackend) -> Result<(), S
         "payload_dock": "dock",
         "device": {
             "identifiers": [cfg.node_name],
-            "name": "LibreMotion",
-            "manufacturer": "LibreMotion",
+            "name": "libreMotion",
+            "manufacturer": "libreMotion",
             "model": "YUKA mini 2"
         }
     });

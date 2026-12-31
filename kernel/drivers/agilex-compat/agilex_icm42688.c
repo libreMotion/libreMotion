@@ -403,5 +403,5 @@ static struct spi_driver imu_regmap_spi_driver = {
 module_spi_driver(imu_regmap_spi_driver);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("LibreMotion contributors");
+MODULE_AUTHOR("libreMotion contributors");
 MODULE_DESCRIPTION("AgileX ICM-42688 SPI compatibility driver (/dev/imu_icm42688)");

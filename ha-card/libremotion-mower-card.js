@@ -1,4 +1,4 @@
-/* LibreMotion Mähroboter - Custom Lovelace Card
+/* libreMotion Mähroboter - Custom Lovelace Card
  * Self-contained ES module using only Home Assistant APIs (hass.callService,
  * hass.callWS, and authenticated /api/camera_proxy entity_picture URLs).
  */
@@ -1658,7 +1658,7 @@ window.customCards = window.customCards || [];
 if (!window.customCards.some((c) => c.type === "libremotion-mower-card")) {
   window.customCards.push({
     type: "libremotion-mower-card",
-    name: "LibreMotion Mähroboter",
+    name: "libreMotion Mähroboter",
     description: "Vollständige Steuerung, GPS-Karten-Overlay, Live-Kamera, Editor, Zeitpläne und manuelle Fahrt.",
   });
 }

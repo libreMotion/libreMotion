@@ -1,4 +1,4 @@
-"""Single-instance config flow for LibreMotion Mähroboter."""
+"""Single-instance config flow for libreMotion Mähroboter."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ DOMAIN = "libremotion_mower"
 
 
 class LibreMotionMowerConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Config flow for the local LibreMotion ESPHome lawn_mower & tracker wrapper."""
+    """Config flow for the local libreMotion ESPHome lawn_mower & tracker wrapper."""
 
     VERSION = 1
 

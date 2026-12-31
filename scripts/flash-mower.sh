@@ -125,7 +125,7 @@ echo "bundle ok: boot.fit=${BOOT_BYTES}B (${BOOT_SHA}), system.img=${SYS_BYTES}B
 TMPDIR_LOCAL="$(mktemp -d)"
 trap 'rm -rf -- "$TMPDIR_LOCAL"' EXIT
 
-# 2. Detect whether the mower is currently on LibreMotion slot_a (SSH 22) or stock slot_b (SSH 2222).
+# 2. Detect whether the mower is currently on libreMotion slot_a (SSH 22) or stock slot_b (SSH 2222).
 MODE=""
 if ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" 'true' >/dev/null 2>&1; then
   MODE="slot_a"

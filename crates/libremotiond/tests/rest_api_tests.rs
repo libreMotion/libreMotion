@@ -1,5 +1,5 @@
 use libremotion_esphome::SharedBackend;
-use libremotion_hw::{HardwareBackend, SimulationBackend};
+use libremotion_hw::{default_mower_model, HardwareBackend, SimulationBackend};
 use libremotion_map::GardenMap;
 use libremotiond::{run_http_server, HttpConfig};
 use serde_json::Value;
@@ -54,6 +54,7 @@ async fn rest_api_smoke_test() {
         HttpConfig {
             node_name: "libremotion".to_string(),
             esphome_port: 6053,
+            model: default_mower_model(),
             mammotion: None,
             ai: None,
         },
@@ -63,7 +64,7 @@ async fn rest_api_smoke_test() {
     // Embedded web UI assets
     let (st, html) = http_req(addr, "GET", "/", "").await;
     assert_eq!(st, 200);
-    assert!(String::from_utf8_lossy(&html).contains("LibreMotion"));
+    assert!(String::from_utf8_lossy(&html).contains("libreMotion"));
 
     let (st, js) = http_req(addr, "GET", "/app.js", "").await;
     assert_eq!(st, 200);
@@ -78,6 +79,17 @@ async fn rest_api_smoke_test() {
     assert_eq!(st, 200);
     let status_val: Value = serde_json::from_slice(&status_bytes).unwrap();
     assert_eq!(status_val["ok"].as_bool(), Some(true));
+    assert_eq!(status_val["model"].as_str(), Some("yuka-mini2-800-lidar"));
+
+    // /api/models
+    let (st, models_bytes) = http_req(addr, "GET", "/api/models", "").await;
+    assert_eq!(st, 200);
+    let models_val: Value = serde_json::from_slice(&models_bytes).unwrap();
+    assert_eq!(
+        models_val["active_model"].as_str(),
+        Some("yuka-mini2-800-lidar")
+    );
+    assert_eq!(models_val["models"].as_array().unwrap().len(), 7);
 
     // /api/map
     let (st, map_bytes) = http_req(addr, "GET", "/api/map", "").await;

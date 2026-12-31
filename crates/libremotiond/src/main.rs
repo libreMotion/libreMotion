@@ -3,11 +3,12 @@ use libremotion_esphome::{
     EspHomeConfig, MdnsConfig, MqttConfig, SharedBackend,
 };
 use libremotion_hw::{
-    build_wpa_supplicant_conf_with_declarative, detect_slot_from_cmdline, is_slot_confirmed,
-    mark_current_slot_good, read_misc, rollback_to_other_slot, run_linux_health_probe,
-    set_active_slot, write_wpa_supplicant_conf, BootSlot, HardwareBackend, HealthProbeConfig,
-    MowerCommand, MowerMode, MsgbusConfig, MsgbusSocketBackend, NativeHardwareBackend,
-    NativeHardwareConfig, ParamUpdate, RainTactics, SimulationBackend, DEFAULT_MISC_DEVICE,
+    all_mower_models, build_wpa_supplicant_conf_with_declarative, default_mower_model,
+    detect_slot_from_cmdline, find_mower_model, is_slot_confirmed, mark_current_slot_good,
+    read_misc, rollback_to_other_slot, run_linux_health_probe, set_active_slot,
+    write_wpa_supplicant_conf, BootSlot, HardwareBackend, HealthProbeConfig, MowerCommand,
+    MowerMode, MsgbusConfig, MsgbusSocketBackend, NativeHardwareBackend, NativeHardwareConfig,
+    ParamUpdate, RainTactics, SimulationBackend, DEFAULT_MISC_DEVICE,
 };
 use libremotion_mammotion::config::{
     DEFAULT_BLE_RSA_KEY_PATH, DEFAULT_CREDS_PATH, DEFAULT_MQTT_CONFIG_PATH, DEFAULT_SOC_UID_PATH,
@@ -34,6 +35,7 @@ struct CliArgs {
     bind: SocketAddr,
     esphome_bind: SocketAddr,
     node_name: String,
+    model: String,
     backend: String,
     disable_mdns: bool,
     mqtt_url: Option<String>,
@@ -334,6 +336,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut bind: SocketAddr = "0.0.0.0:8080".parse().unwrap();
     let mut esphome_bind: SocketAddr = "0.0.0.0:6053".parse().unwrap();
     let mut node_name = "libremotion".to_string();
+    let mut model = default_mower_model().slug.to_string();
     let mut backend = "sim".to_string();
     let mut disable_mdns = false;
     let mut mqtt_url = None;
@@ -382,6 +385,9 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--node-name" => {
                 node_name = args.next().ok_or("missing value for --node-name")?;
+            }
+            "--model" => {
+                model = args.next().ok_or("missing value for --model")?;
             }
             "--backend" => {
                 backend = args.next().ok_or("missing value for --backend")?;
@@ -468,6 +474,7 @@ fn parse_args() -> Result<CliArgs, String> {
                        slot rollback [--device PATH] [--slot a|b]\n\
                        health-probe [--iface NAME] [--ssh-port P] [--http-port P] [--tcp-port P]... [--timeout-ms MS]\n\
                        wifi-config [--declarative-json PATH] [--wpa-conf PATH] [--wifi-list PATH] [--country CC] --out PATH\n\
+                       models\n\
                      Daemon Options:\n\
                        --data-dir <path>             Root containing usr/colmap_data/host/map and usr/config/nav\n\
                        --map-dir <path>              Override map directory\n\
@@ -475,6 +482,7 @@ fn parse_args() -> Result<CliArgs, String> {
                        --bind <addr:port>            HTTP studio bind address (default 0.0.0.0:8080)\n\
                        --esphome-bind <addr>         ESPHome Native API address (default 0.0.0.0:6053)\n\
                        --node-name <name>            ESPHome / mDNS node name (default libremotion)\n\
+                       --model <slug|code>           Mower profile slug or code (default yuka-mini2-800-lidar)\n\
                        --backend <sim|native|msgbus> Hardware backend (default sim)\n\
                        --disable-mdns                Disable mDNS responder on UDP 5353\n\
                        --mqtt-url <url>              Optional mqtt://[user:pass@]host[:port]\n\
@@ -510,6 +518,7 @@ fn parse_args() -> Result<CliArgs, String> {
         bind,
         esphome_bind,
         node_name,
+        model,
         backend,
         disable_mdns,
         mqtt_url,
@@ -559,6 +568,23 @@ async fn main() {
         return;
     }
 
+    if raw_args.first().map(String::as_str) == Some("models") {
+        println!(
+            "{:<24} {:<18} {:<24} {}",
+            "SLUG", "SOC", "TIER", "DISPLAY NAME"
+        );
+        for m in all_mower_models() {
+            println!(
+                "{:<24} {:<18} {:<24} {}",
+                m.slug,
+                m.soc.as_str(),
+                m.tier.as_str(),
+                m.display_name
+            );
+        }
+        return;
+    }
+
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -593,11 +619,32 @@ async fn main() {
         garden.total_lawn_area_m2(),
     );
 
+    let model = match find_mower_model(&args.model) {
+        Some(m) => m,
+        None => {
+            eprintln!(
+                "unknown model '{}' (run 'libremotiond models' to list supported slugs/codes)",
+                args.model
+            );
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "Selected mower profile: {} ({}, soc={}, tier={})",
+        model.display_name,
+        model.slug,
+        model.soc.as_str(),
+        model.tier.as_str()
+    );
+
     let hw: Box<dyn HardwareBackend> = match args.backend.as_str() {
         "sim" => Box::new(SimulationBackend::new(garden)),
         "native" => Box::new(NativeHardwareBackend::new(
             garden,
-            NativeHardwareConfig::default(),
+            NativeHardwareConfig {
+                model,
+                ..NativeHardwareConfig::default()
+            },
         )),
         "msgbus" => Box::new(MsgbusSocketBackend::new(garden, MsgbusConfig::default())),
         other => {
@@ -724,7 +771,7 @@ async fn main() {
     let esp_cfg = EspHomeConfig {
         bind_addr: args.esphome_bind,
         node_name: args.node_name.clone(),
-        friendly_name: "LibreMotion".to_string(),
+        friendly_name: "libreMotion".to_string(),
         mac_address: "02:4C:4D:00:00:01".to_string(),
         version: "2026.12.0".to_string(),
         webserver_port: args.bind.port() as u32,
@@ -780,11 +827,12 @@ async fn main() {
     let http_listener = TcpListener::bind(args.bind)
         .await
         .expect("bind HTTP Studio port");
-    println!("LibreMotion Web Studio listening on http://{}", args.bind);
+    println!("libreMotion Web Studio listening on http://{}", args.bind);
 
     let http_cfg = HttpConfig {
         node_name: args.node_name,
         esphome_port: args.esphome_bind.port(),
+        model,
         mammotion: mammotion_ctrl,
         ai: ai_ctrl,
     };
