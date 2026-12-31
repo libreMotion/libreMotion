@@ -315,7 +315,6 @@ pub mod linux_x5 {
     use super::*;
     use std::ffi::CString;
     use std::mem;
-    use std::os::unix::ffi::OsStrExt;
     use std::ptr;
     use std::thread;
     use std::time::Duration;
@@ -364,6 +363,12 @@ pub mod linux_x5 {
     const ION_IOC_MAP: libc::c_ulong = iowr(ION_MAGIC, 2, mem::size_of::<IonFdData>());
     const ION_IOC_IMPORT_SHARE_ID: libc::c_ulong =
         iowr(ION_MAGIC, 9, mem::size_of::<IonShareHandleData>());
+
+    // Standard Linux dma-buf cache sync ioctl (<linux/dma-buf.h>).
+    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = iow(b'b', 0, 8);
+    const DMA_BUF_SYNC_READ: u64 = 1;
+    const DMA_BUF_SYNC_START: u64 = 0;
+    const DMA_BUF_SYNC_END: u64 = 1 << 2;
 
     const I2C_RDWR: libc::c_ulong = 0x0707;
     const I2C_SLAVE: libc::c_ulong = 0x0703;
@@ -1130,6 +1135,7 @@ pub mod linux_x5 {
                 }
                 let share_id = g.info[0].share_id[0] as i32;
                 let plane_size = g.info[0].plane_size[0];
+                let phys_addr = g.info[0].paddr[0];
                 if plane_size == 0 || share_id < 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1137,8 +1143,11 @@ pub mod linux_x5 {
                     ));
                 }
                 let mut imp = IonShareHandleData {
+                    handle: 0,
+                    flags: alloc.flags,
                     sh_handle: share_id,
-                    ..Default::default()
+                    phys_addr,
+                    size: plane_size as u64,
                 };
                 if unsafe { libc::ioctl(dev.ion_fd, ION_IOC_IMPORT_SHARE_ID, &mut imp) } < 0 {
                     return Err(io::Error::new(
@@ -1284,15 +1293,20 @@ pub mod linux_x5 {
 
             let idx = fi.bufferindex as usize;
             let decoded = if let Some(buf) = self.buffers.get(idx) {
+                let sync_start: u64 = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+                let _ = unsafe { libc::ioctl(buf.hb_fd, DMA_BUF_IOCTL_SYNC, &sync_start) };
                 let raw = unsafe { std::slice::from_raw_parts(buf.ptr, buf.len) };
-                decode_raw10_to_gray8(
+                let res = decode_raw10_to_gray8(
                     raw,
                     self.width,
                     self.height,
                     self.wstride as usize,
                     self.orient,
                     true,
-                )
+                );
+                let sync_end: u64 = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+                let _ = unsafe { libc::ioctl(buf.hb_fd, DMA_BUF_IOCTL_SYNC, &sync_end) };
+                res
             } else {
                 None
             };
