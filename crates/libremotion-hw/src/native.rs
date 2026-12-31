@@ -29,7 +29,7 @@ use crate::types::{
     HardwareError, MowerCommand, MowerMode, MowerState, ParamUpdate, Pose2D, TriageCaptureContext,
     TriageDirective, TriageVerdictKind,
 };
-use libremotion_map::{CoveragePlan, GardenMap, PlanOptions, Point2};
+use libremotion_map::{point_in_polygon, CoveragePlan, GardenMap, PlanOptions, Point2};
 use libremotion_nav::{
     relocalize_on_dock, relocalize_pinned_on_dock, AutonomousNavigator, DynamicAvoidZone,
     EkfPoseEstimator, MultiResNdtMap, NavPhase, NdtAlignOptions, ObstacleCluster,
@@ -239,6 +239,8 @@ pub struct NativeHardwareBackend {
     lift_motor_stuck: bool,
     last_wheel_odom: Option<WheelOdomSample>,
     last_wheel_odom_at: Option<Instant>,
+    last_wheel_odom_stamp_s: Option<f64>,
+    wheel_odom_rx: u64,
     last_maintain: Option<MaintainData>,
     ekf: EkfPoseEstimator,
     shield: ObstacleShield,
@@ -276,6 +278,7 @@ pub struct NativeHardwareBackend {
     auto_headlamp: AutoHeadlampController,
     headlamp_hw_active: Option<bool>,
     last_headlamp_tx_at: Option<Instant>,
+    last_idle_chassis_tx_at: Option<Instant>,
 }
 
 impl NativeHardwareBackend {
@@ -384,6 +387,8 @@ impl NativeHardwareBackend {
             lift_motor_stuck: false,
             last_wheel_odom: None,
             last_wheel_odom_at: None,
+            last_wheel_odom_stamp_s: None,
+            wheel_odom_rx: 0,
             last_maintain: None,
             ekf: EkfPoseEstimator::new(init_pose),
             shield: ObstacleShield::new(cfg.model.to_obstacle_shield_config()),
@@ -421,6 +426,7 @@ impl NativeHardwareBackend {
             auto_headlamp: AutoHeadlampController::default(),
             headlamp_hw_active: None,
             last_headlamp_tx_at: None,
+            last_idle_chassis_tx_at: None,
         };
         if backend.devices_ready() {
             backend.ensure_ndt_ready();
@@ -459,13 +465,100 @@ impl NativeHardwareBackend {
         }
     }
 
+    fn current_wheel_vel(&self) -> Option<(f64, f64)> {
+        if self
+            .last_wheel_odom_at
+            .map_or(false, |t| t.elapsed() < Duration::from_millis(600))
+        {
+            self.last_wheel_odom
+                .as_ref()
+                .map(|o| (o.linear_vel_mps(), o.angular_vel_radps()))
+        } else {
+            None
+        }
+    }
+
     fn is_stationary(&self) -> bool {
+        let (v_lin, v_ang) = self
+            .current_wheel_vel()
+            .unwrap_or((self.last_chassis_state.rc_lin, self.last_chassis_state.rc_ang));
         !matches!(
             self.shadow.get_state().mode,
             MowerMode::Mowing | MowerMode::Returning
         ) && self.manual_drive_cmd.is_none()
-            && self.last_chassis_state.rc_lin.abs() < 0.02
-            && self.last_chassis_state.rc_ang.abs() < 0.03
+            && v_lin.abs() < 0.02
+            && v_ang.abs() < 0.03
+    }
+
+    fn is_valid_garden_pose(&self, x: f64, y: f64) -> bool {
+        let garden = self.shadow.garden();
+        for zone in &garden.zones.elements {
+            for hole in garden.zone_holes(zone.id) {
+                if point_in_polygon([x, y], &hole) {
+                    return false;
+                }
+            }
+        }
+        let ch = &garden.charger_pose.charge_pos_0;
+        if (x - ch.x).hypot(y - ch.y) <= 1.60 {
+            return true;
+        }
+        if !garden.zones.elements.is_empty() {
+            garden
+                .zones
+                .elements
+                .iter()
+                .any(|z| point_in_polygon([x, y], &z.polygon()))
+        } else {
+            true
+        }
+    }
+
+    fn recover_local_ndt(&mut self, body_scan: &[[f32; 3]]) {
+        self.ndt_reject_streak = 0;
+        self.ensure_ndt_ready();
+        let Some(ndt) = self.ndt_map.as_ref() else {
+            return;
+        };
+        let guess = self.ekf.pose();
+        let opts = NdtAlignOptions {
+            max_translation_drift_m: Some(1.25),
+            ..NdtAlignOptions::default()
+        };
+        let mut best: Option<libremotion_nav::NdtAlignmentResult> = None;
+        for dyaw_deg in [0.0_f64, 15.0, -15.0, 30.0, -30.0] {
+            let seed = Pose3D::from_xyz_rpy(
+                guess.x,
+                guess.y,
+                guess.z,
+                guess.roll,
+                guess.pitch,
+                guess.yaw + dyaw_deg.to_radians(),
+            );
+            let res = ndt.align_scan_with_options(body_scan, seed, &opts);
+            let drift = (res.pose.x - guess.x).hypot(res.pose.y - guess.y);
+            if res.converged
+                && res.correspondence_ratio >= 0.30
+                && drift <= 1.50
+                && self.is_valid_garden_pose(res.pose.x, res.pose.y)
+            {
+                let replace = best.as_ref().map_or(true, |b| res.score > b.score);
+                if replace {
+                    best = Some(res);
+                }
+            }
+        }
+        if let Some(winner) = best {
+            self.ekf.reset(winner.pose);
+            let _ = self.ekf.update_ndt(&winner);
+        }
+    }
+
+    fn sync_shadow_from_hw(&mut self) {
+        if self.devices_ready() {
+            let chg = self.chassis_states_rx > 0 && self.last_chassis_state.charge_state != 0;
+            self.shadow.sync_external_pose(self.snapshot_pose(), chg);
+        }
     }
 
     fn run_best_relocalize(
@@ -511,7 +604,12 @@ impl NativeHardwareBackend {
             let global_cand = self
                 .sc_db
                 .as_ref()
-                .and_then(|sc| sc.relocalize_global(ndt, body_scan));
+                .and_then(|sc| sc.relocalize_global(ndt, body_scan))
+                .filter(|g| {
+                    g.converged
+                        && g.correspondence_ratio >= 0.35
+                        && self.is_valid_garden_pose(g.pose.x, g.pose.y)
+                });
 
             match (dock_cand, global_cand) {
                 (Some(d), Some(g)) => {
@@ -692,25 +790,35 @@ impl NativeHardwareBackend {
                 }
                 MSG_TYPE_WHEEL_ODOM_DATA if frame.payload.len() >= WHEEL_ODOM_LEN => {
                     if let Ok(odom) = WheelOdomSample::decode(&frame.payload[..WHEEL_ODOM_LEN]) {
-                        let odom_dt = self
+                        let hw_dt = self
+                            .last_wheel_odom_stamp_s
+                            .map(|p| odom.timestamp_s() - p)
+                            .filter(|&d| d.is_finite() && (0.001..=0.25).contains(&d));
+                        self.last_wheel_odom_stamp_s = Some(odom.timestamp_s());
+                        let wall_dt = self
                             .last_wheel_odom_at
-                            .map(|prev| prev.elapsed().as_secs_f64().clamp(0.002, 0.10))
+                            .map(|prev| prev.elapsed().as_secs_f64().clamp(0.002, 0.15))
                             .unwrap_or(0.02);
+                        let odom_dt = hw_dt.unwrap_or(wall_dt);
                         self.last_wheel_odom_at = Some(Instant::now());
-                        if !self.is_stationary() {
-                            let lin = if self.last_chassis_state.rc_lin.abs() < 0.01 {
-                                0.0
-                            } else {
-                                self.last_chassis_state.rc_lin
-                            };
-                            let ang = if self.last_chassis_state.rc_ang.abs() < 0.015 {
-                                0.0
-                            } else {
-                                self.last_chassis_state.rc_ang
-                            };
+
+                        let raw_lin = odom.linear_vel_mps();
+                        let raw_ang = odom.angular_vel_radps();
+                        let lin = if raw_lin.is_finite() && raw_lin.abs() >= 0.005 {
+                            raw_lin.clamp(-1.5, 1.5)
+                        } else {
+                            0.0
+                        };
+                        let ang = if raw_ang.is_finite() && raw_ang.abs() >= 0.01 {
+                            raw_ang.clamp(-3.0, 3.0)
+                        } else {
+                            0.0
+                        };
+                        self.last_wheel_odom = Some(odom);
+                        self.wheel_odom_rx += 1;
+                        if !self.is_stationary() || lin != 0.0 || ang != 0.0 {
                             self.ekf.update_wheel_odom(odom_dt, lin, ang);
                         }
-                        self.last_wheel_odom = Some(odom);
                     }
                 }
                 MSG_TYPE_MAINTAIN_DATA if frame.payload.len() >= MAINTAIN_DATA_LEN => {
@@ -879,7 +987,7 @@ impl NativeHardwareBackend {
                                 && self.ndt_reject_streak >= 15
                                 && body_scan.len() >= 1800
                             {
-                                let _ = self.run_best_relocalize(&body_scan);
+                                self.recover_local_ndt(&body_scan);
                             }
                         }
                     }
@@ -887,6 +995,7 @@ impl NativeHardwareBackend {
             }
             self.last_body_scan = body_scan;
         }
+        self.sync_shadow_from_hw();
     }
 
     fn build_chassis_ctrl_cmd(
@@ -900,11 +1009,13 @@ impl NativeHardwareBackend {
             && want_blades
             && linear >= 0.0
             && !self.last_chassis_state.safety_interlock_active();
-        let docked_charging =
-            st.mode == MowerMode::Docked && linear == 0.0 && angular == 0.0 && !blades_on;
+        // Stock agilex_navigation (0x651120..0x6511d8) keeps charge_mos_cmd = 1 whenever
+        // idle or reversing onto the dock so charge_state triggers immediately on pin contact,
+        // opening charge_mos_cmd = 0 only on forward drive or active blades.
+        let enable_charge_mos = !blades_on && linear <= 1e-4;
         let ts_ms = self.boot_instant.elapsed().as_secs_f64() * 1000.0;
         ChassisCtrlCmd::new_drive(ts_ms, linear, angular)
-            .with_cutter(blades_on, st.settings.cutting_height_mm, docked_charging)
+            .with_cutter(blades_on, st.settings.cutting_height_mm, enable_charge_mos)
             .with_safety_interlock(&self.last_chassis_state)
     }
 
@@ -1182,16 +1293,18 @@ impl HardwareBackend for NativeHardwareBackend {
                 .copied()
                 .collect();
             if self.chassis_states_rx > 0 {
-                st.charging = self.last_chassis_state.charge_state != 0;
-                if self.last_chassis_state.charge_state != 0 {
-                    st.docked = true;
-                }
+                let chg = self.last_chassis_state.charge_state != 0;
+                st.charging = chg;
+                st.docked = chg;
                 st.blade_rpm = if self.last_chassis_state.blade_motor_state != 0 {
                     2800.0
                 } else {
                     0.0
                 };
-                st.ground_speed_mps = self.last_chassis_state.rc_lin.abs() as f32;
+                let (v_lin, _) = self
+                    .current_wheel_vel()
+                    .unwrap_or((self.last_chassis_state.rc_lin, self.last_chassis_state.rc_ang));
+                st.ground_speed_mps = (v_lin.abs() as f32 * 1000.0).round() / 1000.0;
             }
             st.localization_confidence = (self.ekf.confidence() * 1000.0).round() / 1000.0;
             st.cross_track_error_m = (self.last_cte_m * 1000.0).round() / 1000.0;
@@ -1219,6 +1332,7 @@ impl HardwareBackend for NativeHardwareBackend {
     }
 
     fn send_command(&mut self, cmd: MowerCommand) -> Result<(), HardwareError> {
+        self.sync_shadow_from_hw();
         self.shadow.send_command(cmd.clone())?;
         if self.devices_ready() {
             match cmd {
@@ -1252,6 +1366,9 @@ impl HardwareBackend for NativeHardwareBackend {
                 }
                 MowerCommand::ReturnToDock => {
                     self.manual_drive_cmd = None;
+                    if self.chassis_states_rx > 0 && self.last_chassis_state.charge_state == 0 {
+                        self.shadow.force_returning_to_dock();
+                    }
                     let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
                     let roads = self.shadow.garden().connect_road.roads.clone();
                     self.navigator
@@ -1344,13 +1461,17 @@ impl HardwareBackend for NativeHardwareBackend {
                 self.lift_stuck_elapsed_s = 0.0;
             }
 
+            let is_reversing = self.navigator.is_reversing()
+                || self
+                    .manual_drive_cmd
+                    .map_or(false, |(lin, _, _, _)| lin < -1e-4);
             let obstacle = self.shield.evaluate_directional_with_world_overrides(
                 &self.last_body_scan,
                 (p.x, p.y, p.yaw),
                 now_s,
                 &self.pass_cells,
                 &self.avoid_zones,
-                self.navigator.is_reversing(),
+                is_reversing,
                 st.settings.reverse_safety_mode,
             );
             self.last_nearest_obstacle_m = obstacle.nearest_obstacle_m;
@@ -1407,22 +1528,31 @@ impl HardwareBackend for NativeHardwareBackend {
                 }
                 self.sensor_stale_reason = None;
 
-                let out = self.navigator.step(dt_secs, self.ekf.pose(), safety);
-                self.last_cte_m = out.cross_track_error_m as f32;
-                self.last_nav_phase = out.phase;
-                let want_blades = mode == MowerMode::Mowing && out.blade_rpm_cmd > 0;
-                self.send_chassis_cmd(out.linear_vel_mps, out.angular_vel_radps, want_blades);
-                if self.navigator.is_finished() {
-                    if mode == MowerMode::Mowing {
-                        let _ = self.shadow.send_command(MowerCommand::ReturnToDock);
-                        let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
-                        let roads = self.shadow.garden().connect_road.roads.clone();
-                        self.navigator
-                            .start_return_to_dock(self.ekf.pose(), &charger, &roads);
-                        self.last_nav_phase = self.navigator.phase();
-                    } else {
-                        let _ = self.shadow.send_command(MowerCommand::Stop);
-                        self.last_nav_phase = NavPhase::Idle;
+                if matches!(self.navigator.phase(), NavPhase::DockingCreep)
+                    && self.last_chassis_state.charge_state != 0
+                {
+                    self.navigator.stop();
+                    self.last_nav_phase = NavPhase::Idle;
+                    let _ = self.shadow.send_command(MowerCommand::Stop);
+                    self.send_chassis_cmd(0.0, 0.0, false);
+                } else {
+                    let out = self.navigator.step(dt_secs, self.ekf.pose(), safety);
+                    self.last_cte_m = out.cross_track_error_m as f32;
+                    self.last_nav_phase = out.phase;
+                    let want_blades = mode == MowerMode::Mowing && out.blade_rpm_cmd > 0;
+                    self.send_chassis_cmd(out.linear_vel_mps, out.angular_vel_radps, want_blades);
+                    if self.navigator.is_finished() {
+                        if mode == MowerMode::Mowing {
+                            let _ = self.shadow.send_command(MowerCommand::ReturnToDock);
+                            let charger = self.shadow.garden().charger_pose.charge_pos_0.clone();
+                            let roads = self.shadow.garden().connect_road.roads.clone();
+                            self.navigator
+                                .start_return_to_dock(self.ekf.pose(), &charger, &roads);
+                            self.last_nav_phase = self.navigator.phase();
+                        } else {
+                            let _ = self.shadow.send_command(MowerCommand::Stop);
+                            self.last_nav_phase = NavPhase::Idle;
+                        }
                     }
                 }
             } else {
@@ -1434,11 +1564,18 @@ impl HardwareBackend for NativeHardwareBackend {
                         && st.settings.reverse_safety_mode
                         && safety.obstacle.emergency_stop;
                     if rem <= 0.0 || hard_fault || rev_blocked {
+                        self.last_idle_chassis_tx_at = Some(Instant::now());
                         self.send_chassis_cmd(0.0, 0.0, false);
                     } else {
                         self.manual_drive_cmd = Some((lin, ang, bl, rem));
                         self.send_chassis_cmd(lin, ang, bl);
                     }
+                } else if self
+                    .last_idle_chassis_tx_at
+                    .map_or(true, |t| t.elapsed() >= Duration::from_millis(200))
+                {
+                    self.last_idle_chassis_tx_at = Some(Instant::now());
+                    self.send_chassis_cmd(0.0, 0.0, false);
                 }
             }
         }
@@ -1643,6 +1780,13 @@ impl HardwareBackend for NativeHardwareBackend {
                     "bumper_active": self.last_chassis_state.bumper_flags.any_triggered(),
                     "lock_state_raw": self.last_chassis_state.lock_state.0,
                     "has_wheel_odom": self.last_wheel_odom.is_some(),
+                    "wheel_odom_rx": self.wheel_odom_rx,
+                    "wheel_lin_mps": self.last_wheel_odom.as_ref().map(|o| o.linear_vel_mps()),
+                    "wheel_ang_radps": self.last_wheel_odom.as_ref().map(|o| o.angular_vel_radps()),
+                    "charge_state": self.last_chassis_state.charge_state,
+                    "charge_mos_state": self.last_chassis_state.charge_mos_state,
+                    "ir_sensor_pair": self.last_chassis_state.sensor_pair,
+                    "ir_raw_2f": self.last_chassis_state.raw_sensors_2f,
                     "has_maintain": self.last_maintain.is_some(),
                     "headlights_active": self.headlamp_hw_active.unwrap_or(false),
                     "boot_slot": crate::ab_slot::detect_slot_from_cmdline().ok().map(|s| s.as_str()),
@@ -2108,5 +2252,69 @@ mod tests {
         // Immediate turn-off on Docked/Stop even mid-hold.
         assert!(ctrl.evaluate(0.25, false, true, false, true, false, Some(4.0)));
         assert!(!ctrl.evaluate(0.0, false, true, false, false, true, Some(4.0)));
+    }
+
+    #[test]
+    fn wheel_odom_sample_updates_ekf_and_charge_mos_follows_stock() {
+        let dir = std::env::temp_dir().join(format!("lm-native-odom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
+        let cfg = NativeHardwareConfig {
+            mcu_uart: dir.join("missing_mcu"),
+            lidar_primary: dir.join("missing_l1"),
+            lidar_secondary: dir.join("missing_l2"),
+            imu_device: dir.join("missing_imu"),
+            mcu_uid_cache_path: dir.join("mcu-uid"),
+            devname_creds_path: dir.join("devname"),
+            ..NativeHardwareConfig::default()
+        };
+        let mut be = NativeHardwareBackend::new(garden, cfg);
+
+        // Verify charge_mos_cmd matches stock agilex_navigation (1 on idle/reverse, 0 on forward/blades).
+        assert_eq!(be.build_chassis_ctrl_cmd(0.0, 0.0, false).charge_mos_cmd, 1);
+        assert_eq!(be.build_chassis_ctrl_cmd(-0.15, 0.0, false).charge_mos_cmd, 1);
+        assert_eq!(be.build_chassis_ctrl_cmd(0.18, 0.0, false).charge_mos_cmd, 0);
+        be.set_param(ParamUpdate::BladesArmed(true)).unwrap();
+        assert_eq!(be.build_chassis_ctrl_cmd(0.0, 0.0, true).charge_mos_cmd, 0);
+
+        // Feed ChassisState with rc_lin = 0.0, then WheelOdomSample moving forward at 0.25 m/s.
+        let ch_frame = McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::SocProxyData as u8,
+            msg_type: MSG_TYPE_CHASSIS_STATE,
+            sub_cmd: 0,
+            seq: 1,
+            payload: ChassisState::default().encode().to_vec(),
+        };
+        be.process_mcu_bytes(&ch_frame.encode().unwrap(), 0.02);
+
+        let x0 = be.ekf.pose().x;
+        for i in 0..5u64 {
+            let odom = WheelOdomSample {
+                field_00: 10.0 + (i as f64) * 0.1,
+                field_08: i + 1,
+                values: [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            };
+            let odom_frame = McuFrame {
+                src: ModuleId::McMcu as u8,
+                dst: ModuleId::SocProxyData as u8,
+                msg_type: MSG_TYPE_WHEEL_ODOM_DATA,
+                sub_cmd: 0,
+                seq: 2 + i as u16,
+                payload: odom.encode().to_vec(),
+            };
+            be.process_mcu_bytes(&odom_frame.encode().unwrap(), 0.02);
+        }
+        assert!(be.ekf.pose().x > x0 + 0.08, "ekf.x did not advance: {} -> {}", x0, be.ekf.pose().x);
+        assert_eq!(be.wheel_odom_rx, 5);
+        assert!((be.current_wheel_vel().unwrap().0 - 0.25).abs() < 1e-6);
+        let loc = be.localization_summary();
+        assert_eq!(loc["hardware"]["wheel_odom_rx"].as_u64(), Some(5));
+        assert!(loc["hardware"].get("ir_sensor_pair").is_some());
+        assert!(loc["hardware"].get("ir_raw_2f").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

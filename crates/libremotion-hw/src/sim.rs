@@ -261,6 +261,34 @@ impl SimulationBackend {
     pub fn ekf_gyro_z_bias(&self) -> f64 {
         self.ekf.gyro_z_bias()
     }
+
+    pub fn sync_external_pose(&mut self, pose: Pose2D, physically_charging: bool) {
+        self.pose = pose;
+        self.ekf
+            .reset(Pose3D::from_xyz_rpy(pose.x, pose.y, 0.0, 0.0, 0.0, pose.yaw));
+        if !physically_charging && self.mode == MowerMode::Docked && !self.is_near_charger(0.35) {
+            self.mode = MowerMode::Paused;
+        } else if physically_charging
+            && self.mode == MowerMode::Paused
+            && self.manual_drive.is_none()
+        {
+            self.mode = MowerMode::Docked;
+        }
+    }
+
+    pub fn force_returning_to_dock(&mut self) {
+        self.manual_drive = None;
+        self.previous_mode = None;
+        let cur = Pose3D::from_xyz_rpy(self.pose.x, self.pose.y, 0.0, 0.0, 0.0, self.pose.yaw);
+        self.navigator.start_return_to_dock(
+            cur,
+            &self.garden.charger_pose.charge_pos_0,
+            &self.garden.connect_road.roads,
+        );
+        self.last_nav_phase = self.navigator.phase();
+        self.mode = MowerMode::Returning;
+        self.blade_rpm = 0.0;
+    }
 }
 
 impl HardwareBackend for SimulationBackend {

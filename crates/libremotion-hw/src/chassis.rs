@@ -383,7 +383,14 @@ impl ChassisCtrlCmd {
 }
 
 /// 80-byte `wheel_odom_data` (`sensor::wheel_odom_data_t`, `msg_type = 0xAE`).
-/// Field types verified from CycloneDDS descriptor; semantic names are not stored in DDS.
+/// Inner field layout verified in stock `SocRunSlam::WheelOdomCallback` (`0x1e850`),
+/// `DeadReckoning::WheelOdomCallback` (`0x1a7770`), and `lidar` (`0x40c0f0`):
+/// - `0x00` (`field_00`): `timestamp_s` (`f64`)
+/// - `0x08` (`field_08`): `seq` (`u64`)
+/// - `0x10` (`values[0]`): `linear_vel_mps` (body FLU `+X` velocity in m/s)
+/// - `0x18` (`values[1]`): `angular_vel_radps` (body FLU `+Z` yaw rate in rad/s)
+/// - `0x20..0x38` (`values[2..5]`): integrated odom position `(x, y, z)`
+/// - `0x38..0x50` (`values[5..8]`): attitude fields
 #[derive(Debug, Clone, PartialEq)]
 pub struct WheelOdomSample {
     pub field_00: f64,
@@ -392,6 +399,26 @@ pub struct WheelOdomSample {
 }
 
 impl WheelOdomSample {
+    pub fn timestamp_s(&self) -> f64 {
+        self.field_00
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.field_08
+    }
+
+    pub fn linear_vel_mps(&self) -> f64 {
+        self.values[0]
+    }
+
+    pub fn angular_vel_radps(&self) -> f64 {
+        self.values[1]
+    }
+
+    pub fn odom_xyz(&self) -> [f64; 3] {
+        [self.values[2], self.values[3], self.values[4]]
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() != WHEEL_ODOM_LEN {
             return Err(format!(

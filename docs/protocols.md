@@ -212,7 +212,7 @@ Layouts are decoded directly from CycloneDDS `m_ops` arrays (`DDS_OP_ADR = 0x01`
 | --- | --- | --- | --- |
 | `chassis_ctrl_cmd` | `chassis_data_t_desc` (`chassis::data_t`) | 128 (1) | `0x00`: opaque `uint8_t[128]` in DDS; inner fields verified in `agilex_navigation` (see section 6.3) |
 | `chassis_state` | `chassis_data_t_desc` (`chassis::data_t`) | 128 (1) | `0x00`: opaque `uint8_t[128]` in DDS; inner fields verified in `agilex_navigation` / `embed_service` (see section 6.3) |
-| `wheel_odom_data` | `sensor_wheel_odom_data_t_desc` (`sensor::wheel_odom_data_t`) | 80 (8) | `0x00`: `double`, `0x08`: `uint64_t`, `0x10..0x48`: 8x `double` |
+| `wheel_odom_data` | `sensor_wheel_odom_data_t_desc` (`sensor::wheel_odom_data_t`) | 80 (8) | `0x00`: `double` `timestamp_s`, `0x08`: `uint64_t` `seq`, `0x10`: `double` `linear_vel_mps` (body FLU `+X`), `0x18`: `double` `angular_vel_radps` (body FLU `+Z`), `0x20..0x37`: 3x `double` integrated odom `(x, y, z)`, `0x38..0x4f`: 3x `double` attitude fields (verified in `SocRunSlam::WheelOdomCallback` `0x1e850`, `DeadReckoning::WheelOdomCallback` `0x1a7770`, and `lidar` `0x40c0f0`) |
 | `dds_imu` | `imu_data_t_desc` (`imu::data_t`) | 72 (8) | `0x00`: `double` temp (degC), `0x08`: `double` accel_y, `0x10`: `double` -accel_x, `0x18`: `double` accel_z, `0x20`: `double` gyro_y, `0x28`: `double` -gyro_x, `0x30`: `double` gyro_z, `0x38`: `double` stamp (`tick * 0.001`), `0x40`: `uint32_t` seq (verified against `imu` at `0x401300`) |
 | `lidar_data` | `sensor_proxy_desc` (`sensor_proxy`) | 1164040 (1) | `0x00`: opaque `uint8_t[1164040]`, matching `sizeof(sensor_pointcloud_data_t)` |
 | (pointcloud type) | `sensor_pointcloud_data_t_desc` (`sensor_pointcloud_data_t`) | 1164040 (8) | `0x00`: `double`, `0x08`: `double`, `0x10`: `uint32_t`, `0x14`: `uint32_t`, `0x18`: `uint8_t`, `0x20`: `sensor_point_data_t[48500]` (each 24B: `0x00`: `double`, `0x08`: `float`, `0x0c`: `float`, `0x10`: `float`, `0x14`: `uint8_t`, `0x15`: `uint8_t`, `0x16`: `uint16_t`), `0x11c300`: `uint8_t`, `0x11c301`: `uint8_t` |
@@ -253,8 +253,8 @@ All multi-byte fields are little-endian. `chassis_state` (`msg_type = 0xa9`, MCU
 | `0x25, 0x26, 0x28, 0x29` | `uint8_t` | Status/flag bytes | Forwarded to `embed_service` `0x44c2d0`, `0x44dfc0(8/9)`, `0x44eea4` (exact names unverified) |
 | `0x2a` | `uint8_t` | `battery_val` | Verified (`embed_service` `0x44a5c8` -> `0x44d470` `set_system_battery_Val`) |
 | `0x2b` | `uint8_t` | `charge_state` | Verified (`embed_service` `0x44a5d0` -> `0x44d3e0` `set_system_charge_State`) |
-| `0x2d..0x2e` | `uint8_t[2]` | Sensor pair | Read at `nav 0x49287c` (swapped when machine type == 3) and `embed_service` `0x43bda4` (both non-zero passes self-check `0x1c`); exact names unverified |
-| `0x2f..0x36` | `uint16_t[4]` | Raw sensor values | Loaded at `nav 0x4928d4..0x4928e0`; exact meaning unverified |
+| `0x2d..0x2e` | `uint8_t[2]` | Rear dock IR receiver flags (`ir: %d %d`) | Verified (`nav 0x49287c`, swapped when machine type == 3, and `embed_service` `0x43bda4` self-check `0x1c`) |
+| `0x2f..0x36` | `uint16_t[4]` | Raw rear dock IR readings | Loaded at `nav 0x4928d4..0x4928e0` in `CMotionDockIR` |
 | `0x39` | `uint8_t` | Status byte | Stored at `embed_service` `0x72e170` and `0x7245f8+0x13a` (name unverified) |
 | `0x3a` | `uint8_t` | `bumper_flags` | Verified (`nav 0x492798..0x4927b0`): bit0 and bit4 are bumper triggers |
 | `0x3d` | `uint8_t` | Flag byte | Passed to `embed_service` `0x44dfc0(0, val)` (name unverified) |

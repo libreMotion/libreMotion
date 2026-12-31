@@ -225,7 +225,15 @@ impl ObstacleShield {
             }
         }
 
-        let (active_sector, active_dist, stop_d, slow_d) = if reversing && reverse_safety_mode {
+        if reversing && !reverse_safety_mode {
+            return SafetyDirective {
+                emergency_stop: false,
+                speed_scale: 1.0,
+                nearest_obstacle_m: overall_min,
+                blocked_sector: None,
+            };
+        }
+        let (active_sector, active_dist, stop_d, slow_d) = if reversing {
             let sd = self.config.rear_stop_distance_m;
             let sld = self.config.rear_slow_distance_m.max(sd + 1e-3);
             (Sector::Rear, nearest[3], sd, sld)
@@ -626,5 +634,24 @@ mod tests {
         let d_front = shield.evaluate(&front_obj);
         assert!(d_front.emergency_stop);
         assert_eq!(d_front.blocked_sector, Some(Sector::Front));
+    }
+
+    #[test]
+    fn reversing_without_reverse_safety_ignores_front_obstacle() {
+        let shield = ObstacleShield::new(ObstacleShieldConfig::yuka_mini2());
+        let front_leaf = [[0.455 + 0.05, 0.15, 0.22]];
+        let d_rev_on = shield.evaluate_directional(&front_leaf, true, true);
+        assert!(!d_rev_on.emergency_stop);
+        let d_rev_off = shield.evaluate_directional(&front_leaf, true, false);
+        assert!(!d_rev_off.emergency_stop);
+        assert_eq!(d_rev_off.speed_scale, 1.0);
+        assert_eq!(d_rev_off.blocked_sector, None);
+
+        let rear_obj = [[0.175 - 0.28 - 0.10, 0.0, 0.22]];
+        let d_rear_on = shield.evaluate_directional(&rear_obj, true, true);
+        assert!(d_rear_on.emergency_stop);
+        assert_eq!(d_rear_on.blocked_sector, Some(Sector::Rear));
+        let d_rear_off = shield.evaluate_directional(&rear_obj, true, false);
+        assert!(!d_rear_off.emergency_stop);
     }
 }
