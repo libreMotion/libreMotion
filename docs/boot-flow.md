@@ -35,7 +35,12 @@ image and device tree). Inspect with `dumpimage`/`fdtget` to pull the kernel and
 
 ## libreMotion 6-Layer Dual-Slot Native A/B Failsafe (`slot_a` <-> `slot_b`)
 
-`libreMotion` uses **both** Slot `_a` (`boot_a` `p10` / `system_a` `p12`) and Slot `_b` (`boot_b` `p11` / `system_b` `p13`) symmetrically with `/dev/root` resolving dynamically from `hobotboot.slot_suffix`. Keeping `libreMotion` on both slots enables single-reboot upgrades and instant downgrades between confirmed `libreMotion` generations while eliminating any risk of a vendor fallback boot running stock `fota`. Six independent layers guard every boot and update:
+`libreMotion` supports both safe single-slot initial trials alongside untouched stock firmware and symmetric dual-slot operation (`slot_a` <-> `slot_b`):
+
+- **Initial flash from stock (minimal bricking risk & stock rollback):** the first run of `scripts/flash-mower.sh` writes only the unmounted inactive slot (`_a` or `_b`) and never modifies `miniboot`, `uboot`, `vbmeta`, `factory`, or the active stock slot. If the trial boot or 90s soak fails, U-Boot + `dw-wdt` automatically fall back to your untouched stock Mammotion firmware. Even after confirmation, stock remains kernel-locked read-only on the peer slot until a second flash is run, so voluntary rollback stays one command away (`libremotiond slot rollback && reboot`).
+- **Promoted dual-slot `libreMotion` (`slot_a` <-> `slot_b`):** flashing a second time installs `libreMotion` on both Slot `_a` (`boot_a` `p10` / `system_a` `p12`) and Slot `_b` (`boot_b` `p11` / `system_b` `p13`) symmetrically with `/dev/root` resolving dynamically from `hobotboot.slot_suffix`. This enables single-reboot upgrades and instant downgrades between confirmed `libreMotion` generations while eliminating any risk of a vendor fallback boot running stock `fota`.
+
+Six independent layers guard every boot and update:
 
 1. **Kernel-level partition write protection (`preInitScript`)**: Immediately in PID 1 before Stage 2, `blockdev --setro` locks MBR/GPT (`p1`), `miniboot`/`bak1` (`p2..p3`), `uboot_a/b` (`p5..p6`), `ubootenv` (`p7`), `vbmeta_a/b` (`p8..p9`), `factory` (`p18`), both `boot`/`system`/`hbre`/`app` A/B partition pairs (`p10..p17`), and the peer `liferec` slot (`p21` on `_a`, `p20` on `_b`). Only `misc` (`p4`), `config` (`p19`), active `liferec`, `colmap_data` (`p22`), `fota` (`p23`), and `userdata` (`p24`) remain writable.
 2. **U-Boot `ab_select` + `dw-wdt` hardware watchdog + `panic=5`**: Trial boots use `--tries 3` (`successful_boot=false`) so U-Boot falls back automatically to the confirmed peer slot even if the kernel never starts; `dw-wdt` (`RuntimeWatchdogSec=15s`, `RebootWatchdogSec=30s`) and `PANIC_TIMEOUT=5` reset frozen kernels or wedged `systemd` in hardware.

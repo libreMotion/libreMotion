@@ -12,7 +12,7 @@
   <a href="#i-have-a-mammotion-thats-not-listed-as-supported-what-can-i-do">Add Your Mower with AI</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#home-assistant">Home Assistant</a> •
-  <a href="#6-layer-ab-failsafe">Safety</a> •
+  <a href="#6-layer-dual-slot-ab-failsafe--stock-rollback">Safety &amp; Stock Rollback</a> •
   <a href="#quick-start">Quick Start</a> •
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
@@ -29,9 +29,16 @@ Just as *de-googling* reclaims phones from cloud lock-in, **de-chinesing** and *
 - **Full local ownership:** your lawn maps, LiDAR point clouds, live camera feed, schedules, and logs stay on the mower and inside your home network.
 - **Pure-source bootable firmware:** Linux kernel (`x5-kernel`), out-of-tree compatibility drivers (`agilex-compat`, `rtl8733bu`, `rtk-btusb`), `systemd`, and `libremotiond` built reproducibly from source with Nix.
 - **Local-first smart home:** built-in brokerless **ESPHome Native API** (`:6053`), companion Home Assistant integration, custom Lovelace card, and HTTP/Web Studio (`:8080`) with automatic headlights in darkness.
-- **True dual-slot native A/B (`slot_a` <-> `slot_b`):** runs `libreMotion` symmetrically on **both** slots for single-reboot upgrades and instant rollbacks/downgrades, leaving zero stock firmware on `slot_b` that could trigger surprise vendor OTAs.
+- **Dual-slot A/B with minimal bricking risk:** your first flash installs `libreMotion` only on the inactive partition (`_a` or `_b`), leaving stock Mammotion untouched for automatic failover autoboot and 1-command rollback. Once satisfied, a second flash puts `libreMotion` symmetrically on both slots (`slot_a <-> slot_b`) for single-reboot upgrades and instant downgrades with zero dormant vendor OTAs.
 
-> **Project scope & legal notice:** libreMotion distributes **no** vendor firmware images, proprietary binaries, keys, or cloud credentials. All runtime components built into the default NixOS image (`--backend native`, `mountVendorHbre = false`) are compiled from source.
+> [!IMPORTANT]
+> **Minimal bricking risk & instant rollback to stock Mammotion on initial flash:**
+> - **Inactive slot only:** your first flash (`scripts/flash-mower.sh`) writes `libreMotion` only to the unmounted inactive partition (`_a` or `_b`). It never touches `miniboot`, `uboot`, `vbmeta`, `factory`, or your running stock Mammotion slot.
+> - **Automatic failover autoboot back to stock:** the first boot runs as a 3-try U-Boot + hardware-watchdog (`dw-wdt`) trial (`--tries 3`). If the kernel, drivers, Wi-Fi, SSH, or `libremotiond` fail to start and pass the 90s health soak, the bootloader automatically falls back and boots your untouched stock Mammotion firmware.
+> - **1-command voluntary rollback to stock:** even after `libreMotion` confirms healthy (`successful_boot=true`) on the first slot, your original stock Mammotion slot stays untouched and kernel-locked read-only (`blockdev --setro`) on the peer partition until you intentionally flash a second time. Reboot straight back into stock anytime during evaluation with:
+>   `ssh root@<mower-ip> 'libremotiond slot rollback && reboot'`
+
+*Project scope & legal notice:* libreMotion distributes **no** vendor firmware images, proprietary binaries, keys, or cloud credentials. All runtime components built into the default NixOS image (`--backend native`, `mountVendorHbre = false`) are compiled from source.
 
 ---
 
@@ -46,7 +53,8 @@ Just as *de-googling* reclaims phones from cloud lock-in, **de-chinesing** and *
 | On-Mower Web Studio & REST API | No | No | **Yes (`http://<mower-ip>:8080`)** |
 | Live Camera + LiDAR Overlay | Cloud stream | Cloud / limited | **Yes (local `GET /api/snapshot.png`)** |
 | Home Assistant Integration | None natively | Community cloud/BLE bridge | **Brokerless ESPHome `:6053` + custom card** |
-| Dual-Slot A/B Upgrades & Rollback | Closed vendor updater | N/A | **Native `libreMotion` on both `_a` & `_b` (1-reboot upgrade/downgrade)** |
+| Initial Flash Risk & Stock Rollback | Closed vendor updater | N/A | **Minimal bricking risk: untouched stock slot kept for automatic failover autoboot + 1-command rollback to stock** |
+| Dual-Slot A/B Upgrades & Downgrades | Closed vendor updater | N/A | **Native `libreMotion` on both `_a` & `_b` once promoted (1-reboot upgrade/downgrade)** |
 | Official Mammotion App & Cloud | Built-in with vendor backdoors | N/A | **Opt-in & toggleable, SSH/OTA/telemetry stripped** |
 
 ---
@@ -227,9 +235,24 @@ Full setup instructions live in [`docs/home-assistant.md`](docs/home-assistant.m
 
 ---
 
-## 6-Layer Dual-Slot A/B Failsafe & Upgrades
+## 6-Layer Dual-Slot A/B Failsafe & Stock Rollback
 
-`libreMotion` runs symmetrically on **both** Slot `_a` (`boot_a` / `system_a`) and Slot `_b` (`boot_b` / `system_b`), resolving `/` dynamically via `/dev/root`. No stock firmware stays behind on `slot_b` to accidentally run vendor `fota`, and upgrades or downgrades alternate cleanly between confirmed `libreMotion` generations in a single reboot:
+### Stage 1: Initial Flash from Stock (Minimal Bricking Risk & Instant Stock Rollback)
+
+When installing `libreMotion` onto a stock Mammotion mower for the first time, `scripts/flash-mower.sh` writes **only** to the unmounted inactive partition (`_a` or `_b`). It leaves `miniboot`, `uboot`, `vbmeta`, `factory`, and your running stock Mammotion slot completely untouched, so bricking risk is minimal:
+
+- **Automatic failover autoboot to stock:** the first boot is armed with `--tries 3` and the `dw-wdt` hardware watchdog. If the kernel, drivers, Wi-Fi, SSH, or `libremotiond` fail to boot or fail the 90s health soak, U-Boot automatically falls back and boots your untouched stock Mammotion slot.
+- **Voluntary 1-command rollback to stock:** even after `libreMotion` marks itself confirmed (`successful_boot=true`) on the first slot, stock Mammotion stays intact and kernel-locked read-only (`blockdev --setro`) on the peer slot until you run a second flash. Return to stock anytime during testing with:
+  ```sh
+  ssh root@<mower-ip> 'libremotiond slot rollback && reboot'
+  ```
+- **Optional raw backup before Stage 2:** if you want to be able to restore stock Mammotion even after promoting both slots to `libreMotion`, dump the stock `boot` and `system` partitions over SSH before running your second flash.
+
+### Stage 2: Symmetric Dual-Slot `libreMotion` (`slot_a` <-> `slot_b`)
+
+Once you are happy with `libreMotion`, flashing a second time (or applying your first upgrade) writes `libreMotion` to the second slot as well, resolving `/` dynamically via `/dev/root`. No stock firmware stays behind to accidentally run vendor `fota`, and upgrades or downgrades alternate cleanly between confirmed `libreMotion` generations in a single reboot.
+
+Six independent failsafe layers guard every boot and update:
 
 1. **Kernel-level read-only locks (`preInitScript`):** locks `GPT`, `miniboot`, `uboot_a/b`, `ubootenv`, `vbmeta_a/b`, `factory`, both `boot`/`system`/`hbre`/`app` A/B pairs (`p10..p17`), and the peer `liferec` slot via `blockdev --setro` before Stage 2.
 2. **U-Boot `ab_select` + hardware watchdog:** trial boots arm `--tries 3`, `dw-wdt` (`15s` runtime / `30s` reboot), and `panic=5`.
@@ -276,6 +299,8 @@ sha256sum -c SHA256SUMS
 
 Wi-Fi is inherited automatically from `/userdata/wpa_supplicant.conf` or stock `/usr/config/wifi_list.json`. See [`docs/github-releases.md`](docs/github-releases.md) for details and standalone `libremotionctl` downloads.
 
+**First flash from stock?** `scripts/flash-mower.sh` writes only the inactive `_a` or `_b` partition, leaves your running stock Mammotion slot untouched with automatic failover autoboot on failure, and keeps 1-command rollback (`libremotiond slot rollback && reboot`) available until you run a second flash.
+
 ### 4. Build the NixOS firmware bundle from source (on `x86_64-linux`)
 
 ```sh
@@ -291,6 +316,8 @@ This produces `boot.fit`, `system.img` (checked `< 512 MiB` with `e2fsck -nf`), 
 ```
 
 The script validates SHA-256 checksums locally, checks SSH key presence (blocking lockout on generic images unless `--ssh-key` or `/userdata/.ssh/authorized_keys` is present), detects the active slot (`a` or `b`), verifies it is confirmed healthy, writes `boot`/`system` directly to the unmounted inactive peer slot with `blockdev --setrw`/`--setro` bracketing and full readback SHA-256 verification, arms `--tries 3`, reboots once, and waits for the 90s auto-confirm soak.
+
+**First flash from stock?** Only the inactive `_a` or `_b` partition is written. Your active stock Mammotion slot stays intact for automatic failover autoboot if anything fails, and you can roll back voluntarily via `libremotiond slot rollback && reboot` until a second flash overwrites the peer slot.
 
 ---
 
@@ -312,8 +339,8 @@ The script validates SHA-256 checksums locally, checks SSH key presence (blockin
 
 ## FAQ
 
-**Does libreMotion brick my mower or prevent downgrades?**
-No, provided you follow the dual-slot updater (`scripts/flash-mower.sh`) and never write to `miniboot`, `uboot`, `vbmeta`, `factory`, or the currently booted active slot. Both `slot_a` and `slot_b` run `libreMotion` symmetrically and are locked read-only by the kernel during boot, so you can upgrade or roll back in a single reboot.
+**Can flashing libreMotion brick my mower, and can I roll back to stock Mammotion?**
+Bricking risk during initial flashing is minimal, provided you use `scripts/flash-mower.sh` and never write to `miniboot`, `uboot`, `vbmeta`, `factory`, or the currently booted active slot. The first flash writes only the unmounted inactive partition (`_a` or `_b`), verifies full readback SHA-256 checksums, and arms a 3-try U-Boot + hardware-watchdog trial boot (`--tries 3`) so any failure triggers automatic failover autoboot back to your untouched stock Mammotion firmware. Even after `libreMotion` confirms healthy, stock Mammotion stays locked read-only on the peer slot so you can roll back anytime with `libremotiond slot rollback && reboot` until you deliberately flash a second time (optionally back up the raw stock `boot` and `system` partitions beforehand if you want to restore stock later).
 
 **Why does `system_a` / `libremotiond` use lowercase while docs say `libreMotion`?**
 **libreMotion** is the project and org name; Rust crates (`libremotion-*`), binary (`libremotiond`), and Nix option namespaces (`libremotion.*`) stay lowercase to follow Rust and Nix conventions.

@@ -246,12 +246,18 @@ jobs:
              flash-mower.sh refuses to flash if no SSH public key is present on
              the mower or supplied with --ssh-key, so you cannot lock yourself out.
 
-          5. Dual-slot A/B rollback:
-             flash-mower.sh writes only the inactive slot (slot_a <-> slot_b),
-             verifies readback SHA-256 checksums, and schedules a 3-try trial boot.
-             If boot or health checks fail, the bootloader automatically rolls back
-             to the confirmed healthy fallback slot. Inspect failure details in
-             /userdata/libremotion-last-failure.log after recovery.
+          5. Initial-flash stock rollback & minimal bricking risk:
+             On a stock mower, flash-mower.sh writes ONLY the unmounted inactive
+             partition (_a or _b), leaves bootloaders/factory/stock untouched,
+             verifies readback SHA-256 checksums, and schedules a 3-try trial boot
+             (--tries 3). If boot or health checks fail, the bootloader automatically
+             falls back and boots your untouched stock Mammotion firmware. Even after
+             confirmation, stock stays locked read-only on the peer slot until a
+             second flash, so you can roll back anytime with:
+               ssh root@<mower-ip> 'libremotiond slot rollback && reboot'
+             After a second flash, both slots run libreMotion symmetrically for
+             1-reboot upgrades and downgrades. Inspect failure details in
+             /userdata/libremotion-last-failure.log after an automatic recovery.
           EOF
 
       - name: Create firmware archives and checksums

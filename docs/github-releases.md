@@ -56,7 +56,8 @@ Each firmware bundle archive contains `boot.fit`, `system.img`, `SHA256SUMS`, `s
 
 - **Wi-Fi inheritance:** At boot, libreMotion reads `/userdata/wpa_supplicant.conf`. If that file does not exist, it falls back to stock `/usr/config/wifi_list.json`.
 - **SSH lockout guard:** Login keys are read from `/userdata/.ssh/authorized_keys`. `flash-mower.sh` aborts if no SSH public key is present on the mower or supplied via `--ssh-key`.
-- **Dual-slot A/B rollback:** `flash-mower.sh` writes only the inactive slot (`slot_a` or `slot_b`), verifies readback SHA-256 checksums, and schedules a 3-try trial boot. If boot or health checks fail, the bootloader automatically falls back to the previously confirmed healthy slot. Check `/userdata/libremotion-last-failure.log` after recovery.
+- **Minimal bricking risk & stock rollback on initial flash:** `flash-mower.sh` writes only the unmounted inactive slot (`_a` or `_b`) and never touches `miniboot`, `uboot`, `vbmeta`, `factory`, or your active stock slot. It verifies readback SHA-256 checksums and schedules a 3-try trial boot (`--tries 3`) with the hardware watchdog. If boot or health checks fail, the bootloader automatically falls back and boots your untouched stock Mammotion firmware. Even after `libreMotion` confirms healthy, stock Mammotion stays locked read-only on the peer slot until you flash a second time, so you can roll back anytime via `ssh root@<mower-ip> 'libremotiond slot rollback && reboot'`. Check `/userdata/libremotion-last-failure.log` after an automatic recovery.
+- **Dual-slot upgrades after promotion:** flashing a second time puts `libreMotion` on both `slot_a` and `slot_b` so future upgrades and downgrades alternate cleanly between confirmed `libreMotion` generations in a single reboot (back up the raw stock `boot` and `system` partitions beforehand if you want to keep a stock restore option).
 
 ## User Guide: Standalone `libremotionctl`
 

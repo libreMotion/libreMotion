@@ -240,7 +240,8 @@ See [`docs/github-releases.md`](docs/github-releases.md) for downloading, verify
 - SSH lockout guard: installs `--ssh-key` idempotently into `/userdata/.ssh/authorized_keys` when supplied, and aborts before writing any partition if neither `/userdata/.ssh/authorized_keys` nor `system.img` contains a valid OpenSSH public key
 - Active fallback verification (`successful_boot=true`, `tries_remaining >= 1` on the currently booted slot)
 - Direct inactive-slot write (`slot_a` -> `slot_b` or `slot_b` -> `slot_a`) with `blockdev --setrw`/`--setro` bracket and full readback SHA-256 verification
-- Trial boot armed with `--tries 3`, single reboot, and 90s auto-confirm soak (automatic rollback to the previous confirmed `libreMotion` slot on failure)
+- Trial boot armed with `--tries 3`, single reboot, and 90s auto-confirm soak (automatic failover autoboot to the previous confirmed slot on failure)
+- **Initial flash from stock (minimal bricking risk & stock rollback):** on the first flash, the peer slot stays untouched with stock Mammotion kernel-locked read-only (`blockdev --setro`). If anything fails during boot or the 90s soak, U-Boot automatically falls back to stock Mammotion; even after confirmation, you can roll back anytime before a second flash via `ssh root@<mower-ip> 'libremotiond slot rollback && reboot'` (optionally back up the stock `boot`/`system` partitions before promoting both slots to `libreMotion`).
 
 ### 7-Stage Bring-Up Checklist
 
