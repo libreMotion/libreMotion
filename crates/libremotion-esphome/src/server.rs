@@ -3,7 +3,8 @@ use crate::entities::{
     OID_BTN_RELOCALIZE, OID_BTN_RESUME, OID_BTN_START, OID_BTN_STOP, OID_CAMERA_FRONT,
     OID_CAMERA_MAP, OID_NUM_ANGLE, OID_NUM_BORDER_LAPS, OID_NUM_HEIGHT, OID_NUM_SPACING,
     OID_NUM_SPEED, OID_SEL_RAIN_TACTICS, OID_SEL_ZONE, OID_SW_AI_TRIAGE, OID_SW_ANIMAL,
-    OID_SW_BLADES_ARMED, OID_SW_CHILD_PROT, OID_SW_HEADLIGHTS, OID_SW_MAMMOTION_BLE,
+    OID_SW_AUTO_HEADLIGHTS, OID_SW_BLADES_ARMED, OID_SW_CHILD_PROT, OID_SW_HEADLIGHTS,
+    OID_SW_MAMMOTION_BLE,
     OID_SW_MAMMOTION_CLOUD, OID_SW_MAMMOTION_PAIRING, OID_SW_RAIN_PROT, OID_SW_REVERSE_SAFETY,
     SVC_GET_FULL_STATE, SVC_MANUAL_DRIVE, SVC_MOW_ZONE, SVC_PREVIEW_PLAN, SVC_SAVE_MAP_LAYER,
     SVC_SAVE_SCHEDULES, SVC_SET_GPS_ANCHOR,
@@ -300,6 +301,8 @@ async fn handle_client(
                                 Some(ParamUpdate::RainProtection(val))
                             } else if key == entity_key(OID_SW_HEADLIGHTS) {
                                 Some(ParamUpdate::Headlights(val))
+                            } else if key == entity_key(OID_SW_AUTO_HEADLIGHTS) {
+                                Some(ParamUpdate::AutoHeadlights(val))
                             } else if key == entity_key(OID_SW_BLADES_ARMED) {
                                 Some(ParamUpdate::BladesArmed(val))
                             } else if key == entity_key(OID_SW_REVERSE_SAFETY) {

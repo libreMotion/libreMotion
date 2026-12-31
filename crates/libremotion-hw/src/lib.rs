@@ -35,9 +35,9 @@ pub use camera_v4l2::{
     V4L2_PIX_FMT_SBGGR10,
 };
 pub use camera_x5_vpf::{
-    decode_raw10_to_gray8, encode_gray8_png, CameraOrientation, LiveCameraFrame, X5CameraSlot,
-    X5SensorKind, DEFAULT_CAM_ORIENT_PATH, SC132GS_1LANE_INIT_1088X1280_MASTER,
-    YUKA_MINI2_CAMERA_SLOTS,
+    compute_ambient_luma_score, decode_raw10_to_gray8, encode_gray8_png, CameraOrientation,
+    LiveCameraFrame, X5CameraSlot, X5SensorKind, DEFAULT_CAM_ORIENT_PATH,
+    SC132GS_1LANE_INIT_1088X1280_MASTER, YUKA_MINI2_CAMERA_SLOTS,
 };
 pub use chassis::{
     decode_mcu_frame, encode_mcu_frame, ChassisBumperFlags, ChassisCtrlCmd, ChassisLockFlags,
@@ -58,8 +58,9 @@ pub use mcu_uart::{
     build_dev_info_get_frame, build_mcu_pong_frame, build_mcu_poweroff_ack, crc16_modbus,
     parse_dev_info_response, McuFrame, McuFrameDecoder, ModuleId, DEV_INFO_CHIP_UID,
     DEV_INFO_IOT_DEVICE_NAME, DEV_INFO_IOT_DEVICE_SECRET, DEV_INFO_IOT_PRODUCT_KEY,
-    DEV_INFO_IOT_PRODUCT_SECRET, MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING,
-    MSG_TYPE_MCU_POWEROFF_INFORM, MSG_TYPE_MCU_RESET_NOTICE, SUB_CMD_MCU_PING,
+    DEV_INFO_IOT_PRODUCT_SECRET, HEADLAMP_GPIO_NUM, MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET,
+    MSG_TYPE_HEADLAMP_CTRL_MULTIMODE, MSG_TYPE_MCU_PING, MSG_TYPE_MCU_POWEROFF_INFORM,
+    MSG_TYPE_MCU_RESET_NOTICE, SUB_CMD_MCU_PING,
 };
 pub use models::{
     all_mower_models, default_mower_model, find_mower_model, MowerModelProfile, NavSensorStack,

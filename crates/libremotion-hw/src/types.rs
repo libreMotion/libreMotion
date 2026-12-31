@@ -117,6 +117,8 @@ pub struct MowerSettings {
     pub rain_protection: bool,
     pub rain_tactics: RainTactics,
     pub headlights: bool,
+    #[serde(default = "default_true")]
+    pub auto_headlights: bool,
     pub target_zone: String,
     #[serde(default)]
     pub blades_armed: bool,
@@ -142,6 +144,7 @@ impl Default for MowerSettings {
             rain_protection: false,
             rain_tactics: RainTactics::Continue,
             headlights: false,
+            auto_headlights: true,
             target_zone: "All Zones".to_string(),
             blades_armed: false,
             reverse_safety_mode: true,
@@ -189,6 +192,8 @@ pub struct MowerState {
     pub lifted: bool,
     #[serde(default)]
     pub camera_ready: bool,
+    #[serde(default)]
+    pub headlights_active: bool,
     #[serde(default)]
     pub ai_enabled: bool,
     #[serde(default)]
@@ -311,6 +316,7 @@ pub enum ParamUpdate {
     RainProtection(bool),
     RainTactics(RainTactics),
     Headlights(bool),
+    AutoHeadlights(bool),
     TargetZone(String),
     BladesArmed(bool),
     ReverseSafetyMode(bool),

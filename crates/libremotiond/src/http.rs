@@ -929,6 +929,9 @@ async fn handle_connection(
                 if let Some(x) = v.get("headlights").and_then(|x| x.as_bool()) {
                     let _ = guard.set_param(ParamUpdate::Headlights(x));
                 }
+                if let Some(x) = v.get("auto_headlights").and_then(|x| x.as_bool()) {
+                    let _ = guard.set_param(ParamUpdate::AutoHeadlights(x));
+                }
                 if let Some(x) = v.get("blades_armed").and_then(|x| x.as_bool()) {
                     let _ = guard.set_param(ParamUpdate::BladesArmed(x));
                 }

@@ -77,6 +77,7 @@ pub const OID_SEL_RAIN_TACTICS: &str = "rain_tactics";
 pub const OID_SW_ANIMAL: &str = "animal_friendly_mode";
 pub const OID_SW_RAIN_PROT: &str = "rain_protection";
 pub const OID_SW_HEADLIGHTS: &str = "headlights";
+pub const OID_SW_AUTO_HEADLIGHTS: &str = "auto_headlights";
 pub const OID_SW_BLADES_ARMED: &str = "blades_armed";
 pub const OID_SW_REVERSE_SAFETY: &str = "reverse_safety_mode";
 pub const OID_SW_CHILD_PROT: &str = "child_protection";
@@ -477,6 +478,11 @@ impl EntityCatalog {
             "Child Protection",
             "mdi:human-child",
         ));
+        out.push(switch_info(
+            OID_SW_AUTO_HEADLIGHTS,
+            "Auto Headlights (Darkness)",
+            "mdi:lightbulb-auto",
+        ));
 
         // Dual Cameras (2): live front optical camera + rendered 2D garden map.
         out.push(camera_info(
@@ -647,6 +653,7 @@ impl EntityCatalog {
             switch_state(OID_SW_BLADES_ARMED, state.settings.blades_armed),
             switch_state(OID_SW_REVERSE_SAFETY, state.settings.reverse_safety_mode),
             switch_state(OID_SW_CHILD_PROT, state.settings.child_protection),
+            switch_state(OID_SW_AUTO_HEADLIGHTS, state.settings.auto_headlights),
         ];
         if let Some(c) = compat {
             out.push(switch_state(OID_SW_MAMMOTION_CLOUD, c.cloud_enabled()));

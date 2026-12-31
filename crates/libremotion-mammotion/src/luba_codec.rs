@@ -1395,8 +1395,15 @@ pub async fn handle_inbound_luba_with_ctx(
                     }
                     4 => {
                         let mut light = PbWriter::new();
-                        light.int32(1, if st.settings.headlights { 1 } else { 0 });
-                        light.bool_field(4, st.settings.headlights);
+                        let mode_val = if st.settings.headlights {
+                            1
+                        } else if st.settings.auto_headlights {
+                            2
+                        } else {
+                            0
+                        };
+                        light.int32(1, mode_val);
+                        light.bool_field(4, st.headlights_active || st.settings.headlights);
                         cfg.message(6, &light);
                     }
                     5 => {
@@ -1529,7 +1536,15 @@ pub async fn handle_inbound_luba_with_ctx(
                             params_dirty = true;
                         }
                         6 => {
-                            let _ = guard.set_param(ParamUpdate::Headlights(v1 != 0));
+                            if v1 == 2 {
+                                let _ = guard.set_param(ParamUpdate::AutoHeadlights(true));
+                                let _ = guard.set_param(ParamUpdate::Headlights(false));
+                            } else if v1 == 1 {
+                                let _ = guard.set_param(ParamUpdate::Headlights(true));
+                            } else {
+                                let _ = guard.set_param(ParamUpdate::Headlights(false));
+                                let _ = guard.set_param(ParamUpdate::AutoHeadlights(false));
+                            }
                         }
                         7 => {
                             guard
@@ -3283,7 +3298,8 @@ pub async fn handle_inbound_luba_with_ctx(
                 let _ = guard.set_param(ParamUpdate::Headlights(enable));
                 enable
             } else {
-                backend.lock().await.get_state().settings.headlights
+                let st = backend.lock().await.get_state();
+                st.headlights_active || st.settings.headlights
             };
             let mut rsp = PbWriter::new();
             rsp.int32(1, 0);

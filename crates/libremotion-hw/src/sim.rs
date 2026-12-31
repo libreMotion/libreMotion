@@ -69,6 +69,10 @@ impl SimulationBackend {
         if let Some(v) = garden.user_system_param.get_i64("child_safety") {
             settings.child_protection = v != 0;
         }
+        settings.auto_headlights = garden
+            .user_system_param
+            .get_i64("auto_headlights")
+            .map_or(true, |v| v != 0);
 
         if let Some(sub0) = garden.task_schedule.subtasks.get("subtask0") {
             if let Some(rcp) = sub0.get("requestCoverageParam") {
@@ -314,6 +318,7 @@ impl HardwareBackend for SimulationBackend {
             bumper_active: false,
             lifted: false,
             camera_ready: false,
+            headlights_active: self.settings.headlights,
             ai_enabled: self.ai_enabled,
             ai_triage_enabled: self.ai_triage_enabled,
             ai_last_verdict: self.ai_last_verdict.clone(),
@@ -466,6 +471,13 @@ impl HardwareBackend for SimulationBackend {
             }
             ParamUpdate::Headlights(v) => {
                 self.settings.headlights = v;
+            }
+            ParamUpdate::AutoHeadlights(v) => {
+                self.settings.auto_headlights = v;
+                self.garden
+                    .user_system_param
+                    .set_i64("auto_headlights", i64::from(v));
+                persist_user_params = true;
             }
             ParamUpdate::TargetZone(v) => {
                 self.settings.target_zone = v;

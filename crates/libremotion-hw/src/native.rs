@@ -1,6 +1,6 @@
 use crate::backend::HardwareBackend;
 use crate::camera_v4l2::{StereoCameraCalibration, DEFAULT_DEV_CAM0};
-use crate::camera_x5_vpf::LiveCameraFrame;
+use crate::camera_x5_vpf::{compute_ambient_luma_score, LiveCameraFrame};
 #[cfg(target_os = "linux")]
 use crate::camera_x5_vpf::{CameraOrientation, DEFAULT_CAM_ORIENT_PATH};
 use crate::chassis::{
@@ -19,8 +19,9 @@ use crate::mcu_uart::{
     build_msgbus_heartbeat_ack, open_raw_uart, parse_dev_info_response, McuFrameDecoder, ModuleId,
     DEFAULT_MCU_BAUD, DEFAULT_MCU_DATA_UART, DEV_INFO_CHIP_UID, DEV_INFO_IOT_DEVICE_NAME,
     DEV_INFO_IOT_DEVICE_SECRET, DEV_INFO_IOT_PRODUCT_KEY, DEV_INFO_IOT_PRODUCT_SECRET,
-    MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING, MSG_TYPE_MCU_POWEROFF_INFORM,
-    MSG_TYPE_MCU_RESET_NOTICE, MSG_TYPE_MSGBUS_HEARTBEAT, SUB_CMD_HEARTBEAT_REQ, SUB_CMD_MCU_PING,
+    MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_HEADLAMP_CTRL_MULTIMODE,
+    MSG_TYPE_MCU_PING, MSG_TYPE_MCU_POWEROFF_INFORM, MSG_TYPE_MCU_RESET_NOTICE,
+    MSG_TYPE_MSGBUS_HEARTBEAT, SUB_CMD_HEARTBEAT_REQ, SUB_CMD_MCU_PING,
 };
 use crate::models::{default_mower_model, MowerModelProfile};
 use crate::sim::SimulationBackend;
@@ -119,6 +120,93 @@ struct LidarPortChannel {
     assembler: Ak1ScanAssembler,
 }
 
+#[cfg(target_os = "linux")]
+use crate::mcu_uart::HEADLAMP_GPIO_NUM;
+
+const DARK_ON_SCORE_MAX: f32 = 25.0;
+const DARK_ON_HOLD_S: f64 = 1.0;
+const BRIGHT_OFF_SCORE_MIN: f32 = 75.0;
+const BRIGHT_OFF_HOLD_S: f64 = 10.0;
+const HEADLAMP_MIN_ON_S: f64 = 15.0;
+const MANUAL_DRIVE_HEADLAMP_HOLD_S: f64 = 3.0;
+const HEADLAMP_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct AutoHeadlampController {
+    dark_accum_s: f64,
+    bright_accum_s: f64,
+    dark_ready: bool,
+    auto_lit: bool,
+    lit_elapsed_s: f64,
+    manual_hold_rem_s: f64,
+}
+
+impl AutoHeadlampController {
+    fn evaluate(
+        &mut self,
+        dt_secs: f64,
+        manual_on: bool,
+        auto_enabled: bool,
+        auto_driving: bool,
+        manual_driving: bool,
+        force_stop: bool,
+        ambient_score: Option<f32>,
+    ) -> bool {
+        let dt = dt_secs.max(0.0);
+        if let Some(score) = ambient_score {
+            if score < DARK_ON_SCORE_MAX {
+                self.dark_accum_s += dt;
+                self.bright_accum_s = 0.0;
+                if self.dark_accum_s >= DARK_ON_HOLD_S {
+                    self.dark_ready = true;
+                }
+            } else if score > BRIGHT_OFF_SCORE_MIN {
+                self.bright_accum_s += dt;
+                self.dark_accum_s = 0.0;
+                if self.bright_accum_s >= BRIGHT_OFF_HOLD_S {
+                    self.dark_ready = false;
+                }
+            } else {
+                self.dark_accum_s = 0.0;
+                self.bright_accum_s = 0.0;
+            }
+        }
+
+        if manual_driving {
+            self.manual_hold_rem_s = MANUAL_DRIVE_HEADLAMP_HOLD_S;
+        } else if force_stop {
+            self.manual_hold_rem_s = 0.0;
+        } else {
+            self.manual_hold_rem_s = (self.manual_hold_rem_s - dt).max(0.0);
+        }
+
+        let effective_driving =
+            !force_stop && (auto_driving || manual_driving || self.manual_hold_rem_s > 0.0);
+
+        if !auto_enabled || !effective_driving {
+            self.auto_lit = false;
+            self.lit_elapsed_s = 0.0;
+            if ambient_score.is_none() {
+                self.bright_accum_s = 0.0;
+            }
+        } else if !self.auto_lit {
+            if self.dark_ready {
+                self.auto_lit = true;
+                self.lit_elapsed_s = 0.0;
+                self.bright_accum_s = 0.0;
+            }
+        } else {
+            self.lit_elapsed_s += dt;
+            if self.lit_elapsed_s >= HEADLAMP_MIN_ON_S && self.bright_accum_s >= BRIGHT_OFF_HOLD_S {
+                self.auto_lit = false;
+                self.lit_elapsed_s = 0.0;
+            }
+        }
+
+        manual_on || self.auto_lit
+    }
+}
+
 /// Pure-source hardware backend speaking directly to STM32H5 UART (`/dev/ttyS2`),
 /// RoboSense AiryLite AK1 (`/dev/ttyS1`, `/dev/ttyS7`), ICM-42688 (`/dev/imu_icm42688`),
 /// and Horizon X5 V4L2 (`/dev/vin0_cap`) with zero reliance on vendor binaries.
@@ -185,6 +273,9 @@ pub struct NativeHardwareBackend {
     avoid_zones: Vec<DynamicAvoidZone>,
     live_trail: Vec<Point2>,
     manual_drive_cmd: Option<(f64, f64, bool, f64)>,
+    auto_headlamp: AutoHeadlampController,
+    headlamp_hw_active: Option<bool>,
+    last_headlamp_tx_at: Option<Instant>,
 }
 
 impl NativeHardwareBackend {
@@ -327,6 +418,9 @@ impl NativeHardwareBackend {
             avoid_zones: Vec::new(),
             live_trail: Vec::new(),
             manual_drive_cmd: None,
+            auto_headlamp: AutoHeadlampController::default(),
+            headlamp_hw_active: None,
+            last_headlamp_tx_at: None,
         };
         if backend.devices_ready() {
             backend.ensure_ndt_ready();
@@ -814,6 +908,68 @@ impl NativeHardwareBackend {
             .with_safety_interlock(&self.last_chassis_state)
     }
 
+    fn build_headlamp_ctrl_frame(&mut self, on: bool) -> Result<Vec<u8>, String> {
+        let seq = self.next_seq();
+        let brightness: u8 = if on { 100 } else { 0 };
+        encode_mcu_frame(
+            ModuleId::SocProxyData,
+            ModuleId::McMcu,
+            MSG_TYPE_HEADLAMP_CTRL_MULTIMODE,
+            0,
+            seq,
+            &[brightness],
+        )
+    }
+
+    fn current_ambient_score(&self) -> Option<f32> {
+        self.cam_cache.read().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|f| f.captured_at.elapsed() < Duration::from_secs(3))
+                .map(|f| compute_ambient_luma_score(f.mean_luma, f.ae_lines, f.ae_again))
+        })
+    }
+
+    fn sync_headlamp_hw(&mut self, want_active: bool, force_tx: bool) {
+        let changed = self.headlamp_hw_active != Some(want_active);
+        let refresh_due = want_active
+            && self
+                .last_headlamp_tx_at
+                .map_or(true, |t| t.elapsed() >= HEADLAMP_REFRESH_INTERVAL);
+        if !changed && !force_tx && !refresh_due {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        set_headlamp_gpio(HEADLAMP_GPIO_NUM, want_active);
+        if let Ok(wire) = self.build_headlamp_ctrl_frame(want_active) {
+            if let Some(ref mut port) = self.mcu_port {
+                if port.write_all(&wire).is_ok() {
+                    self.mcu_frames_tx += 1;
+                }
+            }
+        }
+        self.headlamp_hw_active = Some(want_active);
+        self.last_headlamp_tx_at = Some(Instant::now());
+    }
+
+    fn update_headlamp(&mut self, dt_secs: f64, force_stop_override: bool, force_tx: bool) {
+        let st = self.shadow.get_state();
+        let mode = st.mode;
+        let auto_driving = matches!(mode, MowerMode::Mowing | MowerMode::Returning);
+        let manual_driving = self.manual_drive_cmd.is_some();
+        let force_stop = force_stop_override || matches!(mode, MowerMode::Docked | MowerMode::Error);
+        let ambient_score = self.current_ambient_score();
+        let want_active = self.auto_headlamp.evaluate(
+            dt_secs,
+            st.settings.headlights,
+            st.settings.auto_headlights,
+            auto_driving,
+            manual_driving,
+            force_stop,
+            ambient_score,
+        );
+        self.sync_headlamp_hw(want_active, force_tx);
+    }
+
     fn send_chassis_cmd(&mut self, linear: f64, angular: f64, want_blades: bool) {
         let cmd = self.build_chassis_ctrl_cmd(linear, angular, want_blades);
         let payload = cmd.encode();
@@ -922,6 +1078,22 @@ fn spawn_x5_camera_worker(cache: Arc<RwLock<Option<LiveCameraFrame>>>) {
 #[cfg(not(target_os = "linux"))]
 fn spawn_x5_camera_worker(_cache: Arc<RwLock<Option<LiveCameraFrame>>>) {}
 
+#[cfg(target_os = "linux")]
+fn set_headlamp_gpio(gpio_num: u32, on: bool) {
+    let base = format!("/sys/class/gpio/gpio{gpio_num}");
+    let val_path = format!("{base}/value");
+    if !Path::new(&val_path).exists() && Path::new("/sys/class/gpio/export").exists() {
+        let _ = fs::write("/sys/class/gpio/export", gpio_num.to_string());
+    }
+    let dir_path = format!("{base}/direction");
+    if Path::new(&dir_path).exists() {
+        let _ = fs::write(&dir_path, "out");
+    }
+    if Path::new(&val_path).exists() {
+        let _ = fs::write(&val_path, if on { "1" } else { "0" });
+    }
+}
+
 fn read_wifi_rssi_dbm(iface: &str) -> Option<i32> {
     let text = fs::read_to_string("/proc/net/wireless").ok()?;
     for line in text.lines().skip(2) {
@@ -991,6 +1163,7 @@ impl HardwareBackend for NativeHardwareBackend {
             .and_then(|g| g.as_ref().map(|f| f.captured_at.elapsed() < Duration::from_secs(3)))
             .unwrap_or(false);
         st.camera_ready = cam_fresh;
+        st.headlights_active = self.headlamp_hw_active.unwrap_or(st.settings.headlights);
         st.wifi_rssi_dbm = self.wifi_rssi_dbm;
         st.bumper_active = self.last_chassis_state.bumper_flags.any_triggered();
         st.lifted = self.last_chassis_state.lock_state.lifted();
@@ -1118,15 +1291,25 @@ impl HardwareBackend for NativeHardwareBackend {
                 }
             }
         }
+        let force_stop_cmd = matches!(cmd, MowerCommand::Stop | MowerCommand::Pause);
+        self.update_headlamp(0.0, force_stop_cmd, false);
         Ok(())
     }
 
     fn set_param(&mut self, update: ParamUpdate) -> Result<(), HardwareError> {
+        let is_headlamp_param = matches!(
+            update,
+            ParamUpdate::Headlights(_) | ParamUpdate::AutoHeadlights(_)
+        );
         if matches!(update, ParamUpdate::CuttingHeightMm(_)) {
             self.lift_stuck_elapsed_s = 0.0;
             self.lift_motor_stuck = false;
         }
-        self.shadow.set_param(update)
+        self.shadow.set_param(update)?;
+        if is_headlamp_param {
+            self.update_headlamp(0.0, false, true);
+        }
+        Ok(())
     }
 
     fn tick(&mut self, dt_secs: f64) {
@@ -1263,6 +1446,7 @@ impl HardwareBackend for NativeHardwareBackend {
         if !self.devices_ready() || self.shadow.get_state().mode == MowerMode::Docked {
             self.shadow.tick(dt_secs);
         }
+        self.update_headlamp(dt_secs, false, false);
     }
 
     fn snapshot_pose(&self) -> Pose2D {
@@ -1371,6 +1555,7 @@ impl HardwareBackend for NativeHardwareBackend {
             }
             let cam_info = self.cam_cache.read().ok().and_then(|g| {
                 g.as_ref().map(|f| {
+                    let ambient = compute_ambient_luma_score(f.mean_luma, f.ae_lines, f.ae_again);
                     (
                         f.captured_at.elapsed() < Duration::from_secs(3),
                         f.sensor_name.clone(),
@@ -1378,12 +1563,25 @@ impl HardwareBackend for NativeHardwareBackend {
                         f.height,
                         f.frame_id,
                         f.mean_luma,
+                        f.ae_lines,
+                        f.ae_again,
+                        ambient,
                         f.captured_at.elapsed().as_millis() as u64,
                     )
                 })
             });
-            let (cam_live, cam_sensor, cam_w, cam_h, cam_fid, cam_luma, cam_age_ms) = cam_info
-                .unwrap_or((false, String::new(), 0, 0, 0, 0, 0));
+            let (
+                cam_live,
+                cam_sensor,
+                cam_w,
+                cam_h,
+                cam_fid,
+                cam_luma,
+                cam_ae_lines,
+                cam_ae_again,
+                cam_ambient_score,
+                cam_age_ms,
+            ) = cam_info.unwrap_or((false, String::new(), 0, 0, 0, 0, 0, 0, 0.0, 0));
             obj.insert("camera_ready".to_string(), serde_json::json!(cam_live));
             obj.insert(
                 "camera".to_string(),
@@ -1394,6 +1592,9 @@ impl HardwareBackend for NativeHardwareBackend {
                     "height": cam_h,
                     "frame_id": cam_fid,
                     "mean_luma": cam_luma,
+                    "ae_lines": cam_ae_lines,
+                    "ae_again": cam_ae_again,
+                    "ambient_score": cam_ambient_score,
                     "age_ms": cam_age_ms,
                 }),
             );
@@ -1443,6 +1644,7 @@ impl HardwareBackend for NativeHardwareBackend {
                     "lock_state_raw": self.last_chassis_state.lock_state.0,
                     "has_wheel_odom": self.last_wheel_odom.is_some(),
                     "has_maintain": self.last_maintain.is_some(),
+                    "headlights_active": self.headlamp_hw_active.unwrap_or(false),
                 }),
             );
         }
@@ -1820,5 +2022,90 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headlamp_mcu_frame_and_manual_override_state() {
+        let dir = std::env::temp_dir().join(format!("lm-native-lamp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
+        let cfg = NativeHardwareConfig {
+            mcu_uart: dir.join("missing_mcu"),
+            lidar_primary: dir.join("missing_l1"),
+            lidar_secondary: dir.join("missing_l2"),
+            imu_device: dir.join("missing_imu"),
+            mcu_uid_cache_path: dir.join("mcu-uid"),
+            devname_creds_path: dir.join("devname"),
+            ..NativeHardwareConfig::default()
+        };
+        let mut be = NativeHardwareBackend::new(garden, cfg);
+
+        let on_wire = be.build_headlamp_ctrl_frame(true).unwrap();
+        let on_frame = crate::mcu_uart::McuFrame::decode(&on_wire).unwrap();
+        assert_eq!(on_frame.src, ModuleId::SocProxyData as u8);
+        assert_eq!(on_frame.dst, ModuleId::McMcu as u8);
+        assert_eq!(on_frame.msg_type, MSG_TYPE_HEADLAMP_CTRL_MULTIMODE);
+        assert_eq!(on_frame.sub_cmd, 0);
+        assert_eq!(on_frame.payload, vec![100]);
+
+        let off_wire = be.build_headlamp_ctrl_frame(false).unwrap();
+        let off_frame = crate::mcu_uart::McuFrame::decode(&off_wire).unwrap();
+        assert_eq!(off_frame.msg_type, MSG_TYPE_HEADLAMP_CTRL_MULTIMODE);
+        assert_eq!(off_frame.payload, vec![0]);
+
+        assert!(be.get_state().settings.auto_headlights);
+        assert!(!be.get_state().headlights_active);
+        be.set_param(ParamUpdate::Headlights(true)).unwrap();
+        assert!(be.get_state().headlights_active);
+        assert_eq!(
+            be.localization_summary()["hardware"]["headlights_active"].as_bool(),
+            Some(true)
+        );
+        be.set_param(ParamUpdate::Headlights(false)).unwrap();
+        assert!(!be.get_state().headlights_active);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_headlamp_controller_prevents_strobing_and_holds_manual_pulses() {
+        let mut ctrl = AutoHeadlampController::default();
+
+        // Sitting on dock in darkness arms dark_ready without lighting up on the dock.
+        for _ in 0..4 {
+            assert!(!ctrl.evaluate(0.25, false, true, false, false, true, Some(3.0)));
+        }
+        assert!(ctrl.dark_ready);
+
+        // Driving starts -> turns ON immediately.
+        assert!(ctrl.evaluate(0.25, false, true, true, false, false, Some(3.0)));
+
+        // Headlamp reflecting off grass raises score to 30.0 (inside 25..=75 hysteresis) -> stays ON.
+        for _ in 0..80 {
+            assert!(ctrl.evaluate(0.25, false, true, true, false, false, Some(30.0)));
+        }
+
+        // Daylight (> 75.0) for 10s clears after min on-time.
+        for _ in 0..39 {
+            assert!(ctrl.evaluate(0.25, false, true, true, false, false, Some(120.0)));
+        }
+        assert!(!ctrl.evaluate(0.25, false, true, true, false, false, Some(120.0)));
+
+        // Re-arm dark_ready and test 3.0s manual drive pulse hold + immediate Stop clear.
+        for _ in 0..4 {
+            assert!(!ctrl.evaluate(0.25, false, true, false, false, true, Some(4.0)));
+        }
+        assert!(ctrl.evaluate(0.25, false, true, false, true, false, Some(4.0)));
+        // After pulse ends, hold keeps lamp ON for 2.75s, turns OFF at 3.0s.
+        for _ in 0..11 {
+            assert!(ctrl.evaluate(0.25, false, true, false, false, false, Some(4.0)));
+        }
+        assert!(!ctrl.evaluate(0.25, false, true, false, false, false, Some(4.0)));
+
+        // Immediate turn-off on Docked/Stop even mid-hold.
+        assert!(ctrl.evaluate(0.25, false, true, false, true, false, Some(4.0)));
+        assert!(!ctrl.evaluate(0.0, false, true, false, false, true, Some(4.0)));
     }
 }

@@ -147,6 +147,16 @@ pub struct LiveCameraFrame {
     pub captured_at: Instant,
     pub sensor_name: String,
     pub mean_luma: u8,
+    pub ae_lines: u32,
+    pub ae_again: u8,
+}
+
+/// Normalize mean luma against current SC132GS exposure lines and analog gain so
+/// darkness detection does not oscillate when headlamp reflection brightens the frame.
+pub fn compute_ambient_luma_score(mean_luma: u8, ae_lines: u32, ae_again: u8) -> f32 {
+    let rel_exp =
+        ((ae_lines.max(16) as f32) / 1480.0) * ((ae_again.max(0x20) as f32) / 32.0);
+    (mean_luma as f32) / rel_exp.max(0.02)
 }
 
 /// Convert raw 16-bit LE RAW10 DDR buffer (`stride_bytes` per row) into oriented 8-bit grayscale
@@ -1351,6 +1361,8 @@ pub mod linux_x5 {
                 captured_at: Instant::now(),
                 sensor_name: self.sensor.name().to_string(),
                 mean_luma,
+                ae_lines: self.ae_lines,
+                ae_again: self.ae_again,
             })
         }
     }
@@ -1454,5 +1466,17 @@ mod tests {
         assert_eq!((dw, dh), (32, 32));
         assert_eq!(dmean, 128);
         assert_eq!(dgray[0], 128);
+    }
+
+    #[test]
+    fn ambient_luma_score_separates_daylight_dusk_and_headlamp_lit_dark() {
+        let daylight = compute_ambient_luma_score(120, 120, 0x20);
+        let dusk = compute_ambient_luma_score(65, 1480, 0x7C);
+        let pitch_dark = compute_ambient_luma_score(10, 1480, 0x7C);
+        let dark_with_headlamp = compute_ambient_luma_score(95, 1480, 0x7C);
+        assert!(daylight > 1000.0);
+        assert!(dusk < 25.0);
+        assert!(pitch_dark < 5.0);
+        assert!(dark_with_headlamp < 75.0);
     }
 }

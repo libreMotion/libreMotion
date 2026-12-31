@@ -113,12 +113,12 @@ async fn rest_api_smoke_test() {
     assert_eq!(st, 200);
     assert!(snap_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-    // PUT /api/settings roundtrip for 2.3.35.18 flags
+    // PUT /api/settings roundtrip for 2.3.35.18 flags and auto_headlights
     let (st, set_bytes) = http_req(
         addr,
         "PUT",
         "/api/settings",
-        r#"{"reverse_safety_mode":false,"child_protection":true}"#,
+        r#"{"reverse_safety_mode":false,"child_protection":true,"auto_headlights":false}"#,
     )
     .await;
     assert_eq!(st, 200);
@@ -130,6 +130,10 @@ async fn rest_api_smoke_test() {
     assert_eq!(
         set_val["state"]["settings"]["child_protection"].as_bool(),
         Some(true)
+    );
+    assert_eq!(
+        set_val["state"]["settings"]["auto_headlights"].as_bool(),
+        Some(false)
     );
 
     // /api/plan

@@ -1010,6 +1010,7 @@
       $("set-animal").checked = s.animal_friendly_mode;
       $("set-rain").checked = s.rain_protection;
       $("set-lights").checked = s.headlights;
+      if ($("set-auto-lights")) $("set-auto-lights").checked = s.auto_headlights !== false;
       if ($("set-blades-armed")) $("set-blades-armed").checked = Boolean(s.blades_armed);
       if ($("drive-blades-armed")) $("drive-blades-armed").checked = Boolean(s.blades_armed);
       const rtMap = { continue: "Continue", return_and_pause: "Return & Pause", delay: "Delay" };
@@ -1481,6 +1482,7 @@
       animal_friendly_mode: $("set-animal").checked,
       rain_protection: $("set-rain").checked,
       headlights: $("set-lights").checked,
+      auto_headlights: $("set-auto-lights") ? $("set-auto-lights").checked : true,
       blades_armed: $("set-blades-armed") ? $("set-blades-armed").checked : false,
     };
     const res = await fetch("/api/settings", {

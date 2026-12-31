@@ -19,6 +19,10 @@ pub const MSG_TYPE_DEV_INFO_GET: u8 = 0x26;
 pub const MSG_TYPE_MCU_PING: u8 = 0x2B;
 /// STM32H5 power-off notification (`embed_service` `0x417378`, `1-MNGMcuH5.bin` `0x08027490`).
 pub const MSG_TYPE_MCU_POWEROFF_INFORM: u8 = 0x4C;
+/// Headlamp brightness command (`headlamp_ctrl_multimode`, DDS -> MCU, 1-byte `0..=100`).
+pub const MSG_TYPE_HEADLAMP_CTRL_MULTIMODE: u8 = 0xAF;
+/// Horizon X5 SoC GPIO controlling the headlamp (`multimedia/headlamp_server.c`, `0x163`).
+pub const HEADLAMP_GPIO_NUM: u32 = 355;
 pub const MSG_TYPE_MSGBUS_HEARTBEAT: u8 = 0xCE;
 pub const SUB_CMD_MCU_PING: u8 = 0x01;
 pub const SUB_CMD_HEARTBEAT_REQ: u8 = 0x00;

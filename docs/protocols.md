@@ -229,7 +229,9 @@ Layouts are decoded directly from CycloneDDS `m_ops` arrays (`DDS_OP_ADR = 0x01`
 | `maintain_data` | `maintain_data_t_desc` (`maintain_data_t`) | 24 (8) | `0x00`: `double` `mileage_m`, `0x08`: `uint32_t` `mowing_time_sec` (divided by `3600.0` for hours), `0x0c`: `uint16_t` `bat_cycles`, `0x0e`: `uint16_t` `bat2_cycles`, `0x10`: `uint32_t` (unverified name, passed to `emb 0x44d690` arg0), `0x14`: `uint32_t` (unverified name, arg1); verified at `embed_service` `0x44a668..0x44a70c` and format string `0x62c710` |
 | `lora_info` | `lora_info_t_desc` (`lora_info_t`) | 20 (4) | `0x00..0x10`: 5x `uint32_t` |
 | `chassis_wheel_pos_data` | `wheel_pos_data_t_desc` (`wheel_pos_data_t`) | 12 (2) | `0x00..0x0a`: 6x `uint16_t` |
-| `headlamp_ctrl_multimode` | `headlamp_t_desc` (`headlamp_t`) | 1 (1) | `0x00`: `uint8_t` |
+| `headlamp_ctrl_multimode` | `headlamp_t_desc` (`headlamp_t`) | 1 (1) | `0x00`: `uint8_t` (brightness `0` = OFF, `100` = ON) |
+
+Note on headlamp actuation (verified in `multimedia` / `headlamp_server.c` `0x407400..0x4079f4`): stock drives **both** Horizon X5 SoC GPIO `355` (`0x163`, `ls_gpio1` / `gpio@34130000`, `/sys/class/gpio/gpio355/value = "1" | "0"`) and the `headlamp_ctrl_multimode` (`msg_type = 0xAF`) MCU UART frame (`src = SocProxyData`, `dst = McMcu`, `sub_cmd = 0`, 1-byte payload `100` ON / `0` OFF). `libreMotion` mirrors both paths and auto-enables headlights while driving when the AE-normalized `SC132GS` ambient score falls below threshold.
 | `chassis_status` | `system_fusion_state_t_desc` (`system_fusion_state_t`) | 8 (4) | `0x00`: `int32_t`, `0x04`: `int32_t` |
 | `perception_person_result` | `person_result_t_desc` (`person_result_t`) | 16 (8) | `0x00`: `double`, `0x08`: `uint8_t`, `0x0c`: `float` |
 

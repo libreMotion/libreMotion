@@ -112,6 +112,7 @@ let
     ensure_gpio 348 out 0 # R_LED
     ensure_gpio 407 out 0 # G_LED
     ensure_gpio 408 out 0 # B_LED
+    ensure_gpio 355 out 0 # HEADLAMP
     ensure_gpio 356 out 0 # FAN_CTRL
     ensure_gpio 425 out 0 # SPK_EN
     ensure_gpio 400 out 1 # LIDAR_POWER
