@@ -20,8 +20,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_EVENTS: usize = 25;
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-const TRIAGE_TIMEOUT: Duration = Duration::from_secs(12);
-const AUTOMAP_TIMEOUT: Duration = Duration::from_secs(35);
+const TRIAGE_TIMEOUT: Duration = Duration::from_secs(25);
+const AUTOMAP_TIMEOUT: Duration = Duration::from_secs(60);
+const TRIAGE_MAX_TOKENS: u32 = 1024;
+const AUTOMAP_MAX_TOKENS: u32 = 4096;
 
 const TRIAGE_SYSTEM_PROMPT: &str = "\
 You are a lawn mower obstacle triage classifier. \
@@ -43,7 +45,7 @@ Return ONLY a single JSON object with keys: \
 \"summary\" (one concise sentence), \
 \"preserve_existing_nogo\" (boolean, true unless clearly obsolete), \
 \"edges\" (array of {\"id\":\"E0\",\"edge_type\":\"flush_pavers|lawn_edge|mulch_bed|wall_or_fence|gravel|dropoff_or_water\",\"margin_m\":number,\"note\":string}), \
-\"obstacles\" (array of {\"id\":\"O0\",\"classification\":\"tree|bush|furniture|structure|noise|tall_grass\",\"keep_nogo\":boolean,\"margin_m\":number,\"note\":string}).";
+\"obstacles\" (array of {\"id\":\"O0\",\"classification\":\"tree|bush|furniture|structure|noise|tall_grass\",\"keep_nogo\":boolean,\"margin_m\":number,\"note\":string}). Keep every \"note\" under 5 words and return compact JSON with no markdown or prose.";
 
 #[derive(Debug, Clone)]
 pub struct AiConfig {
@@ -182,6 +184,7 @@ impl OpenAiVisionClient {
         system_prompt: &str,
         user_text: &str,
         png_bytes: &[u8],
+        max_tokens: u32,
         timeout: Duration,
     ) -> Result<Value, String> {
         let api_key = self
@@ -195,7 +198,7 @@ impl OpenAiVisionClient {
         let payload = json!({
             "model": model,
             "temperature": 0.1,
-            "max_tokens": 1024,
+            "max_tokens": max_tokens,
             "messages": [
                 {
                     "role": "system",
@@ -323,7 +326,17 @@ impl OpenAiVisionClient {
             return Err("AI response content had unsupported JSON type".to_string());
         };
 
-        let json_slice = extract_json_object(&content_str)?;
+        let finish_reason = outer
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(Value::as_str);
+
+        let json_slice = extract_json_object(&content_str).map_err(|e| match finish_reason {
+            Some(reason) => format!("{} (finish_reason={})", e, reason),
+            None => e,
+        })?;
         serde_json::from_str::<Value>(&json_slice)
             .map_err(|e| format!("invalid JSON inside AI content: {}", e))
     }
@@ -534,6 +547,7 @@ impl AiController {
                 TRIAGE_SYSTEM_PROMPT,
                 &user_prompt,
                 &png_bytes,
+                TRIAGE_MAX_TOKENS,
                 TRIAGE_TIMEOUT,
             )
             .await;
@@ -703,6 +717,7 @@ impl AiController {
                 AUTOMAP_SYSTEM_PROMPT,
                 &user_prompt,
                 &analysis.bev_png,
+                AUTOMAP_MAX_TOKENS,
                 AUTOMAP_TIMEOUT,
             )
             .await
