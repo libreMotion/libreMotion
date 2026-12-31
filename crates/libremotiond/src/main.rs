@@ -242,6 +242,9 @@ fn handle_health_probe_subcommand(args: Vec<String>) -> Result<(), String> {
                     .map_err(|_| "invalid --timeout-ms integer")?;
                 cfg.timeout = Duration::from_millis(ms.max(100));
             }
+            "--local-only" => {
+                cfg.local_only = true;
+            }
             other => {
                 return Err(format!("unknown health-probe argument: {}", other));
             }

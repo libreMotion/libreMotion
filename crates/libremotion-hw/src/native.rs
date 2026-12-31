@@ -15,12 +15,12 @@ use crate::lidar_ak1::{
 };
 use crate::lidar_calib::{LidarCalibration, Mat4};
 use crate::mcu_uart::{
-    build_dev_info_get_frame, build_mcu_pong_frame, build_msgbus_heartbeat_ack, open_raw_uart,
-    parse_dev_info_response, McuFrameDecoder, ModuleId, DEFAULT_MCU_BAUD, DEFAULT_MCU_DATA_UART,
-    DEV_INFO_CHIP_UID, DEV_INFO_IOT_DEVICE_NAME, DEV_INFO_IOT_DEVICE_SECRET,
-    DEV_INFO_IOT_PRODUCT_KEY, DEV_INFO_IOT_PRODUCT_SECRET, MCU_PING_MAGIC_BYTE,
-    MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING, MSG_TYPE_MCU_RESET_NOTICE,
-    MSG_TYPE_MSGBUS_HEARTBEAT, SUB_CMD_HEARTBEAT_REQ, SUB_CMD_MCU_PING,
+    build_dev_info_get_frame, build_mcu_pong_frame, build_mcu_poweroff_ack,
+    build_msgbus_heartbeat_ack, open_raw_uart, parse_dev_info_response, McuFrameDecoder, ModuleId,
+    DEFAULT_MCU_BAUD, DEFAULT_MCU_DATA_UART, DEV_INFO_CHIP_UID, DEV_INFO_IOT_DEVICE_NAME,
+    DEV_INFO_IOT_DEVICE_SECRET, DEV_INFO_IOT_PRODUCT_KEY, DEV_INFO_IOT_PRODUCT_SECRET,
+    MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING, MSG_TYPE_MCU_POWEROFF_INFORM,
+    MSG_TYPE_MCU_RESET_NOTICE, MSG_TYPE_MSGBUS_HEARTBEAT, SUB_CMD_HEARTBEAT_REQ, SUB_CMD_MCU_PING,
 };
 use crate::sim::SimulationBackend;
 use crate::types::{
@@ -137,6 +137,9 @@ pub struct NativeHardwareBackend {
     body_t_lidar: Option<Mat4>,
     mcu_decoder: McuFrameDecoder,
     last_chassis_state: ChassisState,
+    last_valid_battery_pct: Option<f32>,
+    mcu_poweroff_pending: bool,
+    mcu_poweroff_reason: Option<String>,
     last_chassis_rx_at: Option<Instant>,
     last_lidar_scan_at: Option<Instant>,
     sensor_stale_reason: Option<&'static str>,
@@ -275,6 +278,9 @@ impl NativeHardwareBackend {
             body_t_lidar,
             mcu_decoder: McuFrameDecoder::default(),
             last_chassis_state: ChassisState::default(),
+            last_valid_battery_pct: None,
+            mcu_poweroff_pending: false,
+            mcu_poweroff_reason: None,
             last_chassis_rx_at: None,
             last_lidar_scan_at: None,
             sensor_stale_reason: None,
@@ -508,11 +514,60 @@ impl NativeHardwareBackend {
                         }
                     }
                 }
+                MSG_TYPE_MCU_POWEROFF_INFORM => {
+                    if let Ok(wire) = build_mcu_poweroff_ack(&frame).encode() {
+                        if let Some(ref mut port) = self.mcu_port {
+                            if port.write_all(&wire).is_ok() {
+                                self.mcu_frames_tx += 1;
+                                self.mcu_pongs_tx += 1;
+                            }
+                        }
+                    }
+                    if !self.mcu_poweroff_pending {
+                        self.mcu_poweroff_pending = true;
+                        let reason = if self.last_valid_battery_pct.unwrap_or(100.0) <= 10.0 {
+                            "STM32H5 power-off: low battery"
+                        } else if self.last_chassis_state.charge_state == 0 {
+                            "STM32H5 power-off: off-charger idle sleep or power button"
+                        } else {
+                            "STM32H5 power-off requested"
+                        };
+                        self.mcu_poweroff_reason = Some(reason.to_string());
+                        let log_dir = Path::new("/userdata/libremotion-logs");
+                        if log_dir.is_dir() {
+                            let mut opts = fs::OpenOptions::new();
+                            opts.create(true).append(true);
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::OpenOptionsExt;
+                                opts.mode(0o600);
+                            }
+                            if let Ok(mut f) = opts.open(log_dir.join("power-events.log")) {
+                                let bat = self.last_valid_battery_pct.unwrap_or(-1.0);
+                                let _ = writeln!(
+                                    f,
+                                    "uptime_s={:.1} battery_pct={:.0} charge_state={} reason={}",
+                                    self.boot_instant.elapsed().as_secs_f64(),
+                                    bat,
+                                    self.last_chassis_state.charge_state,
+                                    reason
+                                );
+                            }
+                        }
+                        #[cfg(unix)]
+                        unsafe {
+                            libc::sync();
+                        }
+                    }
+                }
                 MSG_TYPE_MCU_RESET_NOTICE => {
                     self.mcu_reset_requested = true;
                 }
                 MSG_TYPE_CHASSIS_STATE if frame.payload.len() >= CHASSIS_STATE_LEN => {
                     if let Ok(st) = ChassisState::decode(&frame.payload[..CHASSIS_STATE_LEN]) {
+                        if (1..=100).contains(&st.battery_val) {
+                            self.last_valid_battery_pct = Some(st.battery_val as f32);
+                        }
                         self.last_chassis_state = st;
                         self.last_chassis_rx_at = Some(Instant::now());
                         self.chassis_states_rx += 1;
@@ -898,9 +953,6 @@ impl HardwareBackend for NativeHardwareBackend {
                 .copied()
                 .collect();
             if self.chassis_states_rx > 0 {
-                if self.last_chassis_state.battery_val > 0 {
-                    st.battery_pct = self.last_chassis_state.battery_val as f32;
-                }
                 st.charging = self.last_chassis_state.charge_state != 0;
                 if self.last_chassis_state.charge_state != 0 {
                     st.docked = true;
@@ -927,6 +979,12 @@ impl HardwareBackend for NativeHardwareBackend {
             }
         } else if st.error_code == 0 {
             st.error_message = self.diagnostic.clone();
+        }
+        if let Some(pct) = self.last_valid_battery_pct {
+            st.battery_pct = pct;
+        }
+        if let Some(ref reason) = self.mcu_poweroff_reason {
+            st.error_message = reason.clone();
         }
         st
     }
@@ -1307,6 +1365,8 @@ impl HardwareBackend for NativeHardwareBackend {
                     "mcu_pongs_tx": self.mcu_pongs_tx,
                     "last_rx_msg_type": self.last_rx_msg_type,
                     "mcu_uid_ready": self.mcu_uid.is_some(),
+                    "mcu_poweroff_pending": self.mcu_poweroff_pending,
+                    "mcu_poweroff_reason": self.mcu_poweroff_reason,
                     "imu_samples_rx": self.imu_samples_rx,
                     "lidar_packets_ok": self.lidar_packets_ok(),
                     "lidar_difop_ok": self.lidar_difop_ok(),
@@ -1619,6 +1679,79 @@ mod tests {
         assert_eq!(loc["hardware"]["devices_ready"].as_bool(), Some(false));
         assert!(loc["hardware"].get("lidar_difop_ok").is_some());
         assert!(loc["hardware"].get("lidar_imu_ok").is_some());
+        assert_eq!(loc["hardware"]["mcu_poweroff_pending"].as_bool(), Some(false));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn battery_latch_and_mcu_poweroff_inform() {
+        let dir = std::env::temp_dir().join(format!("lm-native-poff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
+        let cfg = NativeHardwareConfig {
+            mcu_uart: dir.join("missing_mcu"),
+            lidar_primary: dir.join("missing_l1"),
+            lidar_secondary: dir.join("missing_l2"),
+            imu_device: dir.join("missing_imu"),
+            mcu_uid_cache_path: dir.join("mcu-uid"),
+            devname_creds_path: dir.join("devname"),
+            ..NativeHardwareConfig::default()
+        };
+        let mut be = NativeHardwareBackend::new(garden, cfg);
+
+        let mut st_37 = ChassisState::default();
+        st_37.battery_val = 37;
+        st_37.charge_state = 0;
+        let f1 = McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::SocProxyData as u8,
+            msg_type: MSG_TYPE_CHASSIS_STATE,
+            sub_cmd: 0,
+            seq: 10,
+            payload: st_37.encode().to_vec(),
+        };
+        be.process_mcu_bytes(&f1.encode().unwrap(), 0.1);
+        assert_eq!(be.get_state().battery_pct, 37.0);
+
+        // BMS zeroes battery_val during shutdown; latched value must remain 37%.
+        let mut st_0 = ChassisState::default();
+        st_0.battery_val = 0;
+        st_0.charge_state = 0;
+        let f2 = McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::SocProxyData as u8,
+            msg_type: MSG_TYPE_CHASSIS_STATE,
+            sub_cmd: 0,
+            seq: 11,
+            payload: st_0.encode().to_vec(),
+        };
+        be.process_mcu_bytes(&f2.encode().unwrap(), 0.1);
+        assert_eq!(be.get_state().battery_pct, 37.0);
+
+        let poff = McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::EmbedService as u8,
+            msg_type: MSG_TYPE_MCU_POWEROFF_INFORM,
+            sub_cmd: 0,
+            seq: 12,
+            payload: vec![],
+        };
+        be.process_mcu_bytes(&poff.encode().unwrap(), 0.1);
+        assert!(be.mcu_poweroff_pending);
+        let st = be.get_state();
+        assert_eq!(
+            st.error_message,
+            "STM32H5 power-off: off-charger idle sleep or power button"
+        );
+        let loc = be.localization_summary();
+        assert_eq!(loc["hardware"]["mcu_poweroff_pending"].as_bool(), Some(true));
+        assert_eq!(
+            loc["hardware"]["mcu_poweroff_reason"].as_str(),
+            Some("STM32H5 power-off: off-charger idle sleep or power button")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

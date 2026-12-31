@@ -54,11 +54,11 @@ pub use lidar_ak1::{
 };
 pub use lidar_calib::{LidarCalibration, Mat4};
 pub use mcu_uart::{
-    build_dev_info_get_frame, build_mcu_pong_frame, crc16_modbus, parse_dev_info_response,
-    McuFrame, McuFrameDecoder, ModuleId, DEV_INFO_CHIP_UID, DEV_INFO_IOT_DEVICE_NAME,
-    DEV_INFO_IOT_DEVICE_SECRET, DEV_INFO_IOT_PRODUCT_KEY, DEV_INFO_IOT_PRODUCT_SECRET,
-    MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING, MSG_TYPE_MCU_RESET_NOTICE,
-    SUB_CMD_MCU_PING,
+    build_dev_info_get_frame, build_mcu_pong_frame, build_mcu_poweroff_ack, crc16_modbus,
+    parse_dev_info_response, McuFrame, McuFrameDecoder, ModuleId, DEV_INFO_CHIP_UID,
+    DEV_INFO_IOT_DEVICE_NAME, DEV_INFO_IOT_DEVICE_SECRET, DEV_INFO_IOT_PRODUCT_KEY,
+    DEV_INFO_IOT_PRODUCT_SECRET, MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_MCU_PING,
+    MSG_TYPE_MCU_POWEROFF_INFORM, MSG_TYPE_MCU_RESET_NOTICE, SUB_CMD_MCU_PING,
 };
 pub use msgbus::{MsgbusConfig, MsgbusFraming, MsgbusSocketBackend};
 pub use native::{NativeHardwareBackend, NativeHardwareConfig};

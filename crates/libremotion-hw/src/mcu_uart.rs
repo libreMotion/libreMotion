@@ -17,6 +17,8 @@ pub const MAX_PAYLOAD_LEN: usize = 5120;
 pub const MSG_TYPE_MCU_RESET_NOTICE: u8 = 0x03;
 pub const MSG_TYPE_DEV_INFO_GET: u8 = 0x26;
 pub const MSG_TYPE_MCU_PING: u8 = 0x2B;
+/// STM32H5 power-off notification (`embed_service` `0x417378`, `1-MNGMcuH5.bin` `0x08027490`).
+pub const MSG_TYPE_MCU_POWEROFF_INFORM: u8 = 0x4C;
 pub const MSG_TYPE_MSGBUS_HEARTBEAT: u8 = 0xCE;
 pub const SUB_CMD_MCU_PING: u8 = 0x01;
 pub const SUB_CMD_HEARTBEAT_REQ: u8 = 0x00;
@@ -210,6 +212,20 @@ pub fn build_msgbus_heartbeat_ack(req: &McuFrame) -> McuFrame {
         dst: req.src,
         msg_type: MSG_TYPE_MSGBUS_HEARTBEAT,
         sub_cmd: SUB_CMD_HEARTBEAT_ACK,
+        seq: req.seq,
+        payload: Vec::new(),
+    }
+}
+
+/// Build an async ack frame for `MSG_TYPE_MCU_POWEROFF_INFORM` (`0x4C`),
+/// matching `embed_service` `msgbus_async_ack` (`0x4174bc`) so STM32H5 logs
+/// `[INFO] Inform poweroff OK` before cutting DC power.
+pub fn build_mcu_poweroff_ack(req: &McuFrame) -> McuFrame {
+    McuFrame {
+        src: req.dst,
+        dst: req.src,
+        msg_type: MSG_TYPE_MCU_POWEROFF_INFORM,
+        sub_cmd: req.sub_cmd,
         seq: req.seq,
         payload: Vec::new(),
     }
@@ -430,5 +446,21 @@ mod tests {
         assert_eq!(hb_ack.sub_cmd, SUB_CMD_HEARTBEAT_ACK);
         assert_eq!(hb_ack.seq, 77);
         assert!(hb_ack.payload.is_empty());
+
+        let poff_req = McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::EmbedService as u8,
+            msg_type: MSG_TYPE_MCU_POWEROFF_INFORM,
+            sub_cmd: 0x00,
+            seq: 99,
+            payload: vec![],
+        };
+        let poff_ack = build_mcu_poweroff_ack(&poff_req);
+        assert_eq!(poff_ack.src, ModuleId::EmbedService as u8);
+        assert_eq!(poff_ack.dst, ModuleId::McMcu as u8);
+        assert_eq!(poff_ack.msg_type, MSG_TYPE_MCU_POWEROFF_INFORM);
+        assert_eq!(poff_ack.sub_cmd, 0x00);
+        assert_eq!(poff_ack.seq, 99);
+        assert!(poff_ack.payload.is_empty());
     }
 }

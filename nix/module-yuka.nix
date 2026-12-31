@@ -388,37 +388,49 @@ let
       exit 1
     }
 
-    # Phase 1: wait for Wi-Fi gateway reachability, SSH banner, HTTP /api/status 200, and ESPHome TCP listener.
-    start_sec="$(uptime_sec)"
-    net_timeout=${toString cfg.failsafe.networkTimeoutSec}
-    while true; do
-      if ${lib.getExe cfg.package} slot is-confirmed --device /dev/mmcblk0p4 >/dev/null 2>&1; then
-        echo "yuka-boot-healthcheck: slot confirmed during Phase 1"
-        if ${pkgs.util-linuxMinimal}/bin/mountpoint -q /userdata; then
-          ${pkgs.coreutils}/bin/rm -f -- "$pending_marker"
+      # Phase 1: wait for Wi-Fi gateway reachability, SSH banner, HTTP /api/status 200, and ESPHome TCP listener.
+      start_sec="$(uptime_sec)"
+      net_timeout=${toString cfg.failsafe.networkTimeoutSec}
+      wifi_kicked=0
+      while true; do
+        if ${lib.getExe cfg.package} slot is-confirmed --device /dev/mmcblk0p4 >/dev/null 2>&1; then
+          echo "yuka-boot-healthcheck: slot confirmed during Phase 1"
+          if ${pkgs.util-linuxMinimal}/bin/mountpoint -q /userdata; then
+            ${pkgs.coreutils}/bin/rm -f -- "$pending_marker"
+          fi
+          ${pkgs.coreutils}/bin/touch /run/libremotion-phase1-ok
+          exit 0
         fi
-        ${pkgs.coreutils}/bin/touch /run/libremotion-phase1-ok
-        exit 0
-      fi
 
-      last_probe="$(${lib.getExe cfg.package} health-probe \
-        --iface ${cfg.failsafe.interface} \
-        --ssh-port 22 \
-        --http-port ${httpPort} \
-        --tcp-port ${esphomePort} \
-        --timeout-ms 1500 2>&1)"
-      if [ $? -eq 0 ]; then
-        echo "yuka-boot-healthcheck: Phase 1 passed ($last_probe)"
-        ${pkgs.coreutils}/bin/touch /run/libremotion-phase1-ok
-        break
-      fi
+        last_probe="$(${lib.getExe cfg.package} health-probe \
+          --iface ${cfg.failsafe.interface} \
+          --ssh-port 22 \
+          --http-port ${httpPort} \
+          --tcp-port ${esphomePort} \
+          --timeout-ms 1500 2>&1)"
+        if [ $? -eq 0 ]; then
+          echo "yuka-boot-healthcheck: Phase 1 passed ($last_probe)"
+          ${pkgs.coreutils}/bin/touch /run/libremotion-phase1-ok
+          break
+        fi
 
-      elapsed=$(( $(uptime_sec) - start_sec ))
-      if [ "$elapsed" -ge "$net_timeout" ]; then
-        dump_failure_and_reboot "Phase 1 timeout (''${net_timeout}s): Wi-Fi gateway/SSH/daemon health-probe did not pass"
-      fi
-      ${pkgs.coreutils}/bin/sleep 2
-    done
+        elapsed=$(( $(uptime_sec) - start_sec ))
+        if [ "$elapsed" -ge 45 ] && [ "$wifi_kicked" -eq 0 ]; then
+          wifi_kicked=1
+          echo "yuka-boot-healthcheck: Phase 1 at ''${elapsed}s, kicking Wi-Fi (${cfg.failsafe.interface})" >&2
+          ${config.systemd.package}/bin/systemctl restart wpa-supplicant-wlan0.service || true
+          ${config.systemd.package}/bin/networkctl reconfigure ${cfg.failsafe.interface} || true
+        fi
+        if [ "$elapsed" -ge "$net_timeout" ]; then
+          cur_state="$(${lib.getExe cfg.package} slot is-confirmed --device /dev/mmcblk0p4 2>&1 || true)"
+          tries_left="$(printf '%s\n' "$cur_state" | ${pkgs.gnused}/bin/sed -n 's/.*tries_remaining=\([0-9][0-9]*\).*/\1/p' | ${pkgs.coreutils}/bin/head -n 1)"
+          if [ -z "$tries_left" ] || [ "$tries_left" -le 1 ]; then
+            ${lib.getExe cfg.package} slot rollback --device /dev/mmcblk0p4 || true
+          fi
+          dump_failure_and_reboot "Phase 1 timeout (''${net_timeout}s): Wi-Fi gateway/SSH/daemon health-probe did not pass ($cur_state)"
+        fi
+        ${pkgs.coreutils}/bin/sleep 2
+      done
 
     # Phase 2: confirmation gate.
     ${
@@ -460,7 +472,7 @@ let
       else
         ''
           steady_required=${toString cfg.failsafe.autoConfirmSteadySec}
-          phase2_limit=$(( steady_required + 30 ))
+          phase2_limit=$(( steady_required + 60 ))
           phase2_start="$(uptime_sec)"
           steady_start=""
 
@@ -511,6 +523,180 @@ let
     }
   '';
 
+  # Continuous always-on runtime guardian: protects against post-confirmation boot loops
+  # (RescueParty streak), local control-plane hangs, and RTL8733BU USB Wi-Fi drops.
+  runtimeGuardianScript = pkgs.writeShellScript "yuka-runtime-guardian" ''
+    set -u
+
+    uptime_sec() {
+      ${pkgs.coreutils}/bin/cut -d. -f1 /proc/uptime
+    }
+
+    boot_medium="$(${pkgs.coreutils}/bin/tr ' ' '\n' < /proc/cmdline | ${pkgs.gnused}/bin/sed -n 's/^hobotboot\.medium=//p' | ${pkgs.coreutils}/bin/head -n 1)"
+    if [ "$boot_medium" = "nor" ] || [ "$boot_medium" = "SD" ]; then
+      echo "yuka-runtime-guardian: skipping for medium=$boot_medium"
+      exit 0
+    fi
+
+    boot_id="$(${pkgs.coreutils}/bin/cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+    log_dir="/userdata/libremotion-logs"
+    streak_file="$log_dir/boot-streak.count"
+    stage2_streak_file="$log_dir/stage2-deadman-streak"
+    counted_marker="/run/libremotion-boot-streak-counted"
+    max_streak=${toString cfg.failsafe.maxBootFailStreak}
+    local_rollback_sec=${toString cfg.failsafe.runtimeLocalFailRollbackSec}
+
+    rollback_and_reboot() {
+      local tag="$1"
+      local reason="$2"
+      echo "yuka-runtime-guardian: ROLLBACK TRIGGERED ($tag): $reason" >&2
+      if ${pkgs.util-linuxMinimal}/bin/mountpoint -q /userdata; then
+        ${pkgs.coreutils}/bin/mkdir -p -m 0700 "$log_dir"
+        local fail_log="$log_dir/fail-''${tag}-''${boot_id}.log"
+        {
+          echo "=== LibreMotion runtime guardian rollback ==="
+          echo "tag=$tag"
+          echo "reason=$reason"
+          echo "boot_id=$boot_id"
+          echo "uptime=$(${pkgs.coreutils}/bin/cat /proc/uptime 2>/dev/null || true)"
+          echo "cmdline=$(${pkgs.coreutils}/bin/cat /proc/cmdline 2>/dev/null || true)"
+          echo "--- slot status ---"
+          ${lib.getExe cfg.package} slot status --device /dev/mmcblk0p4 2>&1 || true
+          echo "--- ip addr ---"
+          ${pkgs.iproute2}/bin/ip addr 2>&1 || true
+          echo "--- dmesg (tail 120) ---"
+          ${pkgs.util-linuxMinimal}/bin/dmesg 2>&1 | ${pkgs.coreutils}/bin/tail -n 120 || true
+          echo "--- journalctl -b (tail 200) ---"
+          ${config.systemd.package}/bin/journalctl -b --no-pager 2>&1 | ${pkgs.coreutils}/bin/tail -n 200 || true
+        } > "$fail_log"
+        ${pkgs.coreutils}/bin/chmod 600 "$fail_log"
+        ${pkgs.coreutils}/bin/ln -sfn "libremotion-logs/fail-''${tag}-''${boot_id}.log" /userdata/libremotion-last-failure.log
+        echo 0 > "$streak_file"
+        ${pkgs.coreutils}/bin/rm -f -- "$stage2_streak_file"
+      fi
+      ${lib.getExe cfg.package} slot rollback --device /dev/mmcblk0p4 || true
+      ${pkgs.coreutils}/bin/sync
+      ${config.systemd.package}/bin/systemctl --force --force reboot
+      ${pkgs.coreutils}/bin/sleep 5
+      echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+      echo b > /proc/sysrq-trigger 2>/dev/null || true
+      exit 1
+    }
+
+    # Wait briefly for /userdata mount before checking/updating the boot streak counter.
+    waited=0
+    while [ "$waited" -lt 10 ]; do
+      if ${pkgs.util-linuxMinimal}/bin/mountpoint -q /userdata; then
+        break
+      fi
+      ${pkgs.coreutils}/bin/sleep 1
+      waited=$((waited + 1))
+    done
+
+    if ${pkgs.util-linuxMinimal}/bin/mountpoint -q /userdata && [ ! -e "$counted_marker" ]; then
+      ${pkgs.coreutils}/bin/mkdir -p -m 0700 "$log_dir"
+      streak="$(${pkgs.coreutils}/bin/cat "$streak_file" 2>/dev/null || echo 0)"
+      case "$streak" in
+        ""|*[!0-9]*) streak=0 ;;
+      esac
+      streak=$((streak + 1))
+      echo "$streak" > "$streak_file"
+      ${pkgs.coreutils}/bin/chmod 600 "$streak_file"
+      ${pkgs.coreutils}/bin/touch "$counted_marker"
+      ${pkgs.coreutils}/bin/sync
+      echo "yuka-runtime-guardian: boot_streak=$streak (max=$max_streak)"
+      if [ "$streak" -gt "$max_streak" ]; then
+        rollback_and_reboot "bootloop" "exceeded maxBootFailStreak=$max_streak (boot_streak=$streak)"
+      fi
+    fi
+
+    local_ok_streak_sec=0
+    local_fail_sec=0
+    net_fail_sec=0
+    boot_streak_cleared=0
+    last_usb_reset_sec=""
+
+    while true; do
+      if ${lib.getExe cfg.package} health-probe \
+        --local-only \
+        --ssh-port 22 \
+        --http-port ${httpPort} \
+        --tcp-port ${esphomePort} \
+        --timeout-ms 1500 >/dev/null 2>&1; then
+        ${pkgs.coreutils}/bin/touch /run/libremotion-local-ok
+        local_fail_sec=0
+        local_ok_streak_sec=$((local_ok_streak_sec + 10))
+        if [ "$boot_streak_cleared" -eq 0 ] && [ "$local_ok_streak_sec" -ge 120 ]; then
+          if ${pkgs.util-linuxMinimal}/bin/mountpoint -q /userdata; then
+            ${pkgs.coreutils}/bin/mkdir -p -m 0700 "$log_dir"
+            echo 0 > "$streak_file"
+            ${pkgs.coreutils}/bin/rm -f -- "$stage2_streak_file"
+            ${pkgs.coreutils}/bin/sync
+          fi
+          boot_streak_cleared=1
+          echo "yuka-runtime-guardian: 120s local stability reached; boot streak cleared"
+        fi
+      else
+        local_ok_streak_sec=0
+        local_fail_sec=$((local_fail_sec + 10))
+        echo "yuka-runtime-guardian: local probe failed (''${local_fail_sec}s/''${local_rollback_sec}s)" >&2
+        if [ "$local_fail_sec" -eq 50 ]; then
+          echo "yuka-runtime-guardian: restarting sshd.service and libremotiond.service" >&2
+          ${config.systemd.package}/bin/systemctl restart sshd.service libremotiond.service || true
+        fi
+        if [ "$local_fail_sec" -ge "$local_rollback_sec" ]; then
+          rollback_and_reboot "runtime" "local control-plane unhealthy for ''${local_fail_sec}s"
+        fi
+      fi
+
+      if ${lib.getExe cfg.package} health-probe \
+        --iface ${cfg.failsafe.interface} \
+        --ssh-port 22 \
+        --http-port ${httpPort} \
+        --tcp-port ${esphomePort} \
+        --timeout-ms 1500 >/dev/null 2>&1; then
+        net_fail_sec=0
+      elif [ "$local_fail_sec" -eq 0 ]; then
+        net_fail_sec=$((net_fail_sec + 10))
+        if [ "$net_fail_sec" -eq 30 ]; then
+          echo "yuka-runtime-guardian: Tier-1 Wi-Fi heal (${cfg.failsafe.interface} unreachable for 30s)" >&2
+          ${config.systemd.package}/bin/systemctl restart wpa-supplicant-wlan0.service || true
+          ${config.systemd.package}/bin/networkctl reconfigure ${cfg.failsafe.interface} || true
+        elif [ "$net_fail_sec" -ge 90 ]; then
+          now_s="$(uptime_sec)"
+          if [ -z "$last_usb_reset_sec" ] || [ $(( now_s - last_usb_reset_sec )) -ge 180 ]; then
+            last_usb_reset_sec="$now_s"
+            echo "yuka-runtime-guardian: Tier-2 USB Wi-Fi gpio499 hardware reset (unreachable for ''${net_fail_sec}s)" >&2
+            ${config.systemd.package}/bin/systemctl stop wpa-supplicant-wlan0.service || true
+            ${pkgs.kmod}/bin/modprobe -r 8733bu 2>/dev/null || true
+            if [ -w /sys/class/gpio/gpio499/value ]; then
+              echo 0 > /sys/class/gpio/gpio499/value
+              ${pkgs.coreutils}/bin/sleep 1
+              echo 1 > /sys/class/gpio/gpio499/value
+              ${pkgs.coreutils}/bin/sleep 2
+            fi
+            ${
+              if moduleTree == null then
+                ''${pkgs.kmod}/bin/modprobe -q 8733bu || true''
+              else
+                ''${pkgs.kmod}/bin/modprobe -d "${moduleTree}" -q 8733bu || true''
+            }
+            wait_i=0
+            while [ "$wait_i" -lt 5 ] && [ ! -e /sys/class/net/${cfg.failsafe.interface} ]; do
+              ${pkgs.coreutils}/bin/sleep 1
+              wait_i=$((wait_i + 1))
+            done
+            ${pkgs.iproute2}/bin/ip link set ${cfg.failsafe.interface} up || true
+            ${config.systemd.package}/bin/systemctl start wpa-supplicant-wlan0.service || true
+            ${config.systemd.package}/bin/networkctl reconfigure ${cfg.failsafe.interface} || true
+          fi
+        fi
+      fi
+
+      ${pkgs.coreutils}/bin/sleep 10
+    done
+  '';
+
   moduleTree =
     if cfg.kernel == null then
       null
@@ -533,8 +719,26 @@ let
     mountpoint -q /tmp || mount -n -t tmpfs -o nosuid,nodev,mode=1777,size=64M tmpfs /tmp
     mountpoint -q /var || mount -n -t tmpfs -o nosuid,nodev,mode=0755,size=64M tmpfs /var
 
-    # Keep system_a write-protected so Stage-2 remount,rw never dirties ext4.
-    blockdev --setro ${cfg.rootDevice} 2>/dev/null || true
+    # Keep bootloaders, factory, rootfs, and the inactive fallback slot write-protected at the
+    # kernel block layer so nothing in userspace can ever corrupt the golden fallback slot.
+    slot_suffix=""
+    for tok in $(cat /proc/cmdline 2>/dev/null || true); do
+      case "$tok" in
+        hobotboot.slot_suffix=*) slot_suffix="''${tok#*=}" ;;
+      esac
+    done
+    ro_parts="/dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0p3 /dev/mmcblk0p5 /dev/mmcblk0p6 /dev/mmcblk0p7 /dev/mmcblk0p8 /dev/mmcblk0p9 /dev/mmcblk0p18 ${cfg.rootDevice}"
+    case "$slot_suffix" in
+      _a)
+        ro_parts="$ro_parts /dev/mmcblk0p10 /dev/mmcblk0p11 /dev/mmcblk0p13 /dev/mmcblk0p14 /dev/mmcblk0p15 /dev/mmcblk0p16 /dev/mmcblk0p17 /dev/mmcblk0p21"
+        ;;
+      _b)
+        ro_parts="$ro_parts /dev/mmcblk0p10 /dev/mmcblk0p11 /dev/mmcblk0p12 /dev/mmcblk0p14 /dev/mmcblk0p15 /dev/mmcblk0p16 /dev/mmcblk0p17 /dev/mmcblk0p20"
+        ;;
+    esac
+    for p in $ro_parts; do
+      [ -b "$p" ] && blockdev --setro "$p" 2>/dev/null || true
+    done
 
     # Prefer /userdata/firmware early so firmware_class falls back cleanly to /lib/firmware.
     if [ -w /sys/module/firmware_class/parameters/path ]; then
@@ -542,12 +746,13 @@ let
     fi
 
     # Pre-systemd 135s monotonic uptime dead-man backstop: if Stage 2 or systemd
-    # ever fails before yuka-boot-healthcheck marks /run/libremotion-phase1-ok,
-    # archive diagnostics to /userdata and warm-reboot via sysrq back to Slot _b.
+    # ever fails before yuka-boot-healthcheck marks /run/libremotion-phase1-ok or
+    # yuka-runtime-guardian marks /run/libremotion-local-ok, archive diagnostics to
+    # /userdata, roll back misc BCB when unconfirmed or repeated, and warm-reboot.
     (
       start_s="$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
       while true; do
-        if [ -e /run/libremotion-phase1-ok ]; then
+        if [ -e /run/libremotion-phase1-ok ] || [ -e /run/libremotion-local-ok ]; then
           exit 0
         fi
         now_s="$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
@@ -556,10 +761,19 @@ let
           if ! mountpoint -q /userdata && [ -b /dev/mmcblk0p24 ]; then
             mount -t ext4 -o rw,noatime /dev/mmcblk0p24 /userdata 2>/dev/null || true
           fi
+          streak=0
           if mountpoint -q /userdata; then
             mkdir -p -m 0700 /userdata/libremotion-logs
+            streak_file="/userdata/libremotion-logs/stage2-deadman-streak"
+            streak="$(cat "$streak_file" 2>/dev/null || echo 0)"
+            case "$streak" in
+              ""|*[!0-9]*) streak=0 ;;
+            esac
+            streak=$((streak + 1))
+            echo "$streak" > "$streak_file"
+            chmod 600 "$streak_file"
             {
-              echo "=== LibreMotion Stage-2 dead-man backstop triggered at uptime=''${now_s}s ==="
+              echo "=== LibreMotion Stage-2 dead-man backstop triggered at uptime=''${now_s}s streak=''${streak} ==="
               echo "cmdline=$(cat /proc/cmdline 2>/dev/null || true)"
               echo "--- /proc/mounts ---"
               cat /proc/mounts 2>&1 || true
@@ -570,8 +784,14 @@ let
             } > /userdata/libremotion-logs/deadman-stage2.log
             chmod 600 /userdata/libremotion-logs/deadman-stage2.log
             ln -sfn libremotion-logs/deadman-stage2.log /userdata/libremotion-last-failure.log
-            sync
           fi
+          if ! ${lib.getExe cfg.package} slot is-confirmed --device /dev/mmcblk0p4 >/dev/null 2>&1 || [ "$streak" -ge 2 ]; then
+            ${lib.getExe cfg.package} slot rollback --device /dev/mmcblk0p4 || true
+            if mountpoint -q /userdata; then
+              echo 0 > /userdata/libremotion-logs/stage2-deadman-streak
+            fi
+          fi
+          sync
           echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
           echo b > /proc/sysrq-trigger 2>/dev/null || true
           exit 1
@@ -711,13 +931,13 @@ in
 
       networkTimeoutSec = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 90;
+        default = 120;
         description = "Monotonic uptime seconds allowed for Wi-Fi gateway reachability, SSH banner, and daemon readiness.";
       };
 
       requireManualConfirm = lib.mkOption {
         type = lib.types.bool;
-        default = true;
+        default = false;
         description = "On an unconfirmed A/B trial boot (successful_boot=false), require manual 'libremotiond slot mark-good' over SSH within confirmTimeoutSec or roll back to the fallback slot and reboot.";
       };
 
@@ -729,8 +949,20 @@ in
 
       autoConfirmSteadySec = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 30;
+        default = 90;
         description = "Consecutive seconds of passing health-probe runs required before auto-confirming when requireManualConfirm is false.";
+      };
+
+      maxBootFailStreak = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 3;
+        description = "Consecutive boots without reaching 120s healthy local control-plane before automatic BCB rollback to the fallback slot.";
+      };
+
+      runtimeLocalFailRollbackSec = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 180;
+        description = "Seconds of continuous local control-plane failure despite service restart before automatic BCB rollback to the fallback slot.";
       };
     };
 
@@ -1300,6 +1532,28 @@ in
       serviceConfig = {
         Type = "simple";
         ExecStart = bootHealthcheckScript;
+      };
+    };
+
+    systemd.services.yuka-runtime-guardian = lib.mkIf cfg.failsafe.enable {
+      description = "Always-on RescueParty boot-streak rollback, local control-plane watchdog, and RTL8733BU Wi-Fi self-healer";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "local-fs.target"
+        "userdata.mount"
+        "yuka-flight-recorder.service"
+        "yuka-bsp-init.service"
+      ];
+      wants = [
+        "userdata.mount"
+        "yuka-flight-recorder.service"
+        "yuka-bsp-init.service"
+      ];
+      serviceConfig = {
+        Type = "simple";
+        Restart = "always";
+        RestartSec = "5s";
+        ExecStart = runtimeGuardianScript;
       };
     };
 

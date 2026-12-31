@@ -12,6 +12,7 @@ pub struct HealthProbeConfig {
     pub http_port: Option<u16>,
     pub tcp_ports: Vec<u16>,
     pub timeout: Duration,
+    pub local_only: bool,
 }
 
 impl Default for HealthProbeConfig {
@@ -22,6 +23,7 @@ impl Default for HealthProbeConfig {
             http_port: Some(8080),
             tcp_ports: vec![6053],
             timeout: Duration::from_millis(1500),
+            local_only: false,
         }
     }
 }
@@ -197,8 +199,44 @@ fn prove_gateway_reachability(gateway_ip: Ipv4Addr, iface: &str) -> Result<Strin
     ))
 }
 
+fn verify_local_services(cfg: &HealthProbeConfig) -> Result<Vec<u16>, String> {
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut verified_ports = Vec::new();
+
+    if let Some(ssh_port) = cfg.ssh_port {
+        let addr = SocketAddr::new(loopback, ssh_port);
+        verify_ssh_banner(addr, cfg.timeout)?;
+        verified_ports.push(ssh_port);
+    }
+
+    if let Some(http_port) = cfg.http_port {
+        let addr = SocketAddr::new(loopback, http_port);
+        verify_http_status_ok(addr, "/api/status", cfg.timeout)?;
+        verified_ports.push(http_port);
+    }
+
+    for &port in &cfg.tcp_ports {
+        let addr = SocketAddr::new(loopback, port);
+        verify_tcp_listen(addr, cfg.timeout)?;
+        verified_ports.push(port);
+    }
+
+    Ok(verified_ports)
+}
+
 /// Run end-to-end Linux network, gateway reachability, and local daemon readiness checks.
 pub fn run_linux_health_probe(cfg: &HealthProbeConfig) -> Result<HealthProbeReport, String> {
+    if cfg.local_only {
+        let verified_ports = verify_local_services(cfg)?;
+        return Ok(HealthProbeReport {
+            interface: "lo".to_string(),
+            local_ip: Ipv4Addr::LOCALHOST,
+            gateway_ip: Ipv4Addr::LOCALHOST,
+            gateway_proof: "local-only".to_string(),
+            verified_ports,
+        });
+    }
+
     let net_dir = Path::new("/sys/class/net").join(&cfg.interface);
     if !net_dir.exists() {
         return Err(format!("interface {} does not exist", cfg.interface));
@@ -239,27 +277,7 @@ pub fn run_linux_health_probe(cfg: &HealthProbeConfig) -> Result<HealthProbeRepo
     }
 
     let gateway_proof = prove_gateway_reachability(gateway_ip, &cfg.interface)?;
-
-    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let mut verified_ports = Vec::new();
-
-    if let Some(ssh_port) = cfg.ssh_port {
-        let addr = SocketAddr::new(loopback, ssh_port);
-        verify_ssh_banner(addr, cfg.timeout)?;
-        verified_ports.push(ssh_port);
-    }
-
-    if let Some(http_port) = cfg.http_port {
-        let addr = SocketAddr::new(loopback, http_port);
-        verify_http_status_ok(addr, "/api/status", cfg.timeout)?;
-        verified_ports.push(http_port);
-    }
-
-    for &port in &cfg.tcp_ports {
-        let addr = SocketAddr::new(loopback, port);
-        verify_tcp_listen(addr, cfg.timeout)?;
-        verified_ports.push(port);
-    }
+    let verified_ports = verify_local_services(cfg)?;
 
     Ok(HealthProbeReport {
         interface: cfg.interface.clone(),
@@ -363,5 +381,50 @@ IP address       HW type     Flags       HW address            Mask     Device
         });
         assert!(verify_http_status_ok(http_500_addr, "/api/status", Duration::from_secs(2)).is_err());
         http_500_thread.join().unwrap();
+    }
+
+    #[test]
+    fn local_only_health_probe_verifies_loopback_services() {
+        let ssh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ssh_port = ssh_listener.local_addr().unwrap().port();
+        let ssh_thread = thread::spawn(move || {
+            let (mut s, _) = ssh_listener.accept().unwrap();
+            s.write_all(b"SSH-2.0-OpenSSH_9.9\r\n").unwrap();
+        });
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_thread = thread::spawn(move || {
+            let (mut s, _) = http_listener.accept().unwrap();
+            let mut req_buf = [0u8; 256];
+            let _ = s.read(&mut req_buf).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+        });
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let tcp_thread = thread::spawn(move || {
+            let (_s, _) = tcp_listener.accept().unwrap();
+        });
+
+        let cfg = HealthProbeConfig {
+            interface: "nonexistent0".to_string(),
+            ssh_port: Some(ssh_port),
+            http_port: Some(http_port),
+            tcp_ports: vec![tcp_port],
+            timeout: Duration::from_secs(2),
+            local_only: true,
+        };
+        let rep = run_linux_health_probe(&cfg).unwrap();
+        assert_eq!(rep.interface, "lo");
+        assert_eq!(rep.local_ip, Ipv4Addr::LOCALHOST);
+        assert_eq!(rep.gateway_ip, Ipv4Addr::LOCALHOST);
+        assert_eq!(rep.gateway_proof, "local-only");
+        assert_eq!(rep.verified_ports, vec![ssh_port, http_port, tcp_port]);
+
+        ssh_thread.join().unwrap();
+        http_thread.join().unwrap();
+        tcp_thread.join().unwrap();
     }
 }
