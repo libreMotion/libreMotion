@@ -63,9 +63,10 @@ pub use mcu_uart::{
     MSG_TYPE_MCU_RESET_NOTICE, SUB_CMD_MCU_PING,
 };
 pub use models::{
-    all_mower_models, default_mower_model, find_mower_model, MowerModelProfile, NavSensorStack,
-    SocFamily, SupportTier, LUBA2_AWD_LIDAR, LUBA3_AWD, LUBA4_AWD, LUBA_MINI2_AWD_LIDAR,
-    YUKA_LIDAR, YUKA_MINI2_800_LIDAR, YUKA_MINI_VISION,
+    all_mower_models, all_rtk_models, default_mower_model, find_mower_model, find_rtk_model,
+    MowerModelProfile, NavSensorStack, RtkStationProfile, SocFamily, SupportTier, LUBA2_AWD_LIDAR,
+    LUBA2_AWD_X3, LUBA3_AWD, LUBA4_AWD, LUBA_MINI2_AWD_LIDAR, RTK0001_LUBA1, RTK310_MN320,
+    RTK3_RBS03, YUKA_LIDAR, YUKA_MINI2_800_LIDAR, YUKA_MINI_VISION,
 };
 pub use msgbus::{MsgbusConfig, MsgbusFraming, MsgbusSocketBackend};
 pub use native::{NativeHardwareBackend, NativeHardwareConfig};

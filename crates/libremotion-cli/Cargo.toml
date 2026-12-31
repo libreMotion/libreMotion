@@ -1,0 +1,25 @@
+[package]
+name = "libremotion-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "libremotion_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "libremotionctl"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+flate2 = "1.2"
+crc32fast = "1.5"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+libremotion-hw.workspace = true
+libremotion-mammotion.workspace = true
+libremotion-map.workspace = true
+libremotion-nav.workspace = true

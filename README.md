@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="#supported-hardware--looking-for-contributors">Hardware Matrix</a> •
+  <a href="#libremotionctl-cli-human--ai-agent">libremotionctl CLI</a> •
   <a href="#i-have-a-mammotion-thats-not-listed-as-supported-what-can-i-do">Add Your Mower with AI</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#home-assistant">Home Assistant</a> •
@@ -52,7 +53,7 @@ Just as *de-googling* reclaims phones from cloud lock-in, **de-chinesing** and *
 
 ## Supported Hardware & Looking for Contributors
 
-libreMotion uses a modular multi-mower registry ([`crates/libremotion-hw/src/models.rs`](crates/libremotion-hw/src/models.rs)) paired with per-board Nix definitions ([`nix/models/`](nix/models/)). Chassis dimensions, wheelbases, blade widths, cutting-height ranges, and docking parameters are already modeled from upstream navigation configs across **7 Mammotion model families** spanning both **Horizon X5** and **Rockchip RK3576** platforms.
+libreMotion uses a modular multi-mower registry ([`crates/libremotion-hw/src/models.rs`](crates/libremotion-hw/src/models.rs)) paired with per-board Nix definitions ([`nix/models/`](nix/models/)). Chassis dimensions, wheelbases, blade widths, cutting-height ranges, docking parameters, and Aliyun/MaIoT `productKey`s are modeled across **8 Mammotion mower profiles** (spanning **Horizon X3**, **Horizon X5**, and **Rockchip RK3576**) plus **3 RTK base station profiles**. See [`docs/models-hardware-matrix.md`](docs/models-hardware-matrix.md) for verified partition tables, DTBs, UARTs, and `io_map.json` deltas.
 
 ### Verified (Tier 1)
 
@@ -62,18 +63,61 @@ libreMotion uses a modular multi-mower registry ([`crates/libremotion-hw/src/mod
 
 ### Looking for Contributors & Testers (Tier 2: Kinematics Ready)
 
-We actively want owners of these Mammotion mowers to help verify board IDs, device trees, MCU protocols, and live bring-up:
+We actively want owners of these Mammotion mowers and RTK stations to help verify board IDs, device trees, MCU protocols, and live bring-up:
 
 | Model | Internal Codes | SoC | Nav Sensors | What We Need |
 | :--- | :--- | :--- | :--- | :--- |
-| **LUBA 3 AWD (1500 / 3000 / 5000 Tri-Fusion)** | `HM435`, `HM620` (`HM43AX5AMidWare`) | Horizon X5 | 3D LiDAR + Stereo Vision + RTK | `boardid`, DTS dump, AWD motor scaling, LiDAR/cam extrinsics |
-| **LUBA mini / mini 2 AWD (800 / 1000 / 1500 LiDAR)** | `HM432`, `HM434`, `LMNX5A` (`LMNX5AMidWare`) | Horizon X5 | 3D LiDAR + Stereo Vision | `boardid`, DTS dump, AWD verification, MCU firmware versions |
+| **LUBA 3 AWD (1500 / 3000 / 5000 Tri-Fusion)** | `HM442`, `VA`, `LB2PLX5` (`LB2PLX5MidWare`) | Horizon X5 (`LB2PLX5Bsp`) | Mid-360 360 LiDAR + Stereo Vision + RTK | `boardid`, Mid-360 `ptp4l` bring-up, `eth0` link, GPIO `402`/`424` check |
 | **LUBA 2 AWD / AWD X (1500 / 3000 / 5000 / 10000)** | `LB2PLX5`, `LUBA2` (`LB2PLX5MidWare`) | Horizon X5 | 3D LiDAR + Stereo Vision | `boardid`, DTS dump, wide dual-disk cutting deck checks |
+| **LUBA 2 AWD X / Pro (Horizon X3)** | `HM441`, `VP`, `LB2PX3` (`LB2PX3Midware`) | **Horizon Sunrise X3** (`4.14.87`) | Stereo Vision + RTK (`SC132GS`/`GC2093`) | X3 kernel/boot port, 15-part layout, `ttyS1`/`ttyS2` MCU check |
+| **LUBA mini / mini 2 AWD (800 / 1000 / 1500 LiDAR)** | `HM432`, `HM434`, `LMNX5A` (`LMNX5AMidWare`) | Horizon X5 | 3D LiDAR + Stereo Vision | `boardid`, DTS dump, AWD verification, MCU firmware versions |
 | **LUBA 4 AWD (3000F / 6000F / 12000F)** | `HM610`, `LB4RK3576` (`LB4RK3576MidWare`) | **Rockchip RK3576** | 3D LiDAR + Stereo Vision | New SoC bring-up (kernel, FIT/boot layout, partitions, Wi-Fi/BT) |
 | **YUKA (600 / 1000 / 1500 / 2000 LiDAR)** | `MN232`, `MN101`, `MN100` (`MN101X5MidWare`) | Horizon X5 | 3D LiDAR + Stereo Vision | `boardid`, DTS dump, sweeper-kit compatibility check |
 | **YUKA mini / mini 2 Vision (500 / 700 / 800)** | `MN231`, `MN26001` (`YMNX5RMidware`) | Horizon X5 | Stereo Vision + NetRTK | Vision-only / RTK localization path without 3D LiDAR |
+| **RTK Reference Stations** | `RTK0001`, `RTK310`/`MN320`, `RBS03` | STM32G0 / ESP32-S3 | `UM980` / `UM960E` + LoRa | Recovery validation (`libremotionctl rtk`) and EU/US LoRa captures |
 
 *Have an older RTK-only LUBA 1, a `CM900RK3576` unit, or another variant? It likely shares the same MCU framing and OTA container format. Open an issue or follow the AI-assisted guide below.*
+
+---
+
+## `libremotionctl` CLI (Human & AI-Agent)
+
+[`crates/libremotion-cli`](crates/libremotion-cli) builds **`libremotionctl`**, a single zero-bloat Rust binary replacing proprietary factory/dealer PC tools (`MammotionKit`, `MamoSuite`) with deterministic human tables and `--json` envelopes (exit codes `0`, `2`, `3`, `4`, `5`):
+
+```sh
+# Machine-readable schema and AI-agent workflow guide
+libremotionctl capabilities --json
+libremotionctl agent-guide
+
+# Models, RTK stations, and numeric error-code lookup
+libremotionctl models list
+libremotionctl models show uY54W5rM8YH
+libremotionctl models --rtk list
+libremotionctl errors lookup 2800
+
+# Offline .ota / .zip firmware inspection, unpacking, and rollback-aware diffing
+libremotionctl ota inspect firmware/ota/2.3.35.18
+libremotionctl ota unpack release.zip --out ./unpacked
+libremotionctl ota diff old-release new-release
+
+# Read-only factory diagnostics (model-scoped, replayable offline via --replay)
+libremotionctl diag list --model HM442
+libremotionctl diag bms --replay bms.jsonl --json
+libremotionctl bench <test-key> --model HM432 --port /dev/ttyUSB0 --allow-actuators --confirm-blades-removed
+
+# RTK base-station recovery, RTCM3 CRC-24Q scan, and RTK3 LoRa decoding
+libremotionctl rtk probe --port /dev/ttyUSB0
+libremotionctl rtk flash luba_v087_base.bin --dry-run
+libremotionctl rtk rtcm-scan stream.bin
+libremotionctl rtk lora-decode capture.bin --out-rtcm rtcm.bin
+
+# PII-scrubbed hardware recon report for PRs + gated live mower REST API client
+libremotionctl recon --ota release.zip --model HM442 --format md --out recon.md
+libremotionctl --host <mower-ip>:8080 api status --json
+libremotionctl --host <mower-ip>:8080 api snapshot --out snapshot.png
+```
+
+Actuator tests (`bench`), live RTK flashes (`rtk flash` without `--dry-run`), and `api settings --blades-armed true` fail safely with exit code `3` (`SAFETY_GATE_BLOCKED`) unless explicitly confirmed.
 
 ---
 
@@ -82,19 +126,22 @@ We actively want owners of these Mammotion mowers to help verify board IDs, devi
 You do not need to be a kernel hacker to help add your mower. If you have local access to your mower on your home network and use an AI coding agent (Codex, Gemini, Cursor, etc.), clone this repository and paste this prompt:
 
 ```text
-I own a Mammotion <MODEL NAME> at <MOWER_IP> on my home network.
+I own a Mammotion <MODEL NAME> (optional IP: <MOWER_IP>).
 I want to add support for it to libreMotion and prepare a clean pull request.
 
-Please read AGENTS.md, CONTRIBUTING.md, docs/reverse-engineering.md, and docs/boot-flow.md first.
+Please read AGENTS.md, CONTRIBUTING.md, docs/models-hardware-matrix.md,
+docs/reverse-engineering.md, and docs/boot-flow.md first.
+Run `cargo run -p libremotion-cli -- capabilities --json` and `agent-guide`.
 Follow the exact workflow step by step:
-1. Run read-only discovery on the mower (SoC, board ID, /proc/cmdline, partition table,
-   kernel version, USB/I2C peripherals, DTS, and factory sensor extrinsics). Do NOT modify
-   any partition, bootloader, or stock firmware, and do NOT print or save credentials.
-2. Check if the model matches an existing entry in crates/libremotion-hw/src/models.rs
-   (or run `cargo run -p libremotiond -- models`).
-3. Use scripts/unpack-release.py and scripts/diff-firmware.py locally (kept gitignored)
-   to verify dimensions, middleware ID, MCU protocol revisions, and DTB differences against
-   the closest supported model.
+1. Run read-only discovery with `libremotionctl` (`probe`, `diag bms/motors/sensors`,
+   `ota inspect` on any local `.ota`/`.zip`, and `recon --format md --json` to auto-scrub
+   serials, MACs, SSIDs, IPs, modem IDs, and secrets). Do NOT modify any partition,
+   bootloader, or stock firmware, and do NOT enable actuators.
+2. Check if the model matches an existing entry via `libremotionctl models list --json`
+   (slugs, internal codes, middleware/BSP IDs, and product keys).
+3. Unpack and diff firmware locally (kept gitignored) using `libremotionctl ota unpack` /
+   `ota diff` and `scripts/diff-firmware.py` to verify dimensions, middleware ID, MCU
+   protocol revisions, `io_map.json`, and DTB differences against the closest model.
 4. Add or update the model profile in crates/libremotion-hw/src/models.rs and create
    nix/models/<slug>.nix (plus register it in nix/models/default.nix).
 5. Verify offline first with `cargo test --workspace` and a simulator run
@@ -102,7 +149,7 @@ Follow the exact workflow step by step:
 6. Walk me through the guarded A/B trial boot and 7-stage bring-up with blades disarmed
    only after I explicitly confirm.
 7. Run the secret/private-data audit from CONTRIBUTING.md, show me the full diff, and help
-   me open a clean PR with the hardware verification checklist filled out.
+   me open a clean PR with the scrubbed `recon` report and verification checklist filled out.
 ```
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the complete human + agent engineering guide, including OTA descrambling, `diff-firmware.py` usage, safety gates, and the PR checklist.
@@ -145,6 +192,7 @@ flowchart LR
 | [`crates/libremotion-esphome`](crates/libremotion-esphome) | Brokerless ESPHome Native API (`:6053`), mDNS discovery, optional MQTT bridge |
 | [`crates/libremotion-mammotion`](crates/libremotion-mammotion) | Optional firewall (`--mammotion-compat`) for local BLE/cloud compat while blocking forced OTAs (`403`) |
 | [`crates/libremotiond`](crates/libremotiond) | Main daemon: HTTP API & Web Studio (`:8080`), CLI subcommands (`models`, `slot`, `wifi`, `healthcheck`), AI triage hook |
+| [`crates/libremotion-cli`](crates/libremotion-cli) | `libremotionctl`: cross-platform human & AI-agent CLI for `ota`, `diag`, `bench`, `rtk`, `errors`, `recon`, and `api` |
 
 ---
 
@@ -215,7 +263,20 @@ cargo run -p libremotiond -- \
 
 Open `http://<your-host-ip>:8080` to inspect the Studio UI, map API (`/api/camera.png`), model registry (`/api/models`), and telemetry (`/api/status`, `/api/localization`).
 
-### 3. Build the NixOS firmware bundle (on `x86_64-linux`)
+### 3. Flash a prebuilt GitHub Release image (no NixOS required)
+
+Download the latest `libremotion-yuka-mini2-800-lidar-<version>.tar.zst` (or `.tar.gz`) archive from GitHub Releases, verify checksums, and flash safely with your SSH public key:
+
+```sh
+tar -xf libremotion-yuka-mini2-800-lidar-<version>.tar.gz
+cd libremotion-yuka-mini2-800-lidar-<version>
+sha256sum -c SHA256SUMS
+./scripts/flash-mower.sh . <mower-ip> --ssh-key ~/.ssh/id_ed25519.pub
+```
+
+Wi-Fi is inherited automatically from `/userdata/wpa_supplicant.conf` or stock `/usr/config/wifi_list.json`. See [`docs/github-releases.md`](docs/github-releases.md) for details and standalone `libremotionctl` downloads.
+
+### 4. Build the NixOS firmware bundle from source (on `x86_64-linux`)
 
 ```sh
 nix build .#packages.x86_64-linux.firmwareBundle
@@ -223,13 +284,13 @@ nix build .#packages.x86_64-linux.firmwareBundle
 
 This produces `boot.fit`, `system.img` (checked `< 512 MiB` with `e2fsck -nf`), kernel config diff, merged modules, and `SHA256SUMS`.
 
-### 4. Flash a supported mower (guarded A/B trial boot)
+### 5. Flash a self-built bundle (guarded A/B trial boot)
 
 ```sh
 ./scripts/flash-mower.sh ./result <mower-ip>
 ```
 
-The script validates SHA-256 checksums locally, detects the active slot (`a` or `b`), verifies it is confirmed healthy, writes `boot`/`system` directly to the unmounted inactive peer slot with `blockdev --setrw`/`--setro` bracketing and full readback SHA-256 verification, arms `--tries 3`, reboots once, and waits for the 90s auto-confirm soak.
+The script validates SHA-256 checksums locally, checks SSH key presence (blocking lockout on generic images unless `--ssh-key` or `/userdata/.ssh/authorized_keys` is present), detects the active slot (`a` or `b`), verifies it is confirmed healthy, writes `boot`/`system` directly to the unmounted inactive peer slot with `blockdev --setrw`/`--setro` bracketing and full readback SHA-256 verification, arms `--tries 3`, reboots once, and waits for the 90s auto-confirm soak.
 
 ---
 
@@ -237,6 +298,8 @@ The script validates SHA-256 checksums locally, detects the active slot (`a` or 
 
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): complete human + AI-agent guide for porting new Mammotion models
 - [`AGENTS.md`](AGENTS.md): concise agent entry point and safety boundaries
+- [`docs/models-hardware-matrix.md`](docs/models-hardware-matrix.md): verified hardware matrix across Horizon X3, Horizon X5, RK3576, and RTK stations
+- [`docs/github-releases.md`](docs/github-releases.md): downloading and flashing prebuilt images without NixOS + CI/Release guide
 - [`docs/nixos-image.md`](docs/nixos-image.md): pure-source NixOS image architecture & sizing
 - [`docs/boot-flow.md`](docs/boot-flow.md): Horizon X5 boot chain & 6-layer A/B failover
 - [`docs/home-assistant.md`](docs/home-assistant.md): ESPHome API, custom integration, and Lovelace card

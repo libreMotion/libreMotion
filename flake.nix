@@ -90,6 +90,18 @@
         src = rustSrc;
       };
 
+      libremotionctlAarch64 = pkgsAarch64.callPackage ./nix/libremotionctl.nix {
+        src = rustSrc;
+      };
+
+      libremotionctlX86 = pkgsX86.callPackage ./nix/libremotionctl.nix {
+        src = rustSrc;
+      };
+
+      libremotionctlDarwin = pkgsDarwin.callPackage ./nix/libremotionctl.nix {
+        src = rustSrc;
+      };
+
       x5KernelAarch64 = pkgsAarch64.callPackage ./nix/kernel-x5.nix {
         src = x5-kernel;
         camsysSrc = x5-drv-camsys;
@@ -318,7 +330,7 @@
             cp -a "${rtkBtusbCross}/lib" "$out/rtk-btusb-lib"
             cp "${kernelModules}/lib/modules/6.1.83-x5-libremotion/modules.dep" "$out/modules.dep"
             cp "${kernelModules}/lib/modules/6.1.83-x5-libremotion/modules.alias" "$out/modules.alias"
-            sha256sum "$out/boot.fit" "$out/system.img" > "$out/SHA256SUMS"
+            (cd "$out" && sha256sum boot.fit system.img > SHA256SUMS)
           '';
         in
         {
@@ -381,6 +393,7 @@
         bootFit = bootFitAarch64;
         systemImage = systemImageAarch64;
         libremotiond = libremotiondAarch64;
+        libremotionctl = libremotionctlAarch64;
       };
 
       packages.x86_64-linux = {
@@ -392,12 +405,14 @@
         bootFit = bootFitCross;
         libremotiond = libremotiondX86;
         libremotiondCross = libremotiondCross;
+        libremotionctl = libremotionctlX86;
         systemImage = systemImageCross;
         firmwareBundle = firmwareBundleX86;
       };
 
       packages.aarch64-darwin = {
         libremotiond = libremotiondDarwin;
+        libremotionctl = libremotionctlDarwin;
       };
 
       checks.x86_64-linux = {
@@ -407,6 +422,7 @@
 
       checks.aarch64-darwin = {
         libremotiond = libremotiondDarwin;
+        libremotionctl = libremotionctlDarwin;
       };
 
       formatter = {

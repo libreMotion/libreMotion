@@ -23,6 +23,26 @@ Before touching any mower or submitting code, enforce these invariants:
 
 ## 2. Step 1: Read-Only Hardware Discovery on Your LAN
 
+Start with the cross-platform `libremotionctl` CLI to inspect profiles, probe transports, and generate a PII-scrubbed recon report:
+
+```sh
+# Inspect CLI contract and AI-agent workflow
+libremotionctl capabilities --json
+libremotionctl agent-guide
+
+# List known mower and RTK base-station profiles
+libremotionctl models list
+libremotionctl models --rtk list
+
+# Read-only transport probe and diagnostics (serial, UDP bridge, or --replay capture.jsonl)
+libremotionctl probe --port /dev/ttyUSB0 --baud 1152000 --json
+libremotionctl diag list --model HM432 --json
+libremotionctl diag bms --replay capture.jsonl --json
+
+# Build a scrubbed PR-ready recon report (redacts serial suffixes, MACs, IPs, UIDs, secrets)
+libremotionctl recon --model <model-code> --probe probe.json --format md
+```
+
 If you already have root/read-only shell access to your mower on your home LAN (`<mower-ip>`), collect **non-sensitive** hardware metadata only. Do not print `/usr/liferec/shadow`, Wi-Fi configs, tokens, certificates, or cloud credentials.
 
 ```sh
@@ -42,13 +62,16 @@ Also inspect (locally, without pasting secrets):
 
 - Exact chassis & sensor calibration files under `/usr/factory/` (e.g., `lidar_parameters.yaml`, camera intrinsics/extrinsics, IMU bias)
 - Exact board ID (`boardid-0xXXXX`) from `/proc/cmdline` or U-Boot FIT metadata
-- SoC family: **Horizon X5** (`hobot`, kernel `6.1.83`) or **Rockchip RK3576** (`LB4RK3576` / `CM900RK3576`)
+- SoC family: **Horizon X3** (`HM441`/`LB2PX3`, Linux `4.14.87`), **Horizon X5** (`hobot`, `MN260`/`HM432`/`HM442`, Linux `6.1.83`, including `Mid-360` gPTP Ethernet on `HM442`), or **Rockchip RK3576** (`LUBA 4 AWD`, `LB4RK3576`/`CM900RK3576`)
 - Current firmware version & module versions (for release diffing in Step 2)
+
+See [`docs/models-hardware-matrix.md`](docs/models-hardware-matrix.md) for the verified multi-model and RTK base-station hardware matrix.
 
 Check whether your model's internal code or middleware ID is already registered:
 
 ```sh
 cargo run -p libremotiond -- models
+libremotionctl models list
 ```
 
 ---
@@ -61,7 +84,17 @@ libreMotion tracks upstream Mammotion bug fixes cleanly without executing vendor
 
 When running `libremotiond` with `--mammotion-compat`, `security_filter.rs` keeps `ota_upgrade_service` blocked (`403`) while archiving incoming JSON manifests (sanitized filename, `<= 64 KiB`, `0600`) to `/userdata/ota-manifests/<version>.json`.
 
-### Rootless unpack
+### Pure-Rust OTA inspect, unpack, and diff (`libremotionctl`)
+
+For fast cross-platform inspection (including the fixed strict `b + 32 < len` 32-byte descramble boundary check), use `libremotionctl`:
+
+```sh
+libremotionctl ota inspect firmware/ota/<version> --json
+libremotionctl ota unpack firmware/ota/<version> --out /tmp/fw-<version>-unpacked
+libremotionctl ota diff firmware/ota/<old-version> firmware/ota/<new-version> --json
+```
+
+### Rootless Python unpack (full ext4, nanopb, and ELF diffs)
 
 `scripts/ato_decode.py` implements the sparse 32-byte XOR descramble used by `.ota` containers (`ATO?`, `CVQH`, `BUPG`). `scripts/unpack-release.py` unpacks an entire release directory without root privileges:
 
@@ -110,11 +143,13 @@ Add a `pub static <MODEL_CONST>: MowerModelProfile` entry (or refine an existing
 - `display_name`: human-readable name (e.g., `Mammotion LUBA mini / mini 2 AWD (...)`)
 - `internal_codes`: exact vendor prefixes (`HM432`, `MN260`, etc.)
 - `middleware_id`: upstream middleware package name (e.g., `LMNX5AMidWare`)
-- `soc`: `SocFamily::HorizonX5` or `SocFamily::RockchipRk3576`
-- `sensors`: `NavSensorStack::Lidar3dStereoVision` or `NavSensorStack::StereoVisionNetRtk`
+- `soc`: `SocFamily::HorizonX3`, `SocFamily::HorizonX5`, or `SocFamily::RockchipRk3576`
+- `sensors`: `NavSensorStack::Lidar3dStereoVision`, `NavSensorStack::StereoVisionNetRtk`, or `NavSensorStack::TriFusionMid360StereoRtk`
 - `tier`: keep `SupportTier::Tier2KinematicsReady` until live hardware verification passes; only promote to `SupportTier::Tier1Verified` with verified logs/evidence
 - Geometry & docking values sourced directly from upstream `fs-app/pkgs/nav/versions/*.cfg`
 - Add or update unit test assertions in `crates/libremotion-hw/src/models.rs`
+
+RTK base-station profiles (`RTK0001_LUBA1`, `RTK310_MN320`, `RTK3_RBS03`) also live in `crates/libremotion-hw/src/models.rs` via `all_rtk_models()`. Cross-check hardware details against [`docs/models-hardware-matrix.md`](docs/models-hardware-matrix.md) before modifying a profile.
 
 `NativeHardwareBackend` automatically reads `model.to_obstacle_shield_config()` and `model.to_navigator_config()`, and `libremotiond` exposes the active profile via `GET /api/models`, `GET /api/status`, and `GET /api/localization`.
 
@@ -139,12 +174,12 @@ For **Horizon X5** models (once `boardid`, FIT node, DTS, and partitions are con
 }
 ```
 
-*For **Rockchip RK3576** models (`luba4-awd`, `CM900RK3576`), start by documenting the partition map, boot chain, and DTS in a dedicated PR before wiring a new kernel derivation alongside `nix/kernel-x5.nix`.*
+*For **Horizon X3** (`luba2-awd-x3`, Linux `4.14.87`) and **Rockchip RK3576** (`luba4-awd`, `CM900RK3576`) models, start by documenting the partition map, boot chain, and DTS in a dedicated PR before wiring a new kernel derivation alongside `nix/kernel-x5.nix`.*
 
 ### C. Naming conventions
 
 - **Prose, UI, docs, and metadata:** `libreMotion` (lowercase `l`, uppercase `M`).
-- **Rust crates, binary, and Nix options:** lowercase (`libremotion-*`, `libremotiond`, `libremotion.*`).
+- **Rust crates, binaries, and Nix options:** lowercase (`libremotion-*`, `libremotiond`, `libremotionctl`, `libremotion.*`).
 
 ---
 
@@ -154,10 +189,12 @@ Run all offline checks before asking anyone to flash a mower:
 
 ```sh
 # 1. Rust workspace tests (must pass 100%, zero warnings)
-cargo test --workspace
+RUSTFLAGS="-D warnings" cargo test --workspace --locked
 
-# 2. Verify CLI model discovery
+# 2. Verify CLI model discovery and libremotionctl contract
 cargo run -p libremotiond -- models
+cargo run -p libremotion-cli -- capabilities --json > /dev/null
+cargo run -p libremotion-cli -- models list --json > /dev/null
 
 # 3. Smoke-test the simulator with your model slug
 cargo run -p libremotiond -- \
@@ -174,7 +211,8 @@ curl -sf http://127.0.0.1:8080/api/status | head -c 400; echo
 nix fmt
 nix flake check
 
-# 6. Cross-compile firmware bundle (x86_64-linux builder)
+# 6. Build libremotionctl and cross-compile firmware bundle (x86_64-linux builder)
+nix build .#packages.x86_64-linux.libremotionctl
 nix build .#packages.x86_64-linux.firmwareBundle
 ls -lh result/boot.fit result/system.img
 # Verify system.img < 536870912 bytes (512 MiB) and passes e2fsck -nf
@@ -188,11 +226,18 @@ e2fsck -nf result/system.img
 Only proceed when **both** the board/DTS match and offline checks pass, and the owner explicitly confirms physical access to the mower:
 
 ```sh
+# From a local Nix build (when your SSH key is baked into system.img or already in /userdata/.ssh/authorized_keys)
 ./scripts/flash-mower.sh ./result <mower-ip>
+
+# From a prebuilt GitHub Release bundle (no NixOS required on your workstation)
+./scripts/flash-mower.sh . <mower-ip> --ssh-key ~/.ssh/id_ed25519.pub
 ```
+
+See [`docs/github-releases.md`](docs/github-releases.md) for downloading, verifying, and flashing prebuilt release archives without NixOS.
 
 `scripts/flash-mower.sh` enforces:
 - Local `SHA256SUMS` verification and partition-size bounds (`boot_a <= 128 MiB`, `system_a <= 512 MiB`)
+- SSH lockout guard: installs `--ssh-key` idempotently into `/userdata/.ssh/authorized_keys` when supplied, and aborts before writing any partition if neither `/userdata/.ssh/authorized_keys` nor `system.img` contains a valid OpenSSH public key
 - Active fallback verification (`successful_boot=true`, `tries_remaining >= 1` on the currently booted slot)
 - Direct inactive-slot write (`slot_a` -> `slot_b` or `slot_b` -> `slot_a`) with `blockdev --setrw`/`--setro` bracket and full readback SHA-256 verification
 - Trial boot armed with `--tries 3`, single reboot, and 90s auto-confirm soak (automatic rollback to the previous confirmed `libreMotion` slot on failure)
@@ -220,7 +265,7 @@ git status
 git diff --cached --stat
 rg -n -i "(ssh-ed25519|ssh-rsa|BEGIN .* PRIVATE KEY|password\s*[:=]|psk\s*[:=]|api[_-]?key|token\s*[:=]|secret\s*[:=]|172\.16\.|192\.168\.[0-9]+\.[0-9]+)" \
   --glob '!firmware/**' --glob '!campaign-private/**' --glob '!handoff/**' --glob '!security/**' --glob '!target/**' \
-  crates nix scripts docs ha-integration ha-card README.md CONTRIBUTING.md AGENTS.md || true
+  crates crates/libremotion-cli .github nix scripts docs ha-integration ha-card README.md CONTRIBUTING.md AGENTS.md || true
 ```
 
 Review any matches carefully (example documentation placeholders like `<mower-ip>` are fine; real keys, IPs, serials, MACs, SSIDs, or tokens must be removed).

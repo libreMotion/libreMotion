@@ -89,7 +89,7 @@ async fn rest_api_smoke_test() {
         models_val["active_model"].as_str(),
         Some("yuka-mini2-800-lidar")
     );
-    assert_eq!(models_val["models"].as_array().unwrap().len(), 7);
+    assert_eq!(models_val["models"].as_array().unwrap().len(), 8);
 
     // /api/map
     let (st, map_bytes) = http_req(addr, "GET", "/api/map", "").await;

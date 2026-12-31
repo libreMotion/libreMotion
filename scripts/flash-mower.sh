@@ -1,19 +1,76 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-  echo "usage: $0 <bundle-dir> [mower-ip]" >&2
+usage() {
+  cat >&2 <<EOF
+usage: $0 <bundle-dir> [mower-ip] [--ssh-key <pubkey-file>]
+
+options:
+  --ssh-key <file>   Validate and install an OpenSSH public key into
+                     /userdata/.ssh/authorized_keys before flashing.
+  -h, --help         Show this help text.
+EOF
+}
+
+POSITIONAL=()
+SSH_KEY_FILE=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --ssh-key)
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "error: --ssh-key requires a public key file path" >&2
+        usage
+        exit 2
+      fi
+      SSH_KEY_FILE="$2"
+      shift 2
+      ;;
+    --ssh-key=*)
+      SSH_KEY_FILE="${1#--ssh-key=}"
+      if [ -z "$SSH_KEY_FILE" ]; then
+        echo "error: --ssh-key requires a non-empty public key file path" >&2
+        usage
+        exit 2
+      fi
+      shift
+      ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        POSITIONAL+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      echo "error: unknown option: $1" >&2
+      usage
+      exit 2
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ "${#POSITIONAL[@]}" -lt 1 ] || [ "${#POSITIONAL[@]}" -gt 2 ]; then
+  usage
   exit 2
 fi
 
-BUNDLE_DIR="${1%/}"
-MOWER_IP="${2:-172.16.1.122}"
+BUNDLE_DIR="${POSITIONAL[0]%/}"
+MOWER_IP="${POSITIONAL[1]:-172.16.1.122}"
 MOWER_SSH_PORT="${MOWER_SSH_PORT:-22}"
 BOOT_FIT="$BUNDLE_DIR/boot.fit"
 SYSTEM_IMG="$BUNDLE_DIR/system.img"
 SHA_FILE="$BUNDLE_DIR/SHA256SUMS"
 MAX_BOOT_BYTES=134217728   # 128 MiB (boot_a p10 / boot_b p11)
 MAX_SYS_BYTES=536870912    # 512 MiB (system_a p12 / system_b p13)
+OPENSSH_KEY_REGEX='^(sk-)?ssh-(ed25519|rsa|dss)[[:space:]]+AAAA|^ecdsa-sha2-nistp(256|384|521)[[:space:]]+AAAA|^sk-ecdsa-sha2-nistp256@openssh\.com[[:space:]]+AAAA'
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -p "$MOWER_SSH_PORT")
 STAGING="/userdata/libremotion-staging"
@@ -28,6 +85,36 @@ sha256_file() {
 
 file_size() {
   python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$1"
+}
+
+image_has_ssh_pubkey() {
+  local img="$1"
+  if command -v debugfs >/dev/null 2>&1; then
+    if debugfs -R 'cat /etc/ssh/authorized_keys.d/root' "$img" 2>/dev/null \
+       | grep -Eq "$OPENSSH_KEY_REGEX"; then
+      return 0
+    fi
+  fi
+  python3 - "$img" <<'PY'
+import re, sys
+
+pat = re.compile(
+    rb"(?:sk-)?(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521))(?:@openssh\.com)?[ \t]+AAAA[A-Za-z0-9+/=]{40,}"
+)
+chunk_size = 4 * 1024 * 1024
+overlap = 4096
+tail = b""
+with open(sys.argv[1], "rb") as fh:
+    while True:
+        chunk = fh.read(chunk_size)
+        if not chunk:
+            break
+        buf = tail + chunk
+        if pat.search(buf):
+            sys.exit(0)
+        tail = buf[-overlap:]
+sys.exit(1)
+PY
 }
 
 patch_misc_trial_slot() {
@@ -155,6 +242,21 @@ echo "bundle ok: boot.fit=${BOOT_BYTES}B (${BOOT_SHA}), system.img=${SYS_BYTES}B
 TMPDIR_LOCAL="$(mktemp -d)"
 trap 'rm -rf -- "$TMPDIR_LOCAL"' EXIT
 
+# Validate optional --ssh-key locally before touching the mower.
+VALID_SSH_KEYS="$TMPDIR_LOCAL/ssh-keys.pub"
+if [ -n "$SSH_KEY_FILE" ]; then
+  if [ ! -f "$SSH_KEY_FILE" ] || [ ! -s "$SSH_KEY_FILE" ]; then
+    echo "error: --ssh-key file is missing or empty: $SSH_KEY_FILE" >&2
+    exit 2
+  fi
+  grep -E "$OPENSSH_KEY_REGEX" "$SSH_KEY_FILE" > "$VALID_SSH_KEYS" || true
+  if [ ! -s "$VALID_SSH_KEYS" ]; then
+    echo "error: no valid OpenSSH public key line found in $SSH_KEY_FILE" >&2
+    exit 2
+  fi
+  echo "ssh-key ok: $(wc -l < "$VALID_SSH_KEYS" | tr -d ' ') public key(s) validated from $SSH_KEY_FILE"
+fi
+
 # 2. Verify SSH connectivity and safety state (if libreMotion HTTP API is running).
 if ! ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'true' >/dev/null 2>&1; then
   echo "error: mower ${MOWER_IP} unreachable on SSH port ${MOWER_SSH_PORT}" >&2
@@ -172,6 +274,41 @@ if st.get("settings", {}).get("blades_armed"):
     raise SystemExit("refusing flash: blades_armed is true")
 print("mower safety check ok: mowing_active=false blades_armed=false")
 PY
+fi
+
+# 2b. Install optional --ssh-key idempotently and enforce SSH lockout guard before any partition write.
+if [ -s "$VALID_SSH_KEYS" ]; then
+  echo "installing SSH public key(s) into /userdata/.ssh/authorized_keys..."
+  ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" 'set -eu
+    mkdir -p -m 0700 /userdata/.ssh
+    ak=/userdata/.ssh/authorized_keys
+    touch "$ak"
+    chmod 0600 "$ak"
+    if [ -s "$ak" ] && [ -n "$(tail -c 1 "$ak")" ]; then
+      printf "\n" >> "$ak"
+    fi
+    added=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ -n "$line" ] || continue
+      if ! grep -qxF -- "$line" "$ak"; then
+        printf "%s\n" "$line" >> "$ak"
+        added=$((added + 1))
+      fi
+    done
+    chmod 0600 "$ak"
+    sync
+    echo "authorized_keys updated (+${added} new key(s))"
+  ' < "$VALID_SSH_KEYS"
+fi
+
+if ssh "${SSH_OPTS[@]}" "root@${MOWER_IP}" \
+  "grep -Eq '${OPENSSH_KEY_REGEX}' /userdata/.ssh/authorized_keys 2>/dev/null"; then
+  echo "ssh lockout guard ok: valid OpenSSH public key found in /userdata/.ssh/authorized_keys"
+elif image_has_ssh_pubkey "$SYSTEM_IMG"; then
+  echo "ssh lockout guard ok: valid OpenSSH public key found in system.img"
+else
+  echo "refusing flash: no SSH public key found in /userdata/.ssh/authorized_keys or system.img; pass --ssh-key ~/.ssh/id_ed25519.pub to prevent SSH lockout" >&2
+  exit 1
 fi
 
 # 3. Determine active slot and inactive peer target partitions.
