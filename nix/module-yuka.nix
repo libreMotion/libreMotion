@@ -161,7 +161,7 @@ let
       ${pkgs.kmod}/bin/modprobe -r rtk_btusb 2>/dev/null || true
     fi
     load_mod rtk_btusb
-    load_mod 8733bu
+    load_mod 8733bu rtw_power_mgnt=0 rtw_ips_mode=0 rtw_enusbss=0
     load_mod hobot_vio_common
     load_mod hobot_lpwm
     load_mod vs_ops_nat
@@ -407,7 +407,7 @@ let
           --ssh-port 22 \
           --http-port ${httpPort} \
           --tcp-port ${esphomePort} \
-          --timeout-ms 1500 2>&1)"
+          --timeout-ms 2500 2>&1)"
         if [ $? -eq 0 ]; then
           echo "yuka-boot-healthcheck: Phase 1 passed ($last_probe)"
           ${pkgs.coreutils}/bin/touch /run/libremotion-phase1-ok
@@ -472,9 +472,10 @@ let
       else
         ''
           steady_required=${toString cfg.failsafe.autoConfirmSteadySec}
-          phase2_limit=$(( steady_required + 60 ))
+          phase2_limit=$(( steady_required + 120 ))
           phase2_start="$(uptime_sec)"
-          steady_start=""
+          healthy_sec=0
+          fail_streak=0
 
           while true; do
             if ${lib.getExe cfg.package} slot is-confirmed --device /dev/mmcblk0p4 >/dev/null 2>&1; then
@@ -490,13 +491,14 @@ let
               --ssh-port 22 \
               --http-port ${httpPort} \
               --tcp-port ${esphomePort} \
-              --timeout-ms 1500 2>&1)"
+              --timeout-ms 2500 2>&1)"
             if [ $? -eq 0 ]; then
-              now="$(uptime_sec)"
-              if [ -z "$steady_start" ]; then
-                steady_start="$now"
+              fail_streak=0
+              healthy_sec=$(( healthy_sec + 5 ))
+              if [ $(( healthy_sec % 15 )) -eq 0 ]; then
+                echo "yuka-boot-healthcheck: Phase 2 progress ''${healthy_sec}s/''${steady_required}s"
               fi
-              if [ $(( now - steady_start )) -ge "$steady_required" ]; then
+              if [ "$healthy_sec" -ge "$steady_required" ]; then
                 echo "yuka-boot-healthcheck: steady health confirmed for ''${steady_required}s; marking slot good"
                 ${lib.getExe cfg.package} slot mark-good --device /dev/mmcblk0p4
                 if ${pkgs.util-linuxMinimal}/bin/mountpoint -q /userdata; then
@@ -509,7 +511,11 @@ let
                 exit 0
               fi
             else
-              steady_start=""
+              fail_streak=$(( fail_streak + 1 ))
+              echo "yuka-boot-healthcheck: Phase 2 probe failed (streak=$fail_streak): $last_probe" >&2
+              if [ "$fail_streak" -ge 3 ]; then
+                healthy_sec=0
+              fi
             fi
 
             phase2_elapsed=$(( $(uptime_sec) - phase2_start ))
@@ -517,7 +523,7 @@ let
               ${lib.getExe cfg.package} slot rollback --device /dev/mmcblk0p4 || true
               dump_failure_and_reboot "Phase 2 timeout (''${phase2_limit}s): failed to sustain ''${steady_required}s healthy probes; rolled back misc BCB to fallback slot"
             fi
-            ${pkgs.coreutils}/bin/sleep 2
+            ${pkgs.coreutils}/bin/sleep 5
           done
         ''
     }
@@ -677,9 +683,9 @@ let
             fi
             ${
               if moduleTree == null then
-                ''${pkgs.kmod}/bin/modprobe -q 8733bu || true''
+                ''${pkgs.kmod}/bin/modprobe -q 8733bu rtw_power_mgnt=0 rtw_ips_mode=0 rtw_enusbss=0 || true''
               else
-                ''${pkgs.kmod}/bin/modprobe -d "${moduleTree}" -q 8733bu || true''
+                ''${pkgs.kmod}/bin/modprobe -d "${moduleTree}" -q 8733bu rtw_power_mgnt=0 rtw_ips_mode=0 rtw_enusbss=0 || true''
             }
             wait_i=0
             while [ "$wait_i" -lt 5 ] && [ ! -e /sys/class/net/${cfg.failsafe.interface} ]; do
@@ -949,7 +955,7 @@ in
 
       autoConfirmSteadySec = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 90;
+        default = 60;
         description = "Consecutive seconds of passing health-probe runs required before auto-confirming when requireManualConfirm is false.";
       };
 
@@ -1357,6 +1363,8 @@ in
         PermitRootLogin = "prohibit-password";
         PasswordAuthentication = false;
         KbdInteractiveAuthentication = false;
+        MaxStartups = "32:30:100";
+        LoginGraceTime = 20;
         SetEnv = "PATH=/run/current-system/sw/bin:/run/current-system/systemd/bin:/usr/bin:/bin:/sbin";
       };
     };
@@ -1586,5 +1594,6 @@ in
     # until yuka-bsp-init runs after /userdata mounts (avoiding the 60s sysfs firmware timeout).
     boot.kernelModules = lib.mkForce [ ];
     boot.blacklistedKernelModules = [ "rtk_btusb" ];
+    boot.extraModprobeConfig = "options 8733bu rtw_power_mgnt=0 rtw_ips_mode=0 rtw_enusbss=0";
   };
 }

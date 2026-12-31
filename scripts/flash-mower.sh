@@ -283,12 +283,17 @@ while true; do
     echo "slot_a confirmed good!"
     break
   fi
-  if [ $(( $(date +%s) - SOAK_START )) -ge 180 ]; then
-    echo "error: timed out (180s) waiting for slot_a confirmation" >&2
+  if ssh "${SSH_OPTS[@]}" -p 2222 "root@${MOWER_IP}" 'true' >/dev/null 2>&1; then
+    echo "AUTO-ROLLBACK SUCCEEDED -> mower recovered to stock slot_b (port 2222)" >&2
+    ssh "${SSH_OPTS[@]}" -p 2222 "root@${MOWER_IP}" 'cat /userdata/libremotion-last-failure.log 2>/dev/null || true' >&2
+    exit 1
+  fi
+  if [ $(( $(date +%s) - SOAK_START )) -ge 260 ]; then
+    echo "error: timed out (260s) waiting for slot_a confirmation" >&2
     ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" 'libremotiond slot status --device /dev/mmcblk0p4; journalctl -u yuka-boot-healthcheck -n 30 --no-pager' >&2 || true
     exit 1
   fi
-  sleep 5
+  sleep 8
 done
 
 ssh "${SSH_OPTS[@]}" -p 22 "root@${MOWER_IP}" "set -eu

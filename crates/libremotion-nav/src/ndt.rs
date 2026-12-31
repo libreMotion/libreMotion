@@ -352,6 +352,8 @@ pub struct NdtAlignOptions {
     pub convergence_translation_m: f64,
     pub convergence_rotation_rad: f64,
     pub min_correspondence_ratio: f32,
+    /// Optional XY translation bound relative to `initial_guess` (meters).
+    pub max_translation_drift_m: Option<f64>,
 }
 
 impl Default for NdtAlignOptions {
@@ -364,6 +366,7 @@ impl Default for NdtAlignOptions {
             convergence_translation_m: 5e-4,
             convergence_rotation_rad: 3e-4,
             min_correspondence_ratio: 0.20,
+            max_translation_drift_m: None,
         }
     }
 }
@@ -478,6 +481,7 @@ impl MultiResNdtMap {
             };
         }
 
+        let anchor = initial_guess.translation();
         let mut current = initial_guess;
         let mut total_iters = 0usize;
         let mut report_score = 0.0;
@@ -603,7 +607,17 @@ impl MultiResNdtMap {
                     }
 
                     let cand_rot = so3_exp(dw).mul_mat(&rot);
-                    let cand_t = t.add(dt);
+                    let mut cand_t = t.add(dt);
+                    if let Some(max_drift) = opts.max_translation_drift_m {
+                        let dx = cand_t.x - anchor.x;
+                        let dy = cand_t.y - anchor.y;
+                        let xy_norm = dx.hypot(dy);
+                        if xy_norm > max_drift && xy_norm > 1e-9 {
+                            let scale = max_drift / xy_norm;
+                            cand_t.x = anchor.x + dx * scale;
+                            cand_t.y = anchor.y + dy * scale;
+                        }
+                    }
                     let cand_score =
                         evaluate_score_only(grid, &downsampled, &cand_rot, cand_t, d1, d2, use_27);
                     if cand_score > eval.score + 1e-9 {

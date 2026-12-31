@@ -29,9 +29,9 @@ use crate::types::{
 };
 use libremotion_map::{CoveragePlan, GardenMap, PlanOptions, Point2};
 use libremotion_nav::{
-    relocalize_on_dock, AutonomousNavigator, DynamicAvoidZone, EkfPoseEstimator, MultiResNdtMap,
-    NavPhase, NavigatorConfig, ObstacleCluster, ObstacleShield, ObstacleShieldConfig,
-    PassThroughCell, Pose3D, SafetyInputs, ScanContextDb,
+    relocalize_on_dock, relocalize_pinned_on_dock, AutonomousNavigator, DynamicAvoidZone,
+    EkfPoseEstimator, MultiResNdtMap, NavPhase, NavigatorConfig, NdtAlignOptions, ObstacleCluster,
+    ObstacleShield, ObstacleShieldConfig, PassThroughCell, Pose3D, SafetyInputs, ScanContextDb,
 };
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -387,27 +387,45 @@ impl NativeHardwareBackend {
             }
         };
 
-        let dock_cand = relocalize_on_dock(ndt, body_scan, dock_pose);
-        let global_cand = self
-            .sc_db
-            .as_ref()
-            .and_then(|sc| sc.relocalize_global(ndt, body_scan));
-
         let charging_on_dock = self.last_chassis_state.charge_state != 0;
-        let winner = match (dock_cand, global_cand) {
-            (Some(d), _) if charging_on_dock && d.correspondence_ratio >= 0.45 => {
-                ("on_dock_ndt_360", d)
-            }
-            (Some(d), Some(g)) => {
-                if score_rank(&d) >= score_rank(&g) {
-                    ("on_dock_ndt_360", d)
-                } else {
-                    ("live_ak1_scan_context_plus_ndt", g)
+        let winner = if charging_on_dock {
+            if let Some(d) = relocalize_pinned_on_dock(ndt, body_scan, dock_pose) {
+                ("on_dock_pinned_ndt", d)
+            } else {
+                let anchor = Pose3D::from_xyz_rpy(ch.x, ch.y, 0.0, 0.0, 0.0, ch.yaw);
+                let opts = NdtAlignOptions {
+                    max_translation_drift_m: Some(0.20),
+                    max_iterations_per_level: 3,
+                    ..NdtAlignOptions::default()
+                };
+                let mut res = ndt.align_scan_with_options(body_scan, anchor, &opts);
+                let dyaw = (res.pose.yaw - ch.yaw).sin().atan2((res.pose.yaw - ch.yaw).cos());
+                if (res.pose.x - ch.x).hypot(res.pose.y - ch.y) > 0.40
+                    || dyaw.abs() > 25.0_f64.to_radians()
+                {
+                    res.pose = anchor;
                 }
+                ("on_dock_anchor_ndt", res)
             }
-            (Some(d), None) => ("on_dock_ndt_360", d),
-            (None, Some(g)) => ("live_ak1_scan_context_plus_ndt", g),
-            (None, None) => return None,
+        } else {
+            let dock_cand = relocalize_on_dock(ndt, body_scan, dock_pose);
+            let global_cand = self
+                .sc_db
+                .as_ref()
+                .and_then(|sc| sc.relocalize_global(ndt, body_scan));
+
+            match (dock_cand, global_cand) {
+                (Some(d), Some(g)) => {
+                    if score_rank(&d) >= score_rank(&g) {
+                        ("on_dock_ndt_360", d)
+                    } else {
+                        ("live_ak1_scan_context_plus_ndt", g)
+                    }
+                }
+                (Some(d), None) => ("on_dock_ndt_360", d),
+                (None, Some(g)) => ("live_ak1_scan_context_plus_ndt", g),
+                (None, None) => return None,
+            }
         };
 
         self.ekf.reset(winner.1.pose);
@@ -721,16 +739,49 @@ impl NativeHardwareBackend {
             } else if let Some(ndt) = self.ndt_map.as_ref() {
                 if body_scan.len() >= 40 {
                     let guess = self.ekf.pose();
-                    let aligned = ndt.align_scan(&body_scan, guess);
-                    if self.ekf.update_ndt(&aligned) {
-                        self.ndt_reject_streak = 0;
-                    } else {
-                        self.ndt_reject_streak = self.ndt_reject_streak.saturating_add(1);
-                        if self.is_stationary()
-                            && self.ndt_reject_streak >= 15
-                            && body_scan.len() >= 1800
+                    if self.last_chassis_state.charge_state != 0 && self.is_stationary() {
+                        let ch = &self.shadow.garden().charger_pose.charge_pos_0;
+                        let dyaw = (guess.yaw - ch.yaw)
+                            .sin()
+                            .atan2((guess.yaw - ch.yaw).cos());
+                        let dock_yaw = if dyaw.abs() <= 25.0_f64.to_radians() {
+                            guess.yaw
+                        } else {
+                            ch.yaw
+                        };
+                        let dock_seed = Pose3D::from_xyz_rpy(
+                            ch.x,
+                            ch.y,
+                            guess.z,
+                            guess.roll,
+                            guess.pitch,
+                            dock_yaw,
+                        );
+                        let opts = NdtAlignOptions {
+                            max_translation_drift_m: Some(0.35),
+                            ..NdtAlignOptions::default()
+                        };
+                        let aligned = ndt.align_scan_with_options(&body_scan, dock_seed, &opts);
+                        let aligned_dyaw = (aligned.pose.yaw - ch.yaw)
+                            .sin()
+                            .atan2((aligned.pose.yaw - ch.yaw).cos());
+                        if aligned_dyaw.abs() <= 25.0_f64.to_radians()
+                            && self.ekf.update_ndt(&aligned)
                         {
-                            let _ = self.run_best_relocalize(&body_scan);
+                            self.ndt_reject_streak = 0;
+                        }
+                    } else {
+                        let aligned = ndt.align_scan(&body_scan, guess);
+                        if self.ekf.update_ndt(&aligned) {
+                            self.ndt_reject_streak = 0;
+                        } else {
+                            self.ndt_reject_streak = self.ndt_reject_streak.saturating_add(1);
+                            if self.is_stationary()
+                                && self.ndt_reject_streak >= 15
+                                && body_scan.len() >= 1800
+                            {
+                                let _ = self.run_best_relocalize(&body_scan);
+                            }
                         }
                     }
                 }

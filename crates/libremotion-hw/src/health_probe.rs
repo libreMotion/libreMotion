@@ -169,7 +169,7 @@ fn is_valid_lan_ip(ip: Ipv4Addr) -> bool {
 }
 
 fn prove_gateway_reachability(gateway_ip: Ipv4Addr, iface: &str) -> Result<String, String> {
-    let tcp_timeout = Duration::from_millis(500);
+    let tcp_timeout = Duration::from_millis(1000);
     for port in [80u16, 53u16] {
         let addr = SocketAddr::new(IpAddr::V4(gateway_ip), port);
         match TcpStream::connect_timeout(&addr, tcp_timeout) {
@@ -185,7 +185,7 @@ fn prove_gateway_reachability(gateway_ip: Ipv4Addr, iface: &str) -> Result<Strin
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         let _ = sock.send_to(&[0u8], SocketAddr::new(IpAddr::V4(gateway_ip), 33434));
     }
-    thread::sleep(Duration::from_millis(150));
+    thread::sleep(Duration::from_millis(300));
 
     let arp = fs::read_to_string("/proc/net/arp")
         .map_err(|e| format!("read /proc/net/arp: {}", e))?;

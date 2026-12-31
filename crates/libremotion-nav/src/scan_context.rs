@@ -1,5 +1,5 @@
 use crate::math::{normalize_angle, Pose2D, Pose3D};
-use crate::ndt::{MultiResNdtMap, NdtAlignmentResult};
+use crate::ndt::{MultiResNdtMap, NdtAlignOptions, NdtAlignmentResult};
 use libremotion_map::PointCloud;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -441,6 +441,50 @@ pub fn relocalize_on_dock(
     best.map(|(_, res)| res)
 }
 
+/// Tightly constrained `on_dock` relocalization for when the mower is physically seated
+/// on the charging station contacts (`charge_state != 0`), matching `MN260` `relocalization.yaml`
+/// bounds (`translation_prior_sigma = 0.3`, `max_rotation_angle_diff = 30 deg`).
+pub fn relocalize_pinned_on_dock(
+    ndt: &MultiResNdtMap,
+    body_scan: &[[f32; 3]],
+    charger: Pose2D,
+) -> Option<NdtAlignmentResult> {
+    if body_scan.is_empty() {
+        return None;
+    }
+    let opts = NdtAlignOptions {
+        max_translation_drift_m: Some(0.35),
+        ..NdtAlignOptions::default()
+    };
+    let max_yaw = 25.0_f64.to_radians();
+    let mut best: Option<NdtAlignmentResult> = None;
+    for &dyaw_deg in &[-15.0_f64, 0.0, 15.0] {
+        let guess = Pose3D::from_xyz_rpy(
+            charger.x,
+            charger.y,
+            0.0,
+            0.0,
+            0.0,
+            normalize_angle(charger.yaw + dyaw_deg.to_radians()),
+        );
+        let res = ndt.align_scan_with_options(body_scan, guess, &opts);
+        let xy_drift = (res.pose.x - charger.x).hypot(res.pose.y - charger.y);
+        let yaw_diff = normalize_angle(res.pose.yaw - charger.yaw).abs();
+        if !res.converged || res.correspondence_ratio < 0.40 || xy_drift > 0.40 || yaw_diff > max_yaw
+        {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some(prev) => res.score > prev.score,
+        };
+        if replace {
+            best = Some(res);
+        }
+    }
+    best
+}
+
 fn generate_ground_poses(cloud: &PointCloud, spacing_m: f64) -> Vec<(Pose2D, f64)> {
     let mut zs: Vec<f32> = cloud.points.iter().map(|p| p[2]).collect();
     if zs.is_empty() {
@@ -654,6 +698,41 @@ mod tests {
                 true_yaw.to_degrees(),
                 yaw_err_deg,
                 res.pose.yaw.to_degrees()
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_on_dock_stays_within_charger_pose_bounds() {
+        let mut cloud = PointCloud::from_file(&map_pcd_path()).expect("load global_map.pcd");
+        cloud.transform_mn260_w_imu_to_w_body();
+        let ndt = MultiResNdtMap::from_point_cloud(&cloud);
+        let charger = Pose2D::new(0.009, -0.011, 0.0);
+
+        let gt = Pose3D::from_xyz_rpy(0.05, -0.03, 0.0, 0.0, 0.0, 6.0_f64.to_radians());
+        let scan = extract_local_body_scan(&cloud, gt, 18.0);
+        let res = relocalize_pinned_on_dock(&ndt, &scan, charger)
+            .expect("pinned on-dock relocalization failed");
+        let xy_drift = (res.pose.x - charger.x).hypot(res.pose.y - charger.y);
+        let yaw_diff_deg = normalize_angle(res.pose.yaw - charger.yaw).abs().to_degrees();
+        assert!(xy_drift <= 0.40, "xy_drift={:.3}m > 0.40m", xy_drift);
+        assert!(
+            yaw_diff_deg <= 25.0,
+            "yaw_diff={:.2}deg > 25.0deg",
+            yaw_diff_deg
+        );
+        assert!(res.correspondence_ratio >= 0.40);
+
+        // Even with a far-off scan, pinned mode must never return a drifted pose.
+        let far_gt = Pose3D::from_xyz_rpy(-2.2, -7.4, 0.0, 0.0, 0.0, 1.35);
+        let far_scan = extract_local_body_scan(&cloud, far_gt, 18.0);
+        if let Some(far_res) = relocalize_pinned_on_dock(&ndt, &far_scan, charger) {
+            assert!((far_res.pose.x - charger.x).hypot(far_res.pose.y - charger.y) <= 0.40);
+            assert!(
+                normalize_angle(far_res.pose.yaw - charger.yaw)
+                    .abs()
+                    .to_degrees()
+                    <= 25.0
             );
         }
     }
