@@ -290,7 +290,12 @@ pub fn parse_chg_event_line(line: &str) -> Option<String> {
     let idx = line.find("CHG:[sc8815_charge_controller_on_off_switch")?;
     let rest = &line[idx..];
     let after = rest.find("] ")? + 2;
-    let msg = rest[after..].trim();
+    let msg: String = rest[after..]
+        .chars()
+        .take_while(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(120)
+        .collect();
+    let msg = msg.trim();
     if msg.is_empty() {
         None
     } else {
@@ -1102,8 +1107,8 @@ impl NativeHardwareBackend {
         let frames = self.mcu_log_decoder.push(bytes);
         self.mcu_log_frames_rx += frames.len() as u64;
         for frame in frames {
-            // sub_cmd 0x02 carries RTK NMEA; other sub_cmds carry `mcu_system` log text.
-            if frame.sub_cmd == 2 {
+            // Only sub_cmd 0x00 carries `mcu_system` ASCII log text; 0x01 is `mcu_nav` raw binary and 0x02 is RTK NMEA.
+            if frame.sub_cmd != 0 {
                 continue;
             }
             let chunk = String::from_utf8_lossy(&frame.payload);
@@ -3238,8 +3243,34 @@ mod tests {
             be.last_chg_event.as_deref(),
             Some("charge stop reason: battery full charge")
         );
+
+        // Interleaved sub_cmd 0x01 binary `mcu_nav` frame must not corrupt a split sub_cmd 0x00 CHG line.
+        let split_frames = [
+            (
+                0x00u8,
+                b"[01-01 04:01:35:040][44205.002][low_freq_work]CHG:[sc8815_charge_controller_on_off_switch-1201] disable charger ic,st = ".to_vec(),
+            ),
+            (0x01u8, vec![0x04, 0xFF, 0x00, 0x02, 0xAA, 0x55]),
+            (0x00u8, b"3\r\n".to_vec()),
+        ];
+        for (idx, (sub_cmd, payload)) in split_frames.into_iter().enumerate() {
+            let f = crate::mcu_uart::McuFrame {
+                src: ModuleId::McMcu as u8,
+                dst: ModuleId::SocProxyLog as u8,
+                msg_type: MSG_TYPE_MCU_PING,
+                sub_cmd,
+                seq: 10 + idx as u16,
+                payload,
+            };
+            be.process_mcu_log_bytes(&f.encode().unwrap());
+        }
+        assert_eq!(
+            be.last_chg_event.as_deref(),
+            Some("disable charger ic,st = 3")
+        );
+
         let loc = be.localization_summary();
-        assert_eq!(loc["hardware"]["mcu_log_frames_rx"].as_u64(), Some(4));
+        assert_eq!(loc["hardware"]["mcu_log_frames_rx"].as_u64(), Some(7));
         assert_eq!(loc["hardware"]["bms"]["cold_charge_inhibit"].as_bool(), Some(true));
         let st = be.get_state();
         assert!((st.battery_voltage - 20.95).abs() < 1e-2);
@@ -3253,7 +3284,7 @@ mod tests {
             src: ModuleId::McMcu as u8,
             dst: ModuleId::SocProxyLog as u8,
             msg_type: MSG_TYPE_MCU_PING,
-            sub_cmd: 0x01,
+            sub_cmd: 0x00,
             seq: 99,
             payload: binary_payload,
         };
