@@ -618,7 +618,7 @@ impl ObstacleShield {
         }
 
         for zone in avoid_zones {
-            if now_s >= zone.expires_at_s {
+            if now_s >= zone.expires_at_s || !zone.stop_blades {
                 continue;
             }
             let d_world_x = zone.cx - rx;
@@ -844,5 +844,45 @@ mod tests {
         let tall_obs = [[0.72f32, 0.0, 0.85], [0.73, 0.01, 0.85]];
         let d_tall = shield.evaluate_with_world_overrides(&tall_obs, (0.0, 0.0, 0.0), 10.0, &cells, &[]);
         assert!(d_tall.emergency_stop);
+    }
+
+    #[test]
+    fn planner_only_avoid_zone_does_not_paralyze_shield_with_zero_virtual_distance() {
+        let shield = ObstacleShield::new(ObstacleShieldConfig::yuka_mini2());
+        let pose = (2.86, 0.50, -157.0_f64.to_radians());
+        let planner_zone = [DynamicAvoidZone {
+            cx: 2.14,
+            cy: 0.20,
+            radius_m: 0.85,
+            stop_blades: false,
+            expires_at_s: 100.0,
+        }];
+        let d_plan = shield.evaluate_directional_with_world_overrides(
+            &[],
+            pose,
+            10.0,
+            &[],
+            &planner_zone,
+            false,
+            true,
+        );
+        assert!(!d_plan.emergency_stop);
+        assert!(d_plan.nearest_obstacle_m.is_infinite());
+
+        let animal_zone = [DynamicAvoidZone {
+            stop_blades: true,
+            ..planner_zone[0]
+        }];
+        let d_animal = shield.evaluate_directional_with_world_overrides(
+            &[],
+            pose,
+            10.0,
+            &[],
+            &animal_zone,
+            false,
+            true,
+        );
+        assert!(d_animal.emergency_stop);
+        assert_eq!(d_animal.nearest_obstacle_m, 0.0);
     }
 }

@@ -989,6 +989,8 @@ impl AutonomousNavigator {
             }
             self.legs.insert(self.leg_idx, detour_leg);
             self.turning_in_place = false;
+            self.hold_enter_ticks = 0;
+            self.hold_clear_ticks = 0;
             self.phase = NavPhase::TransitingChannel;
             self.pre_hold_phase = NavPhase::TransitingChannel;
             return true;
@@ -1024,6 +1026,8 @@ impl AutonomousNavigator {
         }
         self.legs.insert(self.leg_idx, detour_leg);
         self.turning_in_place = false;
+        self.hold_enter_ticks = 0;
+        self.hold_clear_ticks = 0;
         self.phase = NavPhase::TransitingChannel;
         self.pre_hold_phase = NavPhase::TransitingChannel;
         true
@@ -1434,7 +1438,24 @@ impl AutonomousNavigator {
         } else {
             safety.obstacle_sectors_m[0]
         };
-        if safety.obstacle.emergency_stop {
+        let allow_turn_away_from_front = !self.is_reversing()
+            && safety.obstacle.blocked_sector == Some(crate::obstacle::Sector::Front)
+            && safety.obstacle_sectors_m[0].is_finite()
+            && safety.obstacle_sectors_m[0] >= 0.16
+            && safety.obstacle_sectors_m[1].min(safety.obstacle_sectors_m[2]) >= 0.16
+            && self.legs.get(self.leg_idx).is_some_and(|leg| {
+                let a = leg.points[leg.seg_idx];
+                let b = leg.points[leg.seg_idx + 1];
+                let seg_h = (b[1] - a[1]).atan2(b[0] - a[0]);
+                let des_h = if leg.reverse {
+                    normalize_angle(seg_h + std::f64::consts::PI)
+                } else {
+                    seg_h
+                };
+                let h_err = normalize_angle(des_h - pose.yaw);
+                self.turning_in_place || h_err.abs() > self.config.turn_in_place_deg.to_radians()
+            });
+        if safety.obstacle.emergency_stop && !allow_turn_away_from_front {
             self.hold_clear_ticks = 0;
             let immediate = !active_sector_dist.is_finite() || active_sector_dist < 0.22;
             self.hold_enter_ticks = self.hold_enter_ticks.saturating_add(1);
@@ -1447,6 +1468,12 @@ impl AutonomousNavigator {
                 self.stuck_anchor_xy = None;
                 self.stuck_elapsed_s = 0.0;
                 return self.make_cmd(0.0, 0.0, 0, self.last_cte_m, safety);
+            }
+        } else if allow_turn_away_from_front {
+            self.hold_enter_ticks = 0;
+            self.hold_clear_ticks = 0;
+            if matches!(self.phase, NavPhase::ObstacleHold) {
+                self.phase = self.legs.get(self.leg_idx).map_or(NavPhase::Idle, |l| l.phase);
             }
         } else {
             self.hold_enter_ticks = 0;
@@ -2569,5 +2596,40 @@ mod tests {
             }
         }
         assert!(saw_retry_fwd, "expected pull-forward retry on IR loss");
+    }
+
+    #[test]
+    fn turn_in_place_pivots_away_from_front_obstacle_after_return_to_dock_replan() {
+        let charger = ChargerPose {
+            x: 0.0,
+            y: 0.0,
+            yaw: 0.0,
+            ..ChargerPose::default()
+        };
+        let outer = vec![[0.0, -1.5], [4.2, -1.5], [4.2, 2.0], [0.0, 2.0]];
+        let pose = Pose3D::from_xyz_rpy(2.98, 0.80, 0.0, 0.0, 0.0, -170.0_f64.to_radians());
+        let mut nav = AutonomousNavigator::default();
+        nav.start_return_to_dock_routed(
+            pose,
+            &charger,
+            &[],
+            Some(&outer),
+            &[],
+            &[([2.30, 0.65], 0.62)],
+        );
+        let front_blocked = SafetyInputs {
+            obstacle: SafetyDirective {
+                emergency_stop: true,
+                speed_scale: 0.0,
+                nearest_obstacle_m: 0.28,
+                blocked_sector: Some(crate::obstacle::Sector::Front),
+            },
+            obstacle_sectors_m: [0.28, 0.74, 0.95, 0.66],
+            ..SafetyInputs::default()
+        };
+        let cmd = nav.step(0.05, pose, front_blocked);
+        assert_eq!(cmd.phase, NavPhase::ReturningToDock);
+        assert_eq!(cmd.linear_vel_mps, 0.0);
+        assert!(cmd.angular_vel_radps.abs() > 0.0);
     }
 }

@@ -1534,6 +1534,7 @@ impl HardwareBackend for NativeHardwareBackend {
             match cmd {
                 MowerCommand::StartMowing | MowerCommand::MowZone { .. } => {
                     self.live_trail.clear();
+                    self.avoid_zones.retain(|z| z.stop_blades);
                     self.manual_drive_cmd = None;
                     self.save_checkpoint(None);
                     self.low_battery_elapsed_s = 0.0;
@@ -1569,6 +1570,7 @@ impl HardwareBackend for NativeHardwareBackend {
                 }
                 MowerCommand::Stop => {
                     self.save_checkpoint(None);
+                    self.avoid_zones.retain(|z| z.stop_blades);
                     self.low_battery_elapsed_s = 0.0;
                     self.mow_started_at_unix = None;
                     self.manual_drive_cmd = None;
@@ -1821,15 +1823,25 @@ impl HardwareBackend for NativeHardwareBackend {
                         let (sy, cy) = p.yaw.sin_cos();
                         ([p.x + body_x * cy, p.y + body_x * sy], 0.25)
                     };
-                    // Inflate avoid radius for the rear-axle planner so the front bumper clears cleanly.
-                    let bypass_r = (obs_r + 0.54).clamp(0.78, 1.05);
-                    self.avoid_zones.push(DynamicAvoidZone {
-                        cx: obs_world[0],
-                        cy: obs_world[1],
-                        radius_m: bypass_r,
-                        stop_blades: false,
-                        expires_at_s: now_s + 300.0,
-                    });
+                    // Inflate avoid radius for the rear-axle planner while preserving corridor clearance.
+                    let bypass_r = (obs_r + 0.44).clamp(0.62, 0.85);
+                    if let Some(existing) = self.avoid_zones.iter_mut().find(|z| {
+                        !z.stop_blades
+                            && (z.cx - obs_world[0]).hypot(z.cy - obs_world[1]) <= 0.45
+                    }) {
+                        existing.cx = obs_world[0];
+                        existing.cy = obs_world[1];
+                        existing.radius_m = existing.radius_m.max(bypass_r);
+                        existing.expires_at_s = now_s + 300.0;
+                    } else {
+                        self.avoid_zones.push(DynamicAvoidZone {
+                            cx: obs_world[0],
+                            cy: obs_world[1],
+                            radius_m: bypass_r,
+                            stop_blades: false,
+                            expires_at_s: now_s + 300.0,
+                        });
+                    }
                     if mode == MowerMode::Returning {
                         self.start_routed_return_to_dock();
                     } else {
@@ -1842,8 +1854,8 @@ impl HardwareBackend for NativeHardwareBackend {
                             &holes,
                         );
                     }
-                    if latched_front_m.is_finite() && latched_front_m < 0.24 && rear_m > 0.65 {
-                        self.navigator.request_recovery_backoff(0.18);
+                    if latched_front_m.is_finite() && latched_front_m < 0.28 && rear_m > 0.55 {
+                        self.navigator.request_recovery_backoff(0.20);
                     }
                     self.front_hold_since = None;
                     self.held_min_front_m = f32::INFINITY;
