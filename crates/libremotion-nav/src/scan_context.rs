@@ -296,6 +296,21 @@ impl ScanContextDb {
         ndt: &MultiResNdtMap,
         body_scan: &[[f32; 3]],
     ) -> Option<NdtAlignmentResult> {
+        self.relocalize_global_where(ndt, body_scan, |_| true)
+    }
+
+    /// Globally relocalize like [`Self::relocalize_global`], filtering each converged NDT
+    /// candidate with `accept` inside the top-K loop so a rejected #1 match does not discard
+    /// valid runner-up hypotheses.
+    pub fn relocalize_global_where<F>(
+        &self,
+        ndt: &MultiResNdtMap,
+        body_scan: &[[f32; 3]],
+        mut accept: F,
+    ) -> Option<NdtAlignmentResult>
+    where
+        F: FnMut(&NdtAlignmentResult) -> bool,
+    {
         let candidates = self.query(body_scan, 8);
         if candidates.is_empty() {
             return None;
@@ -312,7 +327,7 @@ impl ScanContextDb {
                 cand.estimated_yaw,
             );
             let res = ndt.align_scan(body_scan, guess);
-            if !res.converged {
+            if !res.converged || !accept(&res) {
                 continue;
             }
             let (elev_score, elev_n) = ndt.score_elevated_structure(body_scan, res.pose, 0.28);
@@ -836,5 +851,45 @@ mod tests {
                 .to_degrees()
                 <= 80.0
         );
+    }
+
+    #[test]
+    fn relocalize_global_where_skips_rejected_pose_and_evaluates_remaining_candidates() {
+        let mut cloud = PointCloud::from_file(&map_pcd_path()).expect("load global_map.pcd");
+        cloud.transform_mn260_w_imu_to_w_body();
+        let ndt = MultiResNdtMap::from_point_cloud(&cloud);
+
+        let mut grid_poses = Vec::new();
+        for ix in -4..=4 {
+            for iy in -5..=4 {
+                grid_poses.push(Pose2D::new(ix as f64 * 3.0, iy as f64 * 3.0, 0.0));
+            }
+        }
+        let db = ScanContextDb::build_from_point_cloud(&cloud, &grid_poses);
+        let gt = Pose3D::from_xyz_rpy(-2.2, -7.4, 0.0, 0.0, 0.0, 1.35);
+        let scan = extract_local_body_scan(&cloud, gt, 18.0);
+
+        let mut seen = 0usize;
+        let mut rejected = 0usize;
+        let alt = db.relocalize_global_where(&ndt, &scan, |res| {
+            seen += 1;
+            let near_gt = (res.pose.x - gt.x).hypot(res.pose.y - gt.y) < 1.0;
+            if near_gt {
+                rejected += 1;
+                false
+            } else {
+                true
+            }
+        });
+        assert!(seen >= 2, "expected multiple candidates evaluated, got {seen}");
+        assert!(rejected >= 1, "expected gt candidate to be rejected");
+        if let Some(res) = alt {
+            assert!(
+                (res.pose.x - gt.x).hypot(res.pose.y - gt.y) >= 1.0,
+                "returned rejected pose ({:.3}, {:.3})",
+                res.pose.x,
+                res.pose.y
+            );
+        }
     }
 }

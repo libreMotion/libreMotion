@@ -267,17 +267,16 @@ impl SimulationBackend {
         self.ekf.gyro_z_bias()
     }
 
-    pub fn sync_external_pose(&mut self, pose: Pose2D, physically_charging: bool) {
+    pub fn sync_external_pose(&mut self, pose: Pose2D, physically_charging: Option<bool>) {
         self.pose = pose;
         self.ekf
             .reset(Pose3D::from_xyz_rpy(pose.x, pose.y, 0.0, 0.0, 0.0, pose.yaw));
-        if !physically_charging && self.mode == MowerMode::Docked && !self.is_near_charger(0.35) {
-            self.mode = MowerMode::Paused;
-        } else if physically_charging
-            && self.mode == MowerMode::Paused
-            && self.manual_drive.is_none()
-        {
-            self.mode = MowerMode::Docked;
+        if let Some(chg) = physically_charging {
+            if !chg && self.mode == MowerMode::Docked {
+                self.mode = MowerMode::Paused;
+            } else if chg && self.mode == MowerMode::Paused && self.manual_drive.is_none() {
+                self.mode = MowerMode::Docked;
+            }
         }
     }
 

@@ -739,12 +739,17 @@ impl AutonomousNavigator {
         if matches!(self.phase, NavPhase::EmergencyLatched) {
             return;
         }
+        let preserve_hold =
+            matches!(self.phase, NavPhase::ObstacleHold) || self.hold_enter_ticks >= 2;
         self.legs.clear();
         self.leg_idx = 0;
         self.turning_in_place = false;
         self.finished = false;
         self.last_cte_m = 0.0;
         self.reset_bumper_state();
+        if preserve_hold {
+            self.hold_enter_ticks = 2;
+        }
         self.reset_dock_ir_state();
         self.charger_xy = Some([charger.x, charger.y]);
         self.charger_yaw = Some(charger.yaw);
@@ -893,6 +898,8 @@ impl AutonomousNavigator {
         {
             return false;
         }
+        let preserve_hold =
+            matches!(self.phase, NavPhase::ObstacleHold) || self.hold_enter_ticks >= 2;
         let radius = (clear_radius_m + 0.32).clamp(0.42, 1.50);
         let cur = [pose.x, pose.y];
         let to_obs_x = obstacle_world[0] - cur[0];
@@ -989,7 +996,7 @@ impl AutonomousNavigator {
             }
             self.legs.insert(self.leg_idx, detour_leg);
             self.turning_in_place = false;
-            self.hold_enter_ticks = 0;
+            self.hold_enter_ticks = if preserve_hold { 2 } else { 0 };
             self.hold_clear_ticks = 0;
             self.phase = NavPhase::TransitingChannel;
             self.pre_hold_phase = NavPhase::TransitingChannel;
@@ -1026,7 +1033,7 @@ impl AutonomousNavigator {
         }
         self.legs.insert(self.leg_idx, detour_leg);
         self.turning_in_place = false;
-        self.hold_enter_ticks = 0;
+        self.hold_enter_ticks = if preserve_hold { 2 } else { 0 };
         self.hold_clear_ticks = 0;
         self.phase = NavPhase::TransitingChannel;
         self.pre_hold_phase = NavPhase::TransitingChannel;
@@ -1665,8 +1672,9 @@ impl AutonomousNavigator {
                 self.stuck_elapsed_s = 0.0;
             }
 
-            // Stanley steering law (cross-track sign flipped for reverse motion).
-            let effective_cte = if leg.reverse { -cte } else { cte };
+            // Stanley steering law: `a -> b` already points backward on reverse legs, so `(nx, ny)`
+            // and `dy/dt = (-v_mag) * sin(yaw)` both invert and cancel (`effective_cte = cte`).
+            let effective_cte = cte;
             let stanley_ct =
                 (self.config.stanley_gain * effective_cte).atan2(v_mag + self.config.stanley_softening);
             let omega_stanley =
@@ -2631,5 +2639,83 @@ mod tests {
         assert_eq!(cmd.phase, NavPhase::ReturningToDock);
         assert_eq!(cmd.linear_vel_mps, 0.0);
         assert!(cmd.angular_vel_radps.abs() > 0.0);
+    }
+
+    #[test]
+    fn reverse_docking_creep_steers_back_to_centerline_from_north_offset() {
+        let charger = ChargerPose {
+            x: 0.009,
+            y: -0.011,
+            yaw: 0.0,
+            ..ChargerPose::default()
+        };
+        let mut nav = AutonomousNavigator::default();
+        nav.start_return_to_dock(
+            Pose3D::from_xyz_rpy(1.25, -0.011, 0.0, 0.0, 0.0, 0.0),
+            &charger,
+            &[],
+        );
+        assert_eq!(nav.phase(), NavPhase::DockingCreep);
+
+        // Perturb +0.121 m North of the dock centerline leg (cte < 0).
+        let mut x = 1.25_f64;
+        let mut y = 0.11_f64;
+        let mut yaw = 0.0_f64;
+        let dt = 0.05_f64;
+        let mut first_w = None;
+        for _ in 0..220 {
+            let pose = Pose3D::from_xyz_rpy(x, y, 0.0, 0.0, 0.0, yaw);
+            let cmd = nav.step(dt, pose, SafetyInputs::default());
+            if first_w.is_none() {
+                first_w = Some(cmd.angular_vel_radps);
+            }
+            x += cmd.linear_vel_mps * yaw.cos() * dt;
+            y += cmd.linear_vel_mps * yaw.sin() * dt;
+            yaw = normalize_angle(yaw + cmd.angular_vel_radps * dt);
+        }
+        assert!(
+            first_w.unwrap_or(0.0) > 0.0,
+            "expected +yaw (tail South) on reverse leg from North offset, got {:?}",
+            first_w
+        );
+        assert!(
+            (y - (-0.011)).abs() < 0.04,
+            "expected convergence toward y=-0.011, got x={:.3} y={:.3} yaw_deg={:.2}",
+            x,
+            y,
+            yaw.to_degrees()
+        );
+    }
+
+    #[test]
+    fn replan_while_obstacle_held_does_not_leak_forward_tick() {
+        let charger = ChargerPose {
+            x: 0.0,
+            y: 0.0,
+            yaw: 0.0,
+            ..ChargerPose::default()
+        };
+        let pose = Pose3D::from_xyz_rpy(2.5, 0.0, 0.0, 0.0, 0.0, std::f64::consts::PI);
+        let mut nav = AutonomousNavigator::default();
+        nav.start_return_to_dock_routed(pose, &charger, &[], None, &[], &[]);
+        let front_blocked = SafetyInputs {
+            obstacle: SafetyDirective {
+                emergency_stop: true,
+                speed_scale: 0.0,
+                nearest_obstacle_m: 0.28,
+                blocked_sector: Some(crate::obstacle::Sector::Front),
+            },
+            obstacle_sectors_m: [0.28, 0.80, 0.80, 0.80],
+            ..SafetyInputs::default()
+        };
+        let _ = nav.step(0.05, pose, front_blocked);
+        let held = nav.step(0.05, pose, front_blocked);
+        assert_eq!(held.phase, NavPhase::ObstacleHold);
+        assert_eq!(held.linear_vel_mps, 0.0);
+
+        nav.start_return_to_dock_routed(pose, &charger, &[], None, &[], &[]);
+        let cmd = nav.step(0.05, pose, front_blocked);
+        assert_eq!(cmd.phase, NavPhase::ObstacleHold);
+        assert_eq!(cmd.linear_vel_mps, 0.0);
     }
 }

@@ -609,21 +609,20 @@ impl NativeHardwareBackend {
         let garden = self.shadow.garden();
         for zone in &garden.zones.elements {
             for hole in garden.zone_holes(zone.id) {
-                if point_in_polygon([x, y], &hole) {
+                if point_in_polygon([x, y], &hole) && dist_to_polygon_edges([x, y], &hole) > 0.25 {
                     return false;
                 }
             }
         }
         let ch = &garden.charger_pose.charge_pos_0;
-        if (x - ch.x).hypot(y - ch.y) <= 1.60 {
+        if (x - ch.x).hypot(y - ch.y) <= 2.20 {
             return true;
         }
         if !garden.zones.elements.is_empty() {
-            garden
-                .zones
-                .elements
-                .iter()
-                .any(|z| point_in_polygon([x, y], &z.polygon()))
+            garden.zones.elements.iter().any(|z| {
+                let poly = z.polygon();
+                point_in_polygon([x, y], &poly) || dist_to_polygon_edges([x, y], &poly) <= 0.45
+            })
         } else {
             true
         }
@@ -678,7 +677,8 @@ impl NativeHardwareBackend {
 
     fn sync_shadow_from_hw(&mut self) {
         if self.devices_ready() {
-            let chg = self.chassis_states_rx > 0 && self.last_chassis_state.charge_state != 0;
+            let chg =
+                (self.chassis_states_rx > 0).then_some(self.last_chassis_state.charge_state != 0);
             self.shadow.sync_external_pose(self.snapshot_pose(), chg);
         }
     }
@@ -732,16 +732,23 @@ impl NativeHardwareBackend {
             if let Some(ir_res) = ir_cand {
                 ("dock_ir_cone_ndt", ir_res)
             } else {
-                let dock_cand = relocalize_on_dock(ndt, body_scan, dock_pose);
-                let global_cand = self
-                    .sc_db
-                    .as_ref()
-                    .and_then(|sc| sc.relocalize_global(ndt, body_scan))
-                    .filter(|g| {
-                        g.converged
-                            && g.correspondence_ratio >= 0.35
+                let global_cand = self.sc_db.as_ref().and_then(|sc| {
+                    sc.relocalize_global_where(ndt, body_scan, |g| {
+                        g.correspondence_ratio >= 0.35
                             && self.is_valid_garden_pose(g.pose.x, g.pose.y)
-                    });
+                    })
+                });
+                let dock_cand = if seeing_dock_ir || global_cand.is_none() {
+                    relocalize_on_dock(ndt, body_scan, dock_pose).filter(|d| {
+                        let (sy, cy) = ch.yaw.sin_cos();
+                        let rx = d.pose.x - ch.x;
+                        let ry = d.pose.y - ch.y;
+                        let lat = (-rx * sy + ry * cy).abs();
+                        lat <= 0.75 && self.is_valid_garden_pose(d.pose.x, d.pose.y)
+                    })
+                } else {
+                    None
+                };
 
                 match (dock_cand, global_cand) {
                     (Some(d), Some(g)) => {
@@ -1854,8 +1861,8 @@ impl HardwareBackend for NativeHardwareBackend {
                             &holes,
                         );
                     }
-                    if latched_front_m.is_finite() && latched_front_m < 0.28 && rear_m > 0.55 {
-                        self.navigator.request_recovery_backoff(0.20);
+                    if latched_front_m.is_finite() && latched_front_m < 0.36 && rear_m > 0.45 {
+                        self.navigator.request_recovery_backoff(0.22);
                     }
                     self.front_hold_since = None;
                     self.held_min_front_m = f32::INFINITY;
@@ -1948,6 +1955,7 @@ impl HardwareBackend for NativeHardwareBackend {
                             self.start_routed_return_to_dock();
                         } else {
                             let _ = self.shadow.send_command(MowerCommand::Stop);
+                            self.sync_shadow_from_hw();
                             self.last_nav_phase = NavPhase::Idle;
                         }
                     }
@@ -2450,6 +2458,33 @@ impl HardwareBackend for NativeHardwareBackend {
     }
 }
 
+fn dist_to_polygon_edges(pt: [f64; 2], poly: &[[f64; 2]]) -> f64 {
+    let n = poly.len();
+    if n == 0 {
+        return f64::INFINITY;
+    }
+    if n == 1 {
+        return (pt[0] - poly[0][0]).hypot(pt[1] - poly[0][1]);
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len_sq = dx * dx + dy * dy;
+        let t = if len_sq > 1e-12 {
+            (((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = a[0] + t * dx;
+        let py = a[1] + t * dy;
+        best = best.min((pt[0] - px).hypot(pt[1] - py));
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2752,6 +2787,54 @@ mod tests {
         assert_eq!(loc["hardware"]["wheel_odom_rx"].as_u64(), Some(5));
         assert!(loc["hardware"].get("ir_sensor_pair").is_some());
         assert!(loc["hardware"].get("ir_raw_2f").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docked_mode_requires_physical_charge_and_garden_pose_allows_edge_margin() {
+        let dir = std::env::temp_dir().join(format!("lm-native-dockgate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
+        garden.charger_pose.charge_pos_0.x = 0.0;
+        garden.charger_pose.charge_pos_0.y = 0.0;
+        garden.charger_pose.charge_pos_0.yaw = 0.0;
+        let zone: libremotion_map::ElementEntry = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "points": [2.0, -2.0, 6.0, -2.0, 6.0, 2.0, 2.0, 2.0]
+        }))
+        .unwrap();
+        garden.zones.elements.push(zone);
+        let cfg = NativeHardwareConfig {
+            mcu_uart: dir.join("missing_mcu"),
+            lidar_primary: dir.join("missing_l1"),
+            lidar_secondary: dir.join("missing_l2"),
+            imu_device: dir.join("missing_imu"),
+            mcu_uid_cache_path: dir.join("mcu-uid"),
+            devname_creds_path: dir.join("devname"),
+            ..NativeHardwareConfig::default()
+        };
+        let mut be = NativeHardwareBackend::new(garden, cfg);
+
+        // Mode stays Docked only when charging; non-charging forces Paused even near charger.
+        assert_eq!(be.shadow.get_state().mode, MowerMode::Docked);
+        be.shadow
+            .sync_external_pose(Pose2D { x: 0.02, y: 0.01, yaw: 0.0 }, Some(false));
+        assert_eq!(be.shadow.get_state().mode, MowerMode::Paused);
+        be.shadow
+            .sync_external_pose(Pose2D { x: 0.02, y: 0.01, yaw: 0.0 }, Some(true));
+        assert_eq!(be.shadow.get_state().mode, MowerMode::Docked);
+        be.shadow
+            .sync_external_pose(Pose2D { x: 0.02, y: 0.01, yaw: 0.0 }, None);
+        assert_eq!(be.shadow.get_state().mode, MowerMode::Docked);
+
+        // Charger apron radius is 2.20 m, zone edge margin is 0.45 m.
+        assert!(be.is_valid_garden_pose(2.10, 0.0));
+        assert!(be.is_valid_garden_pose(6.35, 0.0));
+        assert!(!be.is_valid_garden_pose(6.80, 0.0));
+        assert!(!be.is_valid_garden_pose(0.0, -3.5));
 
         let _ = fs::remove_dir_all(&dir);
     }
