@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="#supported-hardware--looking-for-contributors">Hardware Matrix</a> •
+  <a href="#beyond-mammotion-related-platforms--future-port-targets">Related Mowers &amp; Port Targets</a> •
   <a href="#libremotionctl-cli-human--ai-agent">libremotionctl CLI</a> •
   <a href="#i-have-a-mammotion-thats-not-listed-as-supported-what-can-i-do">Add Your Mower with AI</a> •
   <a href="#architecture">Architecture</a> •
@@ -85,9 +86,43 @@ We actively want owners of these Mammotion mowers and RTK stations to help verif
 | **LUBA 4 AWD (3000F / 6000F / 12000F)** | `HM610`, `LB4RK3576` (`LB4RK3576MidWare`) | **Rockchip RK3576** | 3D LiDAR + Stereo Vision | New SoC bring-up (kernel, FIT/boot layout, partitions, Wi-Fi/BT) |
 | **YUKA (600 / 1000 / 1500 / 2000 LiDAR)** | `MN232`, `MN101`, `MN100` (`MN101X5MidWare`) | Horizon X5 | 3D LiDAR + Stereo Vision | `boardid`, DTS dump, sweeper-kit compatibility check |
 | **YUKA mini / mini 2 Vision (500 / 700 / 800)** | `MN231`, `MN26001` (`YMNX5RMidware`) | Horizon X5 | Stereo Vision + NetRTK | Vision-only / RTK localization path without 3D LiDAR |
+| **TARU AWD (3000F)** | `HM436`, `HM436_TARU_*` | Horizon X5 (unconfirmed) | 3D LiDAR + Stereo Vision | OTA/BSP capture, `boardid`, DTS dump, `models.rs` profile |
+| **Maston Commercial (CM900 Flail / CM901 Rotary)** | `CM900`, `CM901`, `CM900A01`, `CM900RK3576` (`CM900RK3576MW`) | **Rockchip RK3576** | 360 LiDAR + Stereo Vision + NetRTK | Commercial RK3576 BSP capture, DTB, multi-deck MCU checks |
 | **RTK Reference Stations** | `RTK0001`, `RTK310`/`MN320`, `RBS03` | STM32G0 / ESP32-S3 | `UM980` / `UM960E` + LoRa | Recovery validation (`libremotionctl rtk`) and EU/US LoRa captures |
 
-*Have an older RTK-only LUBA 1, a `CM900RK3576` unit, or another variant? It likely shares the same MCU framing and OTA container format. Open an issue or follow the AI-assisted guide below.*
+*Have an older RTK-only LUBA 1, an `HM435` / `HM620` chassis, or another Mammotion variant? It likely shares the same MCU framing and OTA container format. Open an issue or follow the AI-assisted guide below.*
+
+### Beyond Mammotion: Related Platforms & Future Port Targets
+
+While `libremotion-hw` currently targets Mammotion's AgileX-derived `STM32H5` UART framing (`libagl_capi`), the core `libreMotion` stack (`x5-kernel`, pure-source Rust `libremotion-map` / `libremotion-nav` / `libremotion-esphome` local autonomy, Web Studio, `Livox Mid-360` / `RoboSense` / `Hesai` LiDAR pipelines, and `Unicorecomm` RTK tools) is modular. Several wire-free robotic mowers sold in Europe run on the **exact same `D-Robotics / Horizon Sunrise 5 (X5)` SoC** or share the same **Embedded Linux SoC + Real-Time MCU + 3D LiDAR / RTK** architecture.
+
+If you own or research any of the platforms below and want to help explore local-only, de-clouded NixOS / Rust ports, we want to hear from you:
+
+#### 1. Same Compute SoC (`D-Robotics / Horizon Sunrise 5` & `Sunrise 3`)
+
+| Brand & European Models | Compute SoC | Sensors & Drive | Shared Foundation & Research Needed |
+| :--- | :--- | :--- | :--- |
+| **ECOVACS GOAT A-Series & O-Series** (`GOAT A3000 LiDAR`, `GOAT A2500 RTK`, `GOAT A1600 RTK`, `GOAT O1200 RTK`, `GOAT O800 RTK`, `GOAT O500 Panorama`) | **D-Robotics Sunrise 5 (Horizon X5)** (10 TOPS BPU) | Dual/360 3D LiDAR or RTK + Stereo/ToF AI Vision | Same Horizon X5 SoC, Hobot/D-Robotics Linux BSP, and VPF camera pipeline; needs UART/boot-chain recon, AVB/Secure-Boot check, and MCU protocol mapping |
+| **ECOVACS GOAT G1 Series** (`GOAT G1`, `GOAT G1-800`, `GOAT G1-2000`) | **Horizon Sunrise X3M** (5 TOPS BPU) | Panoramic + Fisheye Vision + UWB beacons | Same Horizon X3 SoC family as `LUBA 2 AWD X` (`HM441`); needs partition/boot dump and MCU framing analysis |
+| **Roborock RockMow & RockNeo Series** (`RockMow Z1` AWD, `RockMow S1`, `RockNeo Q1`) | **D-Robotics Sunrise 5 (Horizon X5)** (10 TOPS BPU) | 4-motor AWD (`Z1`), RTK + Multi-Camera VSLAM / 3D LiDAR | Same Horizon X5 SoC (plus 4-wheel AWD kinematics on `RockMow Z1`); needs PCB/UART teardown, bootloader lock check, and chassis MCU protocol capture |
+| **Quectel `SH602HA-AP` (`QSM602HA-GL`) & Fibocom Sunrise-5 ODM Mowers** (e.g. `DCK / Dongcheng TERRAINA` and OEM tool brands) | **D-Robotics Sunrise 5 (X5M)** / **Sunrise 3** | Turnkey RTK + Binocular VIO + 3D LiDAR | Turnkey Linux compute modules adopted by power-tool OEMs entering Europe; needs carrier-board DTB dumps and MCU interface docs |
+| **AgileX Robotics Mobile Bases** (`LIMO` / `LIMO Pro`, `Scout Mini`, `Bunker`) | **RDK X3 / RDK X5** or Jetson + STM32 | 3D LiDAR + Depth Cam + CAN/UART chassis | Direct parent-company lineage of Mammotion's `agilex_*` kernel drivers and `libagl_capi` stack; ideal non-mower testbeds |
+
+#### 2. OEM Twins & Related Embedded-Linux + 3D-LiDAR / RTK Mowers (Europe)
+
+| Brand & European Models | OEM Twin / Sibling Platform | Shared Sensors & Architecture | Research Needed |
+| :--- | :--- | :--- | :--- |
+| **Kärcher `RCX 6`** | **Sunseeker `Orion X7` / `Elite X7`** (`Elite X3`, `X5`, `V3`) | AWD chassis, **Unicorecomm `UM980` / `UM960`** RTK + 3D Stereo VSLAM on Embedded Linux SoC + real-time MCU | Internal PCB photos, Linux SoC & boot medium recon, MCU UART/CAN framing |
+| **Dreame `Roboticmower A1` / `A1 Pro` / `A2`** | **MOVA `600` / `1000` / `LiDAX`** (Dreame sub-brand) | Embedded Linux SoC + **Hesai `JT16`** 360 3D LiDAR (also present in Mammotion `LB2PLX5` sensor configs); AI camera on `A2` | UART/root recon, bootloader verification, `JT16` transport, and motor-MCU protocol |
+| **Anker `eufy E15` / `eufy E18`** | **TerraMow `S800` / `S1200` / `V600` / `V1000`** (Muxin OEM) | Shared hardware base: Embedded Linux SoC + multi-camera Stereo VSLAM + real-time MCU (no RTK mast) | Teardown, SoC/ISP identification, boot chain, and motor-MCU interface |
+| **Hookii `Neomow X` / `Neomow X Pro`** | In-house platform | **Livox `Mid-360`** Ethernet 3D LiDAR (same sensor as `LUBA 3 AWD` `HM442`) + Embedded Linux SLAM + MCU | Linux board/partition recon and chassis MCU serial/CAN protocol |
+| **Segway `Navimow i105E / i108E`, `H-Series`, `X3-Series`** | Willand / Ninebot | Embedded Linux + custom RTK + Vision; newer LiDAR models use **RoboSense** solid-state LiDARs (`E1R` / `E2`) | Hardware recon, Secure-Boot status, and internal bus architecture |
+| **FJDynamics `FJD FR4000`** | **Sveaverken `Blix`** (sister brand) | Shared Embedded Linux + RTK-GNSS + Stereo Vision + industrial motor-MCU platform | Board recon, GNSS/camera wiring, and MCU command framing |
+| **Anthbot `Genie 600 / 1000 / 3000`** | **LDROBOT** (in-house mower brand) | Embedded Linux SoC + quad-camera Stereo Vision + RTK + MCU | PCB/UART teardown and sensor/MCU interface documentation |
+| **Cramer `AiConic` Series** | **Greenworks** (Globe Tools platform) | Embedded Linux NPU board + RTK + camera/radar + IMU + motor MCU | Linux board identification, debug headers, and CAN/UART motor bus |
+
+> [!NOTE]
+> **Exploratory research only (do not flash Mammotion images onto third-party mowers):** Non-Mammotion platforms use different partition layouts, motor-MCU protocols, and potentially locked bootloaders (AVB / Secure Boot). Never run `scripts/flash-mower.sh` against non-Mammotion hardware. To contribute hardware recon for a port, open an issue with **read-only findings** (PCB photos, SoC/eMMC markings, UART boot logs, DTB/partition tables, or bus captures, scrubbed of all serials, MACs, IPs, and credentials per [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 ---
 
