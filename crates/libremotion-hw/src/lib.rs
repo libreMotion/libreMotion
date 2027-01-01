@@ -71,7 +71,10 @@ pub use models::{
     RTK3_RBS03, YUKA_LIDAR, YUKA_MINI2_800_LIDAR, YUKA_MINI_VISION,
 };
 pub use msgbus::{MsgbusConfig, MsgbusFraming, MsgbusSocketBackend};
-pub use native::{NativeHardwareBackend, NativeHardwareConfig};
+pub use native::{
+    local_ymdhms_weekday, NativeHardwareBackend, NativeHardwareConfig, LOW_BATTERY_RETURN_PCT,
+    MIN_DOCK_START_BATTERY_PCT,
+};
 pub use sim::SimulationBackend;
 pub use types::{
     HardwareError, ManualDriveCmd, MowerCommand, MowerMode, MowerSettings, MowerState,

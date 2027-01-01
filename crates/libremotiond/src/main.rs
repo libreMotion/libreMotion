@@ -850,31 +850,6 @@ async fn main() {
     }
 }
 
-/// Convert Unix epoch seconds to `(year, month, day, hour, minute, iso_weekday 1=Mon..=7=Sun)` in UTC.
-fn utc_ymdhms_weekday(epoch_secs: u64) -> (i32, u32, u32, u32, u32, i64) {
-    let days = (epoch_secs / 86_400) as i64;
-    let sod = epoch_secs % 86_400;
-    let hour = (sod / 3_600) as u32;
-    let minute = ((sod % 3_600) / 60) as u32;
-    // 1970-01-01 was Thursday (ISO weekday 4).
-    let iso_weekday = ((days + 3).rem_euclid(7)) + 1;
-
-    // Howard Hinnant civil_from_days algorithm.
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    if m <= 2 {
-        y += 1;
-    }
-    (y as i32, m, d, hour, minute, iso_weekday)
-}
-
 fn parse_hhmm(s: &str) -> Option<u32> {
     let (h, m) = s.trim().split_once(':')?;
     let hh = h.parse::<u32>().ok()?;
@@ -928,7 +903,7 @@ async fn maybe_trigger_scheduled_task(
     if now_sec < 1_700_000_000 {
         return; // Clock not yet synced.
     }
-    let (y, m, d, hour, minute, weekday) = utc_ymdhms_weekday(now_sec);
+    let (y, m, d, hour, minute, weekday) = libremotion_hw::local_ymdhms_weekday(now_sec);
     let minute_key = format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hour, minute);
     if last_fired_minute.as_deref() == Some(minute_key.as_str()) {
         return;
@@ -979,6 +954,11 @@ async fn maybe_trigger_scheduled_task(
                 return None;
             }
             let cov = val.get("requestCoverageParam");
+            if let Some(ps) = cov.and_then(|c| c.get("planSwitch")).and_then(|x| x.as_i64()) {
+                if ps == 0 {
+                    return None;
+                }
+            }
             let kh = cov
                 .and_then(|c| c.get("knifeHeight"))
                 .and_then(|x| x.as_i64());
@@ -987,6 +967,22 @@ async fn maybe_trigger_scheduled_task(
         });
 
     if let Some((key, kh, spd)) = matched {
+        if !st.settings.blades_armed {
+            println!(
+                "offline scheduler skipped {} at {} local time: blades_armed=false",
+                key, now_hhmm
+            );
+            *last_fired_minute = Some(minute_key);
+            return;
+        }
+        if st.error_present || st.battery_pct < 80.0 {
+            println!(
+                "offline scheduler skipped {} at {} local time: battery_pct={:.0}% (< 80%) or error_present={}",
+                key, now_hhmm, st.battery_pct, st.error_present
+            );
+            *last_fired_minute = Some(minute_key);
+            return;
+        }
         if let Some(h) = kh {
             if (20..=70).contains(&h) {
                 let _ = guard.set_param(ParamUpdate::CuttingHeightMm(h as u8));
@@ -998,7 +994,7 @@ async fn maybe_trigger_scheduled_task(
             }
         }
         if guard.send_command(MowerCommand::StartMowing).is_ok() {
-            println!("offline scheduler started {} at {} UTC", key, now_hhmm);
+            println!("offline scheduler started {} at {} local time", key, now_hhmm);
             *last_fired_minute = Some(minute_key);
         }
     }

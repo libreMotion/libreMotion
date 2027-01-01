@@ -53,6 +53,51 @@ pub const DEFAULT_MCU_UID_CACHE_PATH: &str = "/userdata/libremotion-mcu-uid";
 pub const DEFAULT_DEVNAME_CREDS_PATH: &str = "/usr/config/systemio/devname";
 pub const DEFAULT_FALLBACK_DEVNAME_PATH: &str = "/userdata/devname";
 
+pub const MIN_DOCK_START_BATTERY_PCT: f32 = 30.0;
+pub const LOW_BATTERY_RETURN_PCT: f32 = 25.0;
+
+/// Convert Unix epoch seconds to local `(year, month, day, hour, minute, iso_weekday 1=Mon..=7=Sun)`.
+pub fn local_ymdhms_weekday(epoch_secs: u64) -> (i32, u32, u32, u32, u32, i64) {
+    #[cfg(unix)]
+    unsafe {
+        let t = epoch_secs as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&t, &mut tm).is_null() {
+            let iso_weekday = if tm.tm_wday == 0 {
+                7
+            } else {
+                tm.tm_wday as i64
+            };
+            return (
+                tm.tm_year + 1900,
+                (tm.tm_mon + 1) as u32,
+                tm.tm_mday as u32,
+                tm.tm_hour as u32,
+                tm.tm_min as u32,
+                iso_weekday,
+            );
+        }
+    }
+    let days = (epoch_secs / 86_400) as i64;
+    let sod = epoch_secs % 86_400;
+    let hour = (sod / 3_600) as u32;
+    let minute = ((sod % 3_600) / 60) as u32;
+    let iso_weekday = ((days + 3).rem_euclid(7)) + 1;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    if m <= 2 {
+        y += 1;
+    }
+    (y as i32, m, d, hour, minute, iso_weekday)
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeHardwareConfig {
     pub model: &'static MowerModelProfile,
@@ -393,6 +438,7 @@ pub struct NativeHardwareBackend {
     headlamp_hw_active: Option<bool>,
     last_headlamp_tx_at: Option<Instant>,
     last_idle_chassis_tx_at: Option<Instant>,
+    last_mcu_log_pong_at: Option<Instant>,
 }
 
 impl NativeHardwareBackend {
@@ -413,8 +459,17 @@ impl NativeHardwareBackend {
         };
 
         // Optional mcu-log UART (`/dev/ttyS3`) carries BMS and SC8815 diagnostic log frames.
+        // Send the initial `[0x23]` handshake matching `mcuproxy` `0x4038d4..0x4039e8` so
+        // STM32H5 begins streaming `sub_cmd == 0` (`mcu_system`) after a cold boot.
+        let mut last_mcu_log_pong_at = None;
         let mcu_log_port = if cfg.mcu_log_uart.exists() {
-            open_raw_uart(&cfg.mcu_log_uart, cfg.mcu_baud).ok()
+            open_raw_uart(&cfg.mcu_log_uart, cfg.mcu_baud).ok().map(|mut f| {
+                if let Ok(wire) = build_mcu_pong_frame(0).encode() {
+                    let _ = f.write_all(&wire);
+                    last_mcu_log_pong_at = Some(Instant::now());
+                }
+                f
+            })
         } else {
             None
         };
@@ -570,6 +625,7 @@ impl NativeHardwareBackend {
             headlamp_hw_active: None,
             last_headlamp_tx_at: None,
             last_idle_chassis_tx_at: None,
+            last_mcu_log_pong_at,
         };
         if backend.devices_ready() {
             backend.ensure_ndt_ready();
@@ -1103,10 +1159,29 @@ impl NativeHardwareBackend {
         }
     }
 
+    fn send_mcu_log_pong(&mut self) {
+        let seq = self.next_seq();
+        if let Ok(wire) = build_mcu_pong_frame(seq).encode() {
+            if let Some(ref mut port) = self.mcu_log_port {
+                if port.write_all(&wire).is_ok() {
+                    self.mcu_pongs_tx += 1;
+                    self.last_mcu_log_pong_at = Some(Instant::now());
+                }
+            }
+        }
+    }
+
     fn process_mcu_log_bytes(&mut self, bytes: &[u8]) {
         let frames = self.mcu_log_decoder.push(bytes);
         self.mcu_log_frames_rx += frames.len() as u64;
         for frame in frames {
+            if frame.msg_type == MSG_TYPE_MCU_PING
+                && frame.sub_cmd == SUB_CMD_MCU_PING
+                && frame.payload.first() == Some(&MCU_PING_MAGIC_BYTE)
+            {
+                self.send_mcu_log_pong();
+                continue;
+            }
             // Only sub_cmd 0x00 carries `mcu_system` ASCII log text; 0x01 is `mcu_nav` raw binary and 0x02 is RTK NMEA.
             if frame.sub_cmd != 0 {
                 continue;
@@ -1211,6 +1286,13 @@ impl NativeHardwareBackend {
         }
 
         let mut log_chunks: Vec<Vec<u8>> = Vec::new();
+        if self.mcu_log_port.is_some()
+            && self
+                .last_mcu_log_pong_at
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(20))
+        {
+            self.send_mcu_log_pong();
+        }
         if let Some(ref mut port) = self.mcu_log_port {
             for _ in 0..8 {
                 match port.read(&mut buf) {
@@ -1759,6 +1841,32 @@ impl HardwareBackend for NativeHardwareBackend {
 
     fn send_command(&mut self, cmd: MowerCommand) -> Result<(), HardwareError> {
         self.sync_shadow_from_hw();
+        if self.devices_ready()
+            && self.chassis_states_rx > 0
+            && self.last_chassis_state.charge_state != 0
+            && matches!(
+                cmd,
+                MowerCommand::StartMowing
+                    | MowerCommand::MowZone { .. }
+                    | MowerCommand::ResumeInterrupted
+            )
+        {
+            let bat = self.last_valid_battery_pct.unwrap_or(0.0);
+            if bat < MIN_DOCK_START_BATTERY_PCT {
+                return Err(HardwareError(format!(
+                    "battery too low to start mowing from dock ({:.0}% < {:.0}%)",
+                    bat, MIN_DOCK_START_BATTERY_PCT
+                )));
+            }
+            if let Some(temp_c) = self.is_cold_charge_inhibit(bat) {
+                if bat < 50.0 {
+                    return Err(HardwareError(format!(
+                        "BMS cold-pack charge inhibit active ({:.1} C, {:.0}%)",
+                        temp_c, bat
+                    )));
+                }
+            }
+        }
         let prev_mode = self.shadow.get_state().mode;
         self.shadow.send_command(cmd.clone())?;
         if self.devices_ready() {
@@ -2110,11 +2218,11 @@ impl HardwareBackend for NativeHardwareBackend {
                 }
             }
             if matches!(mode, MowerMode::Mowing | MowerMode::Returning) {
-                // Low-battery (<= 15% for 5.0 s) and rain auto-return with persistent breakpoint.
+                // Low-battery (<= 25% for 5.0 s) and rain auto-return with persistent breakpoint.
                 if mode == MowerMode::Mowing {
                     let low_bat = self
                         .last_valid_battery_pct
-                        .is_some_and(|b| b <= 15.0);
+                        .is_some_and(|b| b <= LOW_BATTERY_RETURN_PCT);
                     if low_bat {
                         self.low_battery_elapsed_s += dt_secs.max(0.0);
                     } else {
@@ -2504,6 +2612,8 @@ impl HardwareBackend for NativeHardwareBackend {
                     "wheel_ang_radps": self.last_wheel_odom.as_ref().map(|o| o.angular_vel_radps()),
                     "charge_state": self.last_chassis_state.charge_state,
                     "charge_mos_state": self.last_chassis_state.charge_mos_state,
+                    "chassis_battery_val": self.last_chassis_state.battery_val,
+                    "cold_charge_inhibit": cold_charge_inhibit,
                     "battery_heat_flag": self.last_chassis_state.battery_heat_flag,
                     "bms": bms_json,
                     "charger": {
@@ -3290,6 +3400,101 @@ mod tests {
         };
         be.process_mcu_log_bytes(&bin_frame.encode().unwrap());
         assert!(be.mcu_log_line_buf.len() <= 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ttys3_cold_boot_handshake_dock_battery_gate_and_local_time() {
+        use std::os::unix::io::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!("lm-native-b7k-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
+        let cfg = NativeHardwareConfig {
+            mcu_uart: dir.join("missing_mcu"),
+            mcu_log_uart: dir.join("missing_mcu_log"),
+            lidar_primary: dir.join("missing_l1"),
+            lidar_secondary: dir.join("missing_l2"),
+            imu_device: dir.join("missing_imu"),
+            mcu_uid_cache_path: dir.join("mcu-uid"),
+            devname_creds_path: dir.join("devname"),
+            ..NativeHardwareConfig::default()
+        };
+        let mut be = NativeHardwareBackend::new(garden, cfg);
+
+        // /dev/ttyS3 MSG_TYPE_MCU_PING (0x2B, sub_cmd=1, [0x23]) replies with build_mcu_pong_frame
+        // and must not corrupt mcu_log_line_buf.
+        let (tx_sock, mut rx_sock) = UnixStream::pair().unwrap();
+        rx_sock.set_nonblocking(true).unwrap();
+        be.mcu_log_port = Some(File::from(OwnedFd::from(tx_sock)));
+        be.mcu_log_line_buf = "CHG:[sc8815_charge_controller_on_off_switch-1] enable ".to_string();
+        let ping = crate::mcu_uart::McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::SocProxyLog as u8,
+            msg_type: MSG_TYPE_MCU_PING,
+            sub_cmd: SUB_CMD_MCU_PING,
+            seq: 5,
+            payload: vec![MCU_PING_MAGIC_BYTE],
+        };
+        be.process_mcu_log_bytes(&ping.encode().unwrap());
+        let mut wire = [0u8; 64];
+        let n = rx_sock.read(&mut wire).expect("pong written to ttyS3");
+        let pong = crate::mcu_uart::McuFrame::decode(&wire[..n]).expect("valid pong frame");
+        assert_eq!(pong.msg_type, MSG_TYPE_MCU_PING);
+        assert_eq!(pong.sub_cmd, SUB_CMD_MCU_PING);
+        assert_eq!(pong.payload, vec![MCU_PING_MAGIC_BYTE]);
+        assert_eq!(be.mcu_pongs_tx, 1);
+        assert_eq!(
+            be.mcu_log_line_buf,
+            "CHG:[sc8815_charge_controller_on_off_switch-1] enable "
+        );
+
+        // MIN_DOCK_START_BATTERY_PCT gates autonomous start from dock while allowing ManualDrive/Stop.
+        let dev_null = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let dev_null_lidar = dev_null.try_clone().unwrap();
+        be.mcu_port = Some(dev_null);
+        be.lidar_channels.push(LidarPortChannel {
+            file: dev_null_lidar,
+            parser: Ak1StreamParser::default(),
+            assembler: Ak1ScanAssembler::default(),
+        });
+        be.imu_present = true;
+        be.chassis_states_rx = 1;
+        be.last_chassis_state.charge_state = 5;
+        be.last_chassis_state.battery_val = 20;
+        be.last_valid_battery_pct = Some(20.0);
+
+        let err = be.send_command(MowerCommand::StartMowing).unwrap_err();
+        assert!(err.to_string().contains("battery too low"));
+        assert!(be
+            .send_command(MowerCommand::ManualDrive {
+                linear: 0.0,
+                angular: 0.0,
+                blades: false
+            })
+            .is_ok());
+        assert!(be.send_command(MowerCommand::Stop).is_ok());
+
+        be.last_chassis_state.battery_val = 80;
+        be.last_valid_battery_pct = Some(80.0);
+        assert!(be.send_command(MowerCommand::StartMowing).is_ok());
+
+        // Check local_ymdhms_weekday returns sane calendar values for 2027-01-01T08:00:00Z.
+        let (y, m, d, hh, mm, wd) = local_ymdhms_weekday(1_798_790_400);
+        assert_eq!(y, 2027);
+        assert_eq!(m, 1);
+        assert_eq!(d, 1);
+        assert!(hh < 24);
+        assert!(mm < 60);
+        assert!((1..=7).contains(&wd));
 
         let _ = fs::remove_dir_all(&dir);
     }
