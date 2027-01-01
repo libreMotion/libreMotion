@@ -267,6 +267,12 @@ impl SimulationBackend {
         self.ekf.gyro_z_bias()
     }
 
+    pub fn sync_external_battery_pct(&mut self, battery_pct: f32) {
+        if battery_pct.is_finite() {
+            self.battery_pct = battery_pct.clamp(0.0, 100.0);
+        }
+    }
+
     pub fn sync_external_pose(&mut self, pose: Pose2D, physically_charging: Option<bool>) {
         self.pose = pose;
         self.ekf

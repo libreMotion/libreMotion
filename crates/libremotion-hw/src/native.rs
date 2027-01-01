@@ -4,9 +4,11 @@ use crate::camera_x5_vpf::{compute_ambient_luma_score, LiveCameraFrame};
 #[cfg(target_os = "linux")]
 use crate::camera_x5_vpf::{CameraOrientation, DEFAULT_CAM_ORIENT_PATH};
 use crate::chassis::{
-    encode_mcu_frame, ChassisCtrlCmd, ChassisState, MaintainData, WheelOdomSample,
-    CHASSIS_STATE_LEN, MAINTAIN_DATA_LEN, MSG_TYPE_CHASSIS_CTRL_CMD, MSG_TYPE_CHASSIS_STATE,
-    MSG_TYPE_MAINTAIN_DATA, MSG_TYPE_WHEEL_ODOM_DATA, WHEEL_ODOM_LEN,
+    encode_mcu_frame, ChassisCtrlCmd, ChassisState, DrvChargeDiag, MaintainData, Sc8815ChargerInfo,
+    WheelOdomSample, CHASSIS_PARAM_27_MAX, CHASSIS_STATE_LEN, DRV_CHARGE_DIAG_LEN,
+    MAINTAIN_DATA_LEN, MSG_TYPE_CHASSIS_CTRL_CMD, MSG_TYPE_CHASSIS_STATE,
+    MSG_TYPE_DRV_CHARGE_DIAG, MSG_TYPE_MAINTAIN_DATA, MSG_TYPE_SC8815_CHARGER_INFO,
+    MSG_TYPE_WHEEL_ODOM_DATA, SC8815_CHARGER_INFO_LEN, WHEEL_ODOM_LEN,
 };
 use crate::imu_icm42688::{ImuCalibration, ImuReading, DEFAULT_IMU_CALIB_PATH, DEFAULT_IMU_DEVICE};
 use crate::lidar_ak1::{
@@ -247,6 +249,8 @@ pub struct NativeHardwareBackend {
     last_wheel_odom_stamp_s: Option<f64>,
     wheel_odom_rx: u64,
     last_maintain: Option<MaintainData>,
+    last_sc8815_info: Option<Sc8815ChargerInfo>,
+    last_charge_diag: Option<DrvChargeDiag>,
     ekf: EkfPoseEstimator,
     shield: ObstacleShield,
     navigator: AutonomousNavigator,
@@ -408,6 +412,8 @@ impl NativeHardwareBackend {
             last_wheel_odom_stamp_s: None,
             wheel_odom_rx: 0,
             last_maintain: None,
+            last_sc8815_info: None,
+            last_charge_diag: None,
             ekf: EkfPoseEstimator::new(init_pose),
             shield: ObstacleShield::new(cfg.model.to_obstacle_shield_config()),
             navigator: AutonomousNavigator::new(cfg.model.to_navigator_config()),
@@ -677,9 +683,12 @@ impl NativeHardwareBackend {
 
     fn sync_shadow_from_hw(&mut self) {
         if self.devices_ready() {
-            let chg =
-                (self.chassis_states_rx > 0).then_some(self.last_chassis_state.charge_state != 0);
-            self.shadow.sync_external_pose(self.snapshot_pose(), chg);
+            if let Some(pct) = self.last_valid_battery_pct {
+                self.shadow.sync_external_battery_pct(pct);
+            }
+            let on_dock = (self.chassis_states_rx > 0)
+                .then_some(self.last_chassis_state.is_on_dock_power());
+            self.shadow.sync_external_pose(self.snapshot_pose(), on_dock);
         }
     }
 
@@ -969,6 +978,16 @@ impl NativeHardwareBackend {
                         self.last_maintain = Some(m);
                     }
                 }
+                MSG_TYPE_SC8815_CHARGER_INFO if frame.payload.len() >= SC8815_CHARGER_INFO_LEN => {
+                    if let Some(info) = Sc8815ChargerInfo::decode(&frame.payload) {
+                        self.last_sc8815_info = Some(info);
+                    }
+                }
+                MSG_TYPE_DRV_CHARGE_DIAG if frame.payload.len() >= DRV_CHARGE_DIAG_LEN => {
+                    if let Some(diag) = DrvChargeDiag::decode(&frame.payload) {
+                        self.last_charge_diag = Some(diag);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1210,13 +1229,29 @@ impl NativeHardwareBackend {
             && want_blades
             && linear >= 0.0
             && !self.last_chassis_state.safety_interlock_active();
-        // Stock agilex_navigation (0x651120..0x6511d8) keeps charge_mos_cmd = 1 whenever
-        // idle or reversing onto the dock so charge_state triggers immediately on pin contact,
-        // opening charge_mos_cmd = 0 only on forward drive or active blades.
-        let enable_charge_mos = !blades_on && linear <= 1e-4;
+        let active_motion = linear.abs() > 1e-4 || angular.abs() > 1e-4 || blades_on;
+        let remain_s = if self
+            .active_checkpoint
+            .as_ref()
+            .is_some_and(|c| c.auto_resume_on_charge)
+        {
+            0
+        } else {
+            CHASSIS_PARAM_27_MAX
+        };
         let ts_ms = self.boot_instant.elapsed().as_secs_f64() * 1000.0;
-        ChassisCtrlCmd::new_drive(ts_ms, linear, angular)
-            .with_cutter(blades_on, st.settings.cutting_height_mm, enable_charge_mos)
+        let base = if active_motion {
+            // Stock agilex_navigation (0x65116c): active velocity-control mode gates cmd_0a via
+            // charge_mos_cmd (0x09), keeps flag_24 = 1 so charge MOS is not forced closed unless needed.
+            ChassisCtrlCmd::new_drive(ts_ms, linear, angular)
+                .with_cutter(blades_on, st.settings.cutting_height_mm, true)
+        } else {
+            // Stock idle packet (0x652090..0x652130): mode_0f = 0 allows STM32H5 0x0801cba8 to call
+            // set_charge_mos_cmd(1) so PRE_OPEN -> OPEN enables SC8815 charging on dock contact.
+            ChassisCtrlCmd::new_idle(ts_ms)
+                .with_cutter(false, st.settings.cutting_height_mm, false)
+        };
+        base.with_charge_schedule(remain_s, true)
             .with_safety_interlock(&self.last_chassis_state)
     }
 
@@ -1494,9 +1529,8 @@ impl HardwareBackend for NativeHardwareBackend {
                 .copied()
                 .collect();
             if self.chassis_states_rx > 0 {
-                let chg = self.last_chassis_state.charge_state != 0;
-                st.charging = chg;
-                st.docked = chg;
+                st.docked = self.last_chassis_state.is_on_dock_power();
+                st.charging = self.last_chassis_state.is_actively_charging();
                 st.blade_rpm = if self.last_chassis_state.blade_motor_state != 0 {
                     2800.0
                 } else {
@@ -1506,6 +1540,11 @@ impl HardwareBackend for NativeHardwareBackend {
                     .current_wheel_vel()
                     .unwrap_or((self.last_chassis_state.rc_lin, self.last_chassis_state.rc_ang));
                 st.ground_speed_mps = (v_lin.abs() as f32 * 1000.0).round() / 1000.0;
+            }
+            if let Some(ref info) = self.last_sc8815_info {
+                if info.output_v.is_finite() && info.output_v > 12.0 && info.output_v < 30.0 {
+                    st.battery_voltage = (info.output_v * 100.0).round() / 100.0;
+                }
             }
             st.localization_confidence = (self.ekf.confidence() * 1000.0).round() / 1000.0;
             st.cross_track_error_m = (self.last_cte_m * 1000.0).round() / 1000.0;
@@ -2020,7 +2059,7 @@ impl HardwareBackend for NativeHardwareBackend {
             }
         }
 
-        if !self.devices_ready() || self.shadow.get_state().mode == MowerMode::Docked {
+        if !self.devices_ready() {
             self.shadow.tick(dt_secs);
         }
         self.update_headlamp(dt_secs, false, false);
@@ -2199,6 +2238,37 @@ impl HardwareBackend for NativeHardwareBackend {
                     "lidar_imu_timelag_s": self.lidar_calib.as_ref().map(|l| l.lidar_t_imu_timelag),
                 }),
             );
+            let sc8815_json = self.last_sc8815_info.as_ref().map(|info| {
+                serde_json::json!({
+                    "input_v": info.input_v,
+                    "input_a": info.input_a,
+                    "output_v": info.output_v,
+                    "output_a": info.output_a,
+                    "adin_v": info.adin_v,
+                    "status_regs": info.status_regs,
+                    "charge_state": info.charge_state,
+                    "fsm_state": info.fsm_state,
+                    "ic_enabled": info.ic_enabled,
+                })
+            });
+            let charge_diag_json = self.last_charge_diag.as_ref().map(|diag| {
+                serde_json::json!({
+                    "stop_reason": diag.stop_reason,
+                    "charge_state": diag.charge_state,
+                    "bms_charge_state": diag.bms_charge_state,
+                    "allow_flag": diag.allow_flag,
+                    "smart_charge_switch": diag.smart_charge_switch,
+                    "soc_threshold": diag.soc_threshold,
+                    "force_charge_flag": diag.force_charge_flag,
+                    "mos_state": diag.mos_state,
+                    "peak_valley_switch": diag.peak_valley_switch,
+                    "schedule_remain_s": diag.schedule_remain_s,
+                    "soc_raw_bms": diag.soc_raw_bms,
+                    "soc_user": diag.soc_user,
+                    "input_v": diag.input_v,
+                    "bms_current_raw": diag.bms_current_raw,
+                })
+            });
             obj.insert(
                 "hardware".to_string(),
                 serde_json::json!({
@@ -2225,6 +2295,11 @@ impl HardwareBackend for NativeHardwareBackend {
                     "wheel_ang_radps": self.last_wheel_odom.as_ref().map(|o| o.angular_vel_radps()),
                     "charge_state": self.last_chassis_state.charge_state,
                     "charge_mos_state": self.last_chassis_state.charge_mos_state,
+                    "battery_heat_flag": self.last_chassis_state.battery_heat_flag,
+                    "charger": {
+                        "sc8815": sc8815_json,
+                        "diag": charge_diag_json,
+                    },
                     "ir_sensor_pair": self.last_chassis_state.sensor_pair,
                     "ir_raw_2f": self.last_chassis_state.raw_sensors_2f,
                     "obstacle_sectors_m": self.last_obstacle_sectors_m.map(|v| if v.is_finite() { v } else { 99.9 }),
@@ -2745,12 +2820,41 @@ mod tests {
         };
         let mut be = NativeHardwareBackend::new(garden, cfg);
 
-        // Verify charge_mos_cmd matches stock agilex_navigation (1 on idle/reverse, 0 on forward/blades).
-        assert_eq!(be.build_chassis_ctrl_cmd(0.0, 0.0, false).charge_mos_cmd, 1);
-        assert_eq!(be.build_chassis_ctrl_cmd(-0.15, 0.0, false).charge_mos_cmd, 1);
-        assert_eq!(be.build_chassis_ctrl_cmd(0.18, 0.0, false).charge_mos_cmd, 0);
+        // Verify idle drops velocity-control mode (mode_0f = 0, flag_0b = 0, charge_mos_cmd = 0)
+        // while active drive/blades enable velocity-control mode with flag_24 = 1 and flag_2b = 1.
+        let idle_cmd = be.build_chassis_ctrl_cmd(0.0, 0.0, false);
+        assert_eq!(idle_cmd.mode_0f, 0);
+        assert_eq!(idle_cmd.flag_0b, 0);
+        assert_eq!(idle_cmd.charge_mos_cmd, 0);
+        assert_eq!(idle_cmd.flags_23, 2);
+        assert_eq!(idle_cmd.flag_24, 1);
+        assert_eq!(idle_cmd.param_27, CHASSIS_PARAM_27_MAX);
+        assert_eq!(idle_cmd.flag_2b, 1);
+
+        let rev_cmd = be.build_chassis_ctrl_cmd(-0.15, 0.0, false);
+        assert_eq!(rev_cmd.mode_0f, 1);
+        assert_eq!(rev_cmd.flag_0b, 1);
+        assert_eq!(rev_cmd.charge_mos_cmd, 1);
+        assert_eq!(rev_cmd.cmd_0a, 0);
+        assert_eq!(rev_cmd.flag_24, 1);
+        assert_eq!(rev_cmd.flag_2b, 1);
+
+        let fwd_cmd = be.build_chassis_ctrl_cmd(0.18, 0.0, false);
+        assert_eq!(fwd_cmd.mode_0f, 1);
+        assert_eq!(fwd_cmd.flag_0b, 1);
+        assert_eq!(fwd_cmd.charge_mos_cmd, 1);
+        assert_eq!(fwd_cmd.cmd_0a, 0);
+        assert_eq!(fwd_cmd.flag_24, 1);
+        assert_eq!(fwd_cmd.flag_2b, 1);
+
         be.set_param(ParamUpdate::BladesArmed(true)).unwrap();
-        assert_eq!(be.build_chassis_ctrl_cmd(0.0, 0.0, true).charge_mos_cmd, 0);
+        let blade_cmd = be.build_chassis_ctrl_cmd(0.0, 0.0, true);
+        assert_eq!(blade_cmd.mode_0f, 1);
+        assert_eq!(blade_cmd.flag_0b, 1);
+        assert_eq!(blade_cmd.charge_mos_cmd, 1);
+        assert_eq!(blade_cmd.cmd_0a, 1);
+        assert_eq!(blade_cmd.flag_24, 1);
+        assert_eq!(blade_cmd.flag_2b, 1);
 
         // Feed ChassisState with rc_lin = 0.0, then WheelOdomSample moving forward at 0.25 m/s.
         let ch_frame = McuFrame {
@@ -2835,6 +2939,21 @@ mod tests {
         assert!(be.is_valid_garden_pose(6.35, 0.0));
         assert!(!be.is_valid_garden_pose(6.80, 0.0));
         assert!(!be.is_valid_garden_pose(0.0, -3.5));
+
+        // Real battery_pct syncs without synthetic drift; charge_state 5 is docked but not charging.
+        be.shadow.sync_external_battery_pct(28.0);
+        be.last_valid_battery_pct = Some(28.0);
+        be.chassis_states_rx = 1;
+        be.last_chassis_state.charge_state = 5;
+        let s5 = be.shadow.get_state();
+        assert!((s5.battery_pct - 28.0).abs() < 0.05);
+        assert!(s5.battery_voltage < 20.0, "expected synced voltage, got {}", s5.battery_voltage);
+        assert!(be.last_chassis_state.is_on_dock_power());
+        assert!(!be.last_chassis_state.is_actively_charging());
+
+        be.last_chassis_state.charge_state = 2;
+        assert!(be.last_chassis_state.is_on_dock_power());
+        assert!(be.last_chassis_state.is_actively_charging());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -41,9 +41,11 @@ pub use camera_x5_vpf::{
 };
 pub use chassis::{
     decode_mcu_frame, encode_mcu_frame, ChassisBumperFlags, ChassisCtrlCmd, ChassisLockFlags,
-    ChassisMessage, ChassisState, MaintainData, WheelOdomSample, CHASSIS_CTRL_CMD_LEN,
-    CHASSIS_STATE_LEN, MAINTAIN_DATA_LEN, MSG_TYPE_CHASSIS_CTRL_CMD, MSG_TYPE_CHASSIS_STATE,
-    MSG_TYPE_MAINTAIN_DATA, MSG_TYPE_WHEEL_ODOM_DATA, WHEEL_ODOM_LEN,
+    ChassisMessage, ChassisState, DrvChargeDiag, MaintainData, Sc8815ChargerInfo, WheelOdomSample,
+    CHASSIS_CTRL_CMD_LEN, CHASSIS_PARAM_27_MAX, CHASSIS_STATE_LEN, DRV_CHARGE_DIAG_LEN,
+    MAINTAIN_DATA_LEN, MSG_TYPE_CHASSIS_CTRL_CMD, MSG_TYPE_CHASSIS_STATE,
+    MSG_TYPE_DRV_CHARGE_DIAG, MSG_TYPE_MAINTAIN_DATA, MSG_TYPE_SC8815_CHARGER_INFO,
+    MSG_TYPE_WHEEL_ODOM_DATA, SC8815_CHARGER_INFO_LEN, WHEEL_ODOM_LEN,
 };
 pub use imu_icm42688::{AgilexImuSample, ImuCalibration, ImuReading, ICM42688_INIT_TABLE};
 pub use lidar_ak1::{

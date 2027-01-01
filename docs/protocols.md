@@ -272,22 +272,29 @@ All multi-byte fields are little-endian. `chassis_state` (`msg_type = 0xa9`, MCU
 | --- | --- | --- | --- |
 | `0x00` | `uint8_t` | `enable` | Verified constant `1` (`0x6514a4`) |
 | `0x01..0x08` | `double` | `timestamp_ms` | Verified `steady_clock::now() / 1e6` (`0x6510e0`, `0x65147c`) |
-| `0x09` (mirrored `0x25, 0x2c`) | `uint8_t` | `charge_mos_cmd` | Verified (`nav 0x87e748`: `"charge_mos_cmd changed: %d -> %d"`) |
-| `0x0a` | `uint8_t` | Queue `+0x10` byte | Offset verified; semantic name unverified |
-| `0x0b` (mirrored `0x0d, 0x20`) | `uint8_t` | Flag (`0` or `1`) | Offset verified; semantic name unverified |
-| `0x0c` | `uint8_t` | Queue `+0x16` byte | Offset verified; semantic name unverified |
-| `0x0e` | `uint8_t` | Queue `+0x17` byte | Offset verified; semantic name unverified |
-| `0x0f` | `uint8_t` | Mode byte (`0`, `1`, or `2`) | Offset verified; semantic name unverified |
+| `0x09` (mirrored `0x25, 0x2c`) | `uint8_t` | Actuator gate (`charge_mos_cmd`) | Verified (`nav 0x87e748`, STM32H5 `0x0801cade`): when `mode_0f == 1`, `0` zeroes `cmd_0a` (cutter gate); stock sets `0` idle, `1` active |
+| `0x0a` | `uint8_t` | `cutter_work_cmd` | Verified (`ActuatesDriver setCutterModuleWorkCmd`, `0` = OFF, `1` = ON) |
+| `0x0b` (mirrored `0x0d, 0x20`) | `uint8_t` | Active velocity-control flag | Verified (`nav 0x65116c`, `0x652090`): `0` idle, `1` active |
+| `0x0c` | `uint8_t` | `collect_work_cmd` | Verified (`setCollectModuleWorkCmd`, `0` without sweeper) |
+| `0x0e` | `uint8_t` | `unload_work_cmd` | Verified (`setUnloadModuleWorkCmd`, `0` without sweeper) |
+| `0x0f` | `uint8_t` | `nav vel_ctrl_enable` | Verified (`STM32H5 0x0801c7ec, 0x0801ca78`): `0` idle permits `set_charge_mos_cmd(1)` at `0x0801cba8`; `1` active velocity control; `2` special mode |
 | `0x10..0x17` | `double` | `linear_vel` | Verified, clamped to `[-3.0, +3.0]` m/s (`0x6510c0..0x6510f0`) |
 | `0x18..0x1f` | `double` | `angular_vel` | Verified, clamped to `[-3.0, +3.0]` rad/s (`0x6510f4..0x651108`) |
-| `0x21..0x22` | `int16_t` | Queue `+0x14` (`ldrsh`) | Offset verified; candidate cutter speed/RPM (name unverified) |
-| `0x23` | `uint8_t` | `(q_590 << 1) \| q_4e0` | Offset verified; semantic name unverified |
-| `0x24` | `uint8_t` | Queue `+0x430` (default `1`) | Offset verified; semantic name unverified |
-| `0x26` | `uint8_t` | Queue `+0x11` byte | Offset verified; semantic name unverified |
-| `0x27..0x2a` | `uint32_t` | Clamped `[0, 0x168e6a00]` | Offset verified from `0x483740()+0x10`; semantic name unverified |
-| `0x2b` | `uint8_t` | Result of `0x531810` | Offset verified; semantic name unverified |
-| `0x2d` | `uint8_t` | Queue `+0x12` byte | Offset verified; semantic name unverified |
+| `0x21..0x22` | `int16_t` | `knife_height_mm` | Verified (`setCutterModuleKnifeHeight`, `20..=70` mm, or `0` uncommanded) |
+| `0x23` | `uint8_t` | `(q_590 << 1) \| q_4e0` | Bit 1 is `power_wakeup_flag` (`STM32H5 0x0801d9ae..0x0801d9b6`); stock defaults to `2` (`0x6528fc`) |
+| `0x24` | `uint8_t` | Charge-MOS keep-open flag | Verified (`STM32H5 0x0801cb0a`): `0` forces `set_charge_mos_cmd(2)` (`IC_CLOSE -> MOS_CLOSE`); default `1` |
+| `0x26` | `uint8_t` | `side_cutter_work_cmd` | Verified (`setSideCutterModuleWorkCmd`, `0` on YUKA mini 2) |
+| `0x27..0x2a` | `uint32_t` | `next_schedule_remain_sec` | Verified (`STM32H5 0x08026aa0`), clamped `[0, 0x168e6a00]`; `<= 10799` s overrides smart-charge hold |
+| `0x2b` | `uint8_t` | `force_charge_enable` | Verified (`STM32H5 0x08026644`): `1` makes `0x0802eb2c` return `1` and `0x0802bd58` return `0` (overrides smart/valley limits) |
+| `0x2d` | `uint8_t` | `edge_work_cmd` | Verified (`setEdgeModuleWorkCmd`, `0` on YUKA mini 2) |
 | `0x2e..0x7f` | 82 bytes | Zeroed | Verified (`movi v0.4s, #0` at `0x65146c..0x651518`) |
+
+Additional MCU-to-SoC charging telemetry frames verified in STM32H5 (`1-MNGMcuH5.bin`):
+
+- `0x78` (`120`, 29 bytes, `0x0803eb90`): `stamp_ms` (`u32`), `input_v`, `input_a`, `output_v`, `adin_v`, `output_a` (`f32`), `status_regs` (`u16`), `charge_state` (`u8`), `fsm_state` (`u8`), `ic_enabled` (`u8`).
+- `0x7C` (`124`, 31 bytes, `0x08026be0`): `stop_reason` (`+1`), `charge_state` (`+3`), `bms_charge_state` (`+4`), `allow_flag` (`+5`), `smart_charge_switch` (`+6`), `soc_threshold` (`+7`), `force_charge_flag` (`+12`), `mos_state` (`+13`), `peak_valley_switch` (`+14`), `schedule_remain_s` (`+15..18`, `u32`), `soc_raw_bms` (`+20`), `soc_user` (`+21`), `input_v * 10` (`+27..28`, `u16`), `bms_current_raw` (`+29..30`, `i16`).
+
+`sc8815_get_charge_state` (`0x0803f370`) returns: `0` off dock, `1` starting, `2` charging (IC enabled), `3` battery heating, `4` peak-valley hold, `5` charge limit/hold on dock.
 
 ## 7. RoboSense AiryLite (`RSAIRYLITE` / AK1) UART Protocol
 

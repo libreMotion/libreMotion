@@ -1,10 +1,14 @@
 use crate::mcu_uart::{McuFrame, ModuleId};
 
+pub const MSG_TYPE_SC8815_CHARGER_INFO: u8 = 0x78; // 120, MCU -> SoC (29 bytes)
+pub const MSG_TYPE_DRV_CHARGE_DIAG: u8 = 0x7C; // 124, MCU -> SoC (31 bytes)
 pub const MSG_TYPE_CHASSIS_STATE: u8 = 0xA9; // 169, MCU -> DDS
 pub const MSG_TYPE_CHASSIS_CTRL_CMD: u8 = 0xAA; // 170, DDS -> MCU
 pub const MSG_TYPE_WHEEL_ODOM_DATA: u8 = 0xAE; // 174, MCU -> DDS
 pub const MSG_TYPE_MAINTAIN_DATA: u8 = 0xB9; // 185, MCU -> DDS
 
+pub const SC8815_CHARGER_INFO_LEN: usize = 29;
+pub const DRV_CHARGE_DIAG_LEN: usize = 31;
 pub const CHASSIS_STATE_LEN: usize = 128;
 pub const CHASSIS_CTRL_CMD_LEN: usize = 128;
 pub const WHEEL_ODOM_LEN: usize = 80;
@@ -190,6 +194,96 @@ impl ChassisState {
     pub fn safety_interlock_active(&self) -> bool {
         self.lock_state.any_interlock_active() || self.bumper_flags.any_triggered()
     }
+
+    /// True when STM32H5 `sc8815_get_charge_state` (`0x0803f370`) reports dock power present
+    /// (`1..=5`: starting, charging, battery heating, valley hold, or charge limit/hold).
+    pub const fn is_on_dock_power(&self) -> bool {
+        matches!(self.charge_state, 1..=5)
+    }
+
+    /// True when STM32H5 `sc8815_get_charge_state` (`0x0803f370`) reports active charging or
+    /// battery pre-heating (`1..=3`). State `5` means on dock power but stopped by limit or hold.
+    pub const fn is_actively_charging(&self) -> bool {
+        matches!(self.charge_state, 1..=3)
+    }
+}
+
+/// 29-byte SC8815 charger telemetry frame (`msg_type = 0x78`, MCU -> SoC, `0x0803eb90`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sc8815ChargerInfo {
+    pub stamp_ms: u32,
+    pub input_v: f32,
+    pub input_a: f32,
+    pub output_v: f32,
+    pub adin_v: f32,
+    pub output_a: f32,
+    pub status_regs: u16,
+    pub charge_state: u8,
+    pub fsm_state: u8,
+    pub ic_enabled: u8,
+}
+
+impl Sc8815ChargerInfo {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < SC8815_CHARGER_INFO_LEN {
+            return None;
+        }
+        Some(Self {
+            stamp_ms: read_u32_le(bytes, 0),
+            input_v: read_f32_le(bytes, 4),
+            input_a: read_f32_le(bytes, 8),
+            output_v: read_f32_le(bytes, 12),
+            adin_v: read_f32_le(bytes, 16),
+            output_a: read_f32_le(bytes, 20),
+            status_regs: read_u16_le(bytes, 24),
+            charge_state: bytes[26],
+            fsm_state: bytes[27],
+            ic_enabled: bytes[28],
+        })
+    }
+}
+
+/// 31-byte charge diagnostic frame (`msg_type = 0x7C`, MCU -> SoC, `0x08026be0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrvChargeDiag {
+    pub stop_reason: u8,
+    pub charge_state: u8,
+    pub bms_charge_state: u8,
+    pub allow_flag: u8,
+    pub smart_charge_switch: u8,
+    pub soc_threshold: u8,
+    pub force_charge_flag: u8,
+    pub mos_state: u8,
+    pub peak_valley_switch: u8,
+    pub schedule_remain_s: u32,
+    pub soc_raw_bms: u8,
+    pub soc_user: u8,
+    pub input_v: f32,
+    pub bms_current_raw: i16,
+}
+
+impl DrvChargeDiag {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < DRV_CHARGE_DIAG_LEN {
+            return None;
+        }
+        Some(Self {
+            stop_reason: bytes[1],
+            charge_state: bytes[3],
+            bms_charge_state: bytes[4],
+            allow_flag: bytes[5],
+            smart_charge_switch: bytes[6],
+            soc_threshold: bytes[7],
+            force_charge_flag: bytes[12],
+            mos_state: bytes[13],
+            peak_valley_switch: bytes[14],
+            schedule_remain_s: read_u32_le(bytes, 15),
+            soc_raw_bms: bytes[20],
+            soc_user: bytes[21],
+            input_v: (read_u16_le(bytes, 27) as f32) * 0.1,
+            bms_current_raw: read_i16_le(bytes, 29),
+        })
+    }
 }
 
 /// 128-byte `chassis_ctrl_cmd` (`chassis::data_t`, `msg_type = 0xAA`, DDS -> MCU).
@@ -203,17 +297,18 @@ pub struct ChassisCtrlCmd {
     pub enable: u8,
     /// `0x01..0x08`: LE `f64` steady-clock timestamp in milliseconds.
     pub timestamp_ms: f64,
-    /// `0x09` (mirrored to `0x25` and `0x2C`): verified `charge_mos_cmd` (`nav 0x87e748`).
+    /// `0x09` (mirrored to `0x25` and `0x2C`): actuator gate in velocity-control mode
+    /// (`mode_0f == 1`: `0` disables `cmd_0a` at STM32H5 `0x0801cade`; `nav 0x87e748`).
     pub charge_mos_cmd: u8,
     /// `0x0A`: verified `cutter_work_cmd` (`ActuatesDriver setCutterModuleWorkCmd`, `0` = OFF, `1` = ON).
     pub cmd_0a: u8,
-    /// `0x0B` (mirrored to `0x0D` and `0x20`): `0` or `1` in stock `nav`.
+    /// `0x0B` (mirrored to `0x0D` and `0x20`): active velocity-control flag (`0` idle, `1` active).
     pub flag_0b: u8,
     /// `0x0C`: verified `collect_work_cmd` (`setCollectModuleWorkCmd`, `0` without sweeper).
     pub cmd_0c: u8,
     /// `0x0E`: verified `unload_work_cmd` (`setUnloadModuleWorkCmd`, `0` without sweeper).
     pub cmd_0e: u8,
-    /// `0x0F`: mode byte (`0`, `1`, or `2` in stock `nav`).
+    /// `0x0F`: `nav vel_ctrl_enable` (`0` idle allows STM32H5 `set_charge_mos_cmd(1)` at `0x0801cba8`).
     pub mode_0f: u8,
     /// `0x10..0x17`: LE `f64` linear velocity (clamped to `[-3.0, +3.0]` m/s).
     pub linear_vel: f64,
@@ -222,15 +317,15 @@ pub struct ChassisCtrlCmd {
     /// `0x21..0x22`: LE `i16` verified `knife_height_mm` (`ActuatesDriver setCutterModuleKnifeHeight`,
     /// target cutting height in millimeters `20..=70`, or `0` when uncommanded; NEVER blade RPM!).
     pub aux_i16_21: i16,
-    /// `0x23`: `(q_590 << 1) | q_4e0` 2-bit flag (semantic name unverified).
+    /// `0x23`: bit 1 is `power_wakeup_flag` (`0x0801d9ae..0x0801d9b6`; stock defaults to `2`).
     pub flags_23: u8,
-    /// `0x24`: from mutex queue `+0x430`, defaults to `1`.
+    /// `0x24`: charge-MOS keep-open flag (`0` forces `set_charge_mos_cmd(2)` at `0x0801cb0a`; default `1`).
     pub flag_24: u8,
     /// `0x26`: verified `side_cutter_work_cmd` (`setSideCutterModuleWorkCmd`, `0` on YUKA mini 2).
     pub cmd_26: u8,
-    /// `0x27..0x2A`: LE `u32`, clamped to `[0, 0x168E6A00]`.
+    /// `0x27..0x2A`: LE `u32` `next_schedule_remain_sec`, clamped to `[0, 0x168E6A00]`.
     pub param_27: u32,
-    /// `0x2B`: boolean result of `agilex_navigation` `0x531810`.
+    /// `0x2B`: `force_charge_enable` (`0x08026644` overrides smart-charge and valley limits).
     pub flag_2b: u8,
     /// `0x2D`: verified `edge_work_cmd` (`setEdgeModuleWorkCmd`, `0` on YUKA mini 2).
     pub cmd_2d: u8,
@@ -238,25 +333,46 @@ pub struct ChassisCtrlCmd {
 
 impl Default for ChassisCtrlCmd {
     fn default() -> Self {
-        Self::new_drive(0.0, 0.0, 0.0)
+        Self::new_idle(0.0)
     }
 }
 
 impl ChassisCtrlCmd {
-    /// Build a stock-shaped drive command matching `agilex_navigation` defaults.
-    pub fn new_drive(timestamp_ms: f64, linear_vel: f64, angular_vel: f64) -> Self {
-        let mut raw = [0u8; CHASSIS_CTRL_CMD_LEN];
-        raw[0x00] = 1;
-        raw[0x0B] = 1;
-        raw[0x0D] = 1;
-        raw[0x0F] = 1;
-        raw[0x20] = 1;
-        raw[0x24] = 1;
-        let cmd = Self {
-            raw,
+    /// Build a stock-shaped idle command (`mode_0f = 0`, `flag_0b = 0`, `charge_mos_cmd = 0`,
+    /// `flags_23 = 2`, `flag_24 = 1`) so STM32H5 calls `set_charge_mos_cmd(1)` on dock contact.
+    pub fn new_idle(timestamp_ms: f64) -> Self {
+        let mut cmd = Self {
+            raw: [0u8; CHASSIS_CTRL_CMD_LEN],
             enable: 1,
             timestamp_ms,
             charge_mos_cmd: 0,
+            cmd_0a: 0,
+            flag_0b: 0,
+            cmd_0c: 0,
+            cmd_0e: 0,
+            mode_0f: 0,
+            linear_vel: 0.0,
+            angular_vel: 0.0,
+            aux_i16_21: 0,
+            flags_23: 2,
+            flag_24: 1,
+            cmd_26: 0,
+            param_27: CHASSIS_PARAM_27_MAX,
+            flag_2b: 1,
+            cmd_2d: 0,
+        };
+        cmd.raw = cmd.encode();
+        cmd
+    }
+
+    /// Build a stock-shaped active drive command matching `agilex_navigation` (`mode_0f = 1`,
+    /// `flag_0b = 1`, `charge_mos_cmd = 1`, `flags_23 = 2`, `flag_24 = 1`).
+    pub fn new_drive(timestamp_ms: f64, linear_vel: f64, angular_vel: f64) -> Self {
+        let mut cmd = Self {
+            raw: [0u8; CHASSIS_CTRL_CMD_LEN],
+            enable: 1,
+            timestamp_ms,
+            charge_mos_cmd: 1,
             cmd_0a: 0,
             flag_0b: 1,
             cmd_0c: 0,
@@ -265,15 +381,15 @@ impl ChassisCtrlCmd {
             linear_vel: clamp_vel(linear_vel, CHASSIS_MAX_LINEAR_VEL),
             angular_vel: clamp_vel(angular_vel, CHASSIS_MAX_ANGULAR_VEL),
             aux_i16_21: 0,
-            flags_23: 0,
+            flags_23: 2,
             flag_24: 1,
             cmd_26: 0,
-            param_27: 0,
-            flag_2b: 0,
+            param_27: CHASSIS_PARAM_27_MAX,
+            flag_2b: 1,
             cmd_2d: 0,
         };
-        let encoded = cmd.encode();
-        Self { raw: encoded, ..cmd }
+        cmd.raw = cmd.encode();
+        cmd
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
@@ -341,11 +457,20 @@ impl ChassisCtrlCmd {
     }
 
     /// Set verified main cutter enable (`0x0A`), cutting height in mm (`0x21..0x22`),
-    /// and charging MOS state (`0x09`), keeping `self.raw` synchronized.
-    pub fn with_cutter(mut self, blades_on: bool, knife_height_mm: u8, docked_charging: bool) -> Self {
+    /// and actuator gate (`0x09`, mirrored to `0x25, 0x2C`), keeping `self.raw` synchronized.
+    pub fn with_cutter(mut self, blades_on: bool, knife_height_mm: u8, actuator_gate: bool) -> Self {
         self.cmd_0a = u8::from(blades_on);
         self.aux_i16_21 = knife_height_mm.clamp(20, 70) as i16;
-        self.charge_mos_cmd = u8::from(docked_charging);
+        self.charge_mos_cmd = u8::from(actuator_gate);
+        self.raw = self.encode();
+        self
+    }
+
+    /// Set seconds until the next scheduled task (`0x27..0x2A`) and force-charge override
+    /// (`0x2B`), keeping `self.raw` synchronized.
+    pub fn with_charge_schedule(mut self, remain_s: u32, force_charge: bool) -> Self {
+        self.param_27 = remain_s.min(CHASSIS_PARAM_27_MAX);
+        self.flag_2b = u8::from(force_charge);
         self.raw = self.encode();
         self
     }
@@ -360,8 +485,10 @@ impl ChassisCtrlCmd {
 
     /// Enforce safety interlocks against `state`: whenever any lock flag (e-stop, safe key
     /// removed, lift, tilt, rollover, safe bracket removed) or bumper trigger bit is active,
-    /// zeroes `linear_vel`, `angular_vel`, `aux_i16_21` (`knife_height_mm`), and all
-    /// actuator command bytes (`cmd_0a`, `cmd_0c`, `cmd_0e`, `flags_23`, `cmd_26`, `cmd_2d`).
+    /// zeroes `linear_vel`, `angular_vel`, `aux_i16_21` (`knife_height_mm`), all actuator
+    /// command bytes (`cmd_0a`, `cmd_0c`, `cmd_0e`, `flags_23`, `cmd_26`, `cmd_2d`), and
+    /// drops velocity-control mode (`mode_0f = 0`, `flag_0b = 0`, `charge_mos_cmd = 0`) while
+    /// keeping `flag_24 = 1` so an interlock on the dock never forces `MOS_CLOSE`.
     pub fn with_safety_interlock(&self, state: &ChassisState) -> Self {
         let mut out = self.clone();
         out.linear_vel = clamp_vel(out.linear_vel, CHASSIS_MAX_LINEAR_VEL);
@@ -376,6 +503,10 @@ impl ChassisCtrlCmd {
             out.flags_23 = 0;
             out.cmd_26 = 0;
             out.cmd_2d = 0;
+            out.mode_0f = 0;
+            out.flag_0b = 0;
+            out.charge_mos_cmd = 0;
+            out.flag_24 = 1;
         }
         out.raw = out.encode();
         out
@@ -585,6 +716,10 @@ fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
     buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
+fn read_f32_le(buf: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
 fn read_f64_le(buf: &[u8], off: usize) -> f64 {
     f64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
 }
@@ -706,7 +841,10 @@ mod tests {
             assert_eq!(stopped.flags_23, 0);
             assert_eq!(stopped.cmd_26, 0);
             assert_eq!(stopped.cmd_2d, 0);
-            assert_eq!(stopped.charge_mos_cmd, 1);
+            assert_eq!(stopped.mode_0f, 0);
+            assert_eq!(stopped.flag_0b, 0);
+            assert_eq!(stopped.charge_mos_cmd, 0);
+            assert_eq!(stopped.flag_24, 1);
             assert_eq!(stopped.enable, 1);
         }
 
@@ -782,5 +920,96 @@ mod tests {
         let mut corrupt = wire.clone();
         corrupt[15] ^= 0x01;
         assert!(decode_mcu_frame(&corrupt).is_err());
+    }
+
+    #[test]
+    fn idle_drive_charge_states_and_charger_telemetry_decode() {
+        let idle = ChassisCtrlCmd::new_idle(100.0);
+        assert_eq!(idle.mode_0f, 0);
+        assert_eq!(idle.flag_0b, 0);
+        assert_eq!(idle.charge_mos_cmd, 0);
+        assert_eq!(idle.flags_23, 2);
+        assert_eq!(idle.flag_24, 1);
+        assert_eq!(idle.param_27, CHASSIS_PARAM_27_MAX);
+        assert_eq!(idle.flag_2b, 1);
+        assert_eq!(idle.linear_vel, 0.0);
+        assert_eq!(idle.angular_vel, 0.0);
+
+        let drive = ChassisCtrlCmd::new_drive(100.0, 0.25, -0.1)
+            .with_charge_schedule(0, true);
+        assert_eq!(drive.mode_0f, 1);
+        assert_eq!(drive.flag_0b, 1);
+        assert_eq!(drive.charge_mos_cmd, 1);
+        assert_eq!(drive.flags_23, 2);
+        assert_eq!(drive.flag_24, 1);
+        assert_eq!(drive.param_27, 0);
+        assert_eq!(drive.flag_2b, 1);
+
+        let mut st = ChassisState::default();
+        st.charge_state = 0;
+        assert!(!st.is_on_dock_power());
+        assert!(!st.is_actively_charging());
+        for cs in 1..=3 {
+            st.charge_state = cs;
+            assert!(st.is_on_dock_power());
+            assert!(st.is_actively_charging());
+        }
+        for cs in 4..=5 {
+            st.charge_state = cs;
+            assert!(st.is_on_dock_power());
+            assert!(!st.is_actively_charging());
+        }
+
+        let mut info_buf = [0u8; SC8815_CHARGER_INFO_LEN];
+        write_u32_le(&mut info_buf, 0, 123_456);
+        info_buf[4..8].copy_from_slice(&25.5_f32.to_le_bytes());
+        info_buf[8..12].copy_from_slice(&2.5_f32.to_le_bytes());
+        info_buf[12..16].copy_from_slice(&23.7_f32.to_le_bytes());
+        info_buf[16..20].copy_from_slice(&24.1_f32.to_le_bytes());
+        info_buf[20..24].copy_from_slice(&2.7_f32.to_le_bytes());
+        write_u16_le(&mut info_buf, 24, 0xC0C0);
+        info_buf[26] = 2;
+        info_buf[27] = 2;
+        info_buf[28] = 1;
+        let info = Sc8815ChargerInfo::decode(&info_buf).expect("decode 0x78");
+        assert_eq!(info.stamp_ms, 123_456);
+        assert!((info.input_v - 25.5).abs() < 1e-4);
+        assert!((info.input_a - 2.5).abs() < 1e-4);
+        assert!((info.output_v - 23.7).abs() < 1e-4);
+        assert!((info.adin_v - 24.1).abs() < 1e-4);
+        assert!((info.output_a - 2.7).abs() < 1e-4);
+        assert_eq!(info.status_regs, 0xC0C0);
+        assert_eq!(info.charge_state, 2);
+        assert_eq!(info.fsm_state, 2);
+        assert_eq!(info.ic_enabled, 1);
+
+        let mut diag_buf = [0u8; DRV_CHARGE_DIAG_LEN];
+        diag_buf[1] = 0x26;
+        diag_buf[3] = 5;
+        diag_buf[4] = 3;
+        diag_buf[5] = 0;
+        diag_buf[6] = 1;
+        diag_buf[7] = 80;
+        diag_buf[12] = 1;
+        diag_buf[13] = 1;
+        diag_buf[14] = 0;
+        write_u32_le(&mut diag_buf, 15, CHASSIS_PARAM_27_MAX);
+        diag_buf[20] = 23;
+        diag_buf[21] = 28;
+        write_u16_le(&mut diag_buf, 27, 256);
+        write_i16_le(&mut diag_buf, 29, 2690);
+        let diag = DrvChargeDiag::decode(&diag_buf).expect("decode 0x7C");
+        assert_eq!(diag.stop_reason, 0x26);
+        assert_eq!(diag.charge_state, 5);
+        assert_eq!(diag.bms_charge_state, 3);
+        assert_eq!(diag.smart_charge_switch, 1);
+        assert_eq!(diag.soc_threshold, 80);
+        assert_eq!(diag.force_charge_flag, 1);
+        assert_eq!(diag.mos_state, 1);
+        assert_eq!(diag.schedule_remain_s, CHASSIS_PARAM_27_MAX);
+        assert_eq!(diag.soc_raw_bms, 23);
+        assert_eq!(diag.soc_user, 28);
+        assert!((diag.input_v - 25.6).abs() < 1e-4);
+        assert_eq!(diag.bms_current_raw, 2690);
     }
 }
