@@ -64,15 +64,25 @@ async fn rest_api_smoke_test() {
     // Embedded web UI assets
     let (st, html) = http_req(addr, "GET", "/", "").await;
     assert_eq!(st, 200);
-    assert!(String::from_utf8_lossy(&html).contains("libreMotion"));
+    let html_str = String::from_utf8_lossy(&html);
+    assert!(html_str.contains("libreMotion"));
+    assert!(html_str.contains("mobile-nav"));
+    assert!(!html_str.contains('\u{2014}'));
 
     let (st, js) = http_req(addr, "GET", "/app.js", "").await;
     assert_eq!(st, 200);
     assert!(js.len() > 2_000);
+    let js_str = String::from_utf8_lossy(&js);
+    assert!(js_str.contains("setMobileView"));
+    assert!(!js_str.contains('\u{2014}'));
 
     let (st, css) = http_req(addr, "GET", "/styles.css", "").await;
     assert_eq!(st, 200);
     assert!(css.len() > 1_000);
+    let css_str = String::from_utf8_lossy(&css);
+    assert!(css_str.contains("100dvh"));
+    assert!(css_str.contains("touch-action: none"));
+    assert!(!css_str.contains('\u{2014}'));
 
     // /api/status
     let (st, status_bytes) = http_req(addr, "GET", "/api/status", "").await;
