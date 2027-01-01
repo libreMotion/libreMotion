@@ -2060,6 +2060,8 @@ pub async fn handle_inbound_luba_with_ctx(
         }
 
         // MctlNav.NavPlanJobSet (11, 40)
+        // Stock `agilex_navigation` + `libagl_capi.so`: field 1 is `pver`, field 2 is `subCmd`
+        // (1=add, 2=read, 3=delete, 4=edit/toggle), field 20 is `planSwitch` (0=enabled, !=0=deactivated).
         (11, 40) => {
             let mut sub_cmd = 0i32;
             let mut plan_id = String::new();
@@ -2067,12 +2069,12 @@ pub async fn handle_inbound_luba_with_ctx(
             let mut task_name = String::new();
             let mut trigger_time = String::new();
             let mut week_str = String::new();
-            let mut valid = true;
-            let mut knife_h = 55i32;
+            let mut plan_switch_in: Option<i32> = None;
+            let mut knife_h_in: Option<i32> = None;
+            let mut speed_in: Option<f32> = None;
             let mut sr = PbReader::new(sub_bytes);
             while let Ok(Some((f, v))) = sr.next_field() {
                 match f {
-                    1 => valid = v.as_i32().unwrap_or(1) != 0,
                     2 => sub_cmd = v.as_i32().unwrap_or(0),
                     5 => plan_id = v.as_str().unwrap_or("").to_string(),
                     6 => task_name = v.as_str().unwrap_or("").to_string(),
@@ -2099,8 +2101,9 @@ pub async fn handle_inbound_luba_with_ctx(
                             }
                         }
                     }
-                    14 | 15 => knife_h = v.as_i32().unwrap_or(55),
-                    20 => valid = v.as_i32().unwrap_or(1) != 0,
+                    14 | 15 => knife_h_in = v.as_i32(),
+                    20 => plan_switch_in = v.as_i32(),
+                    26 => speed_in = v.as_f32(),
                     27 => {
                         if let Some(s) = v.as_str() {
                             if !s.is_empty() {
@@ -2175,14 +2178,10 @@ pub async fn handle_inbound_luba_with_ctx(
                         .and_then(|p| p.get("edgeMode"))
                         .and_then(Value::as_i64)
                         .unwrap_or(4) as i32;
-                    let plan_switch = if val
-                        .get("validFlag")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true)
-                    {
-                        1
-                    } else {
+                    let plan_switch = if libremotion_map::is_subtask_schedule_enabled(&val) {
                         0
+                    } else {
+                        1
                     };
                     let ch_width = rcp
                         .and_then(|p| p.get("channelWidth"))
@@ -2252,18 +2251,56 @@ pub async fn handle_inbound_luba_with_ctx(
                 return out;
             }
             let effective_id = if !task_id.is_empty() {
-                task_id
+                task_id.clone()
             } else {
-                plan_id
+                plan_id.clone()
             };
-            let mut week_arr: Vec<i64> = week_str
+            if sub_cmd == 3 {
+                let mut guard = backend.lock().await;
+                let g = guard.garden_mut();
+                g.task_schedule.subtasks.retain(|k, val| {
+                    if !k.starts_with("subtask") {
+                        return true;
+                    }
+                    let tid = val.get("taskId").and_then(Value::as_str).unwrap_or("");
+                    let pid = val.get("planId").and_then(Value::as_str).unwrap_or("");
+                    let match_tid = !effective_id.is_empty() && tid == effective_id;
+                    let match_pid = !plan_id.is_empty() && pid == plan_id;
+                    !(match_tid || match_pid)
+                });
+                let total = g
+                    .task_schedule
+                    .subtasks
+                    .keys()
+                    .filter(|k| k.starts_with("subtask"))
+                    .count();
+                g.task_schedule.total_schedule_num = total;
+                for (i, occ) in g.task_schedule.schedule_occupy_array.iter_mut().enumerate() {
+                    *occ = g.task_schedule.subtasks.contains_key(&format!("subtask{}", i));
+                }
+                let _ = g.save_schedules();
+                let mut ack = PbWriter::new();
+                ack.int32(1, 0);
+                ack.int32(2, 40);
+                ack.int32(3, 0);
+                let mut nav = PbWriter::new();
+                nav.message(57, &ack);
+                return vec![wrap_luba(
+                    MSG_TYPE_NAV,
+                    DEV_MAINCTL,
+                    sender,
+                    MSG_ATTR_RESP,
+                    seqs,
+                    11,
+                    &nav,
+                )];
+            }
+            let week_arr: Vec<i64> = week_str
                 .split([',', ' '])
                 .filter_map(|s| s.trim().parse::<i64>().ok())
                 .filter(|d| (0..=7).contains(d))
                 .collect();
-            if week_arr.is_empty() {
-                week_arr = vec![1, 2, 3, 4, 5, 6, 7];
-            }
+            let plan_switch_val = if plan_switch_in.unwrap_or(0) == 0 { 0 } else { 1 };
             {
                 let mut guard = backend.lock().await;
                 let g = guard.garden_mut();
@@ -2273,35 +2310,87 @@ pub async fn handle_inbound_luba_with_ctx(
                     .keys()
                     .filter(|k| k.starts_with("subtask"))
                     .count();
-                let id = if effective_id.is_empty() {
-                    (next_idx + 1).to_string()
-                } else {
-                    effective_id.clone()
-                };
-                let key = g
+                let matched_key = g
                     .task_schedule
                     .subtasks
                     .iter()
                     .find(|(k, val)| {
-                        k.starts_with("subtask")
-                            && val.get("taskId").and_then(Value::as_str) == Some(id.as_str())
-                    })
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_else(|| format!("subtask{}", next_idx));
-                g.task_schedule.subtasks.insert(
-                    key,
-                    json!({
-                        "taskId": id,
-                        "taskName": if task_name.is_empty() { format!("Task {}", id) } else { task_name },
-                        "triggerTime": if trigger_time.is_empty() { "08:00".to_string() } else { trigger_time },
-                        "validFlag": valid,
-                        "weekArray": week_arr,
-                        "requestCoverageParam": {
-                            "knifeHeight": knife_h.clamp(20, 70),
-                            "speed": 0.4
+                        if !k.starts_with("subtask") {
+                            return false;
                         }
-                    }),
-                );
+                        let tid_match = !task_id.is_empty()
+                            && val.get("taskId").and_then(Value::as_str) == Some(task_id.as_str());
+                        let pid_match = !plan_id.is_empty()
+                            && val.get("planId").and_then(Value::as_str) == Some(plan_id.as_str());
+                        let eff_match = !effective_id.is_empty()
+                            && val.get("taskId").and_then(Value::as_str)
+                                == Some(effective_id.as_str());
+                        tid_match || pid_match || eff_match
+                    })
+                    .map(|(k, _)| k.clone());
+                let key = matched_key
+                    .clone()
+                    .unwrap_or_else(|| format!("subtask{}", next_idx));
+                let mut entry = g
+                    .task_schedule
+                    .subtasks
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let id = if effective_id.is_empty() {
+                            (next_idx + 1).to_string()
+                        } else {
+                            effective_id.clone()
+                        };
+                        json!({
+                            "taskId": id,
+                            "taskName": if task_name.is_empty() { format!("Task {}", id) } else { task_name.clone() },
+                            "triggerTime": if trigger_time.is_empty() { "08:00".to_string() } else { trigger_time.clone() },
+                            "validFlag": true,
+                            "weekArray": if week_arr.is_empty() { vec![1, 2, 3, 4, 5, 6, 7] } else { week_arr.clone() },
+                            "requestCoverageParam": {
+                                "knifeHeight": 55,
+                                "speed": 0.4,
+                                "planSwitch": plan_switch_val,
+                            }
+                        })
+                    });
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("validFlag".to_string(), json!(true));
+                    if sub_cmd != 0 {
+                        obj.insert("subCmd".to_string(), json!(sub_cmd));
+                    }
+                    if !plan_id.is_empty() && matched_key.is_none() {
+                        obj.insert("planId".to_string(), json!(plan_id));
+                    }
+                    if !task_id.is_empty() && matched_key.is_none() {
+                        obj.insert("taskId".to_string(), json!(task_id));
+                    }
+                    if !task_name.is_empty() {
+                        obj.insert("taskName".to_string(), json!(task_name));
+                    }
+                    if !trigger_time.is_empty() {
+                        obj.insert("triggerTime".to_string(), json!(trigger_time));
+                    }
+                    if !week_arr.is_empty() {
+                        obj.insert("weekArray".to_string(), json!(week_arr));
+                    }
+                    let rcp_val = obj
+                        .entry("requestCoverageParam".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(rcp_obj) = rcp_val.as_object_mut() {
+                        rcp_obj.insert("planSwitch".to_string(), json!(plan_switch_val));
+                        if let Some(kh) = knife_h_in {
+                            rcp_obj.insert("knifeHeight".to_string(), json!(kh.clamp(20, 70)));
+                        }
+                        if let Some(sp) = speed_in {
+                            if sp.is_finite() && sp > 0.05 {
+                                rcp_obj.insert("speed".to_string(), json!(sp.clamp(0.2, 0.6)));
+                            }
+                        }
+                    }
+                }
+                g.task_schedule.subtasks.insert(key.clone(), entry);
                 let total = g
                     .task_schedule
                     .subtasks
@@ -2311,6 +2400,17 @@ pub async fn handle_inbound_luba_with_ctx(
                 g.task_schedule.total_schedule_num = total;
                 g.task_schedule.max_schedule_index =
                     g.task_schedule.max_schedule_index.max(total.saturating_sub(1));
+                if let Some(slot_idx) = key
+                    .strip_prefix("subtask")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    if g.task_schedule.schedule_occupy_array.len() <= slot_idx {
+                        g.task_schedule
+                            .schedule_occupy_array
+                            .resize(slot_idx + 1, false);
+                    }
+                    g.task_schedule.schedule_occupy_array[slot_idx] = true;
+                }
                 let _ = g.save_schedules();
             }
             let mut ack = PbWriter::new();
@@ -4562,6 +4662,56 @@ mod tests {
         assert_eq!(sch_name, "Aufgabe-1");
         assert_eq!(sch_hashes, zone_vh.to_le_bytes().to_vec());
         assert_eq!(backend.lock().await.garden().task_schedule.subtasks.len(), 1);
+
+        // Toggle planSwitch via (11, 40) sub_cmd=4 preserving existing fields.
+        {
+            let mut guard = backend.lock().await;
+            let s0 = guard.garden_mut().task_schedule.subtasks.get_mut("subtask0").unwrap();
+            s0["requestCoverageParam"]["planSwitch"] = json!(1);
+        }
+        let rsp_off = handle_inbound_luba(&raw_sch, TransportSource::CloudMqtt, &creds, true, &backend).await;
+        let (_, off_body) = read_sub_msg(&rsp_off[0], 11, 40).expect("NavPlanJobSet off read");
+        let mut off_ps = -1;
+        let mut sr_off = PbReader::new(&off_body);
+        while let Ok(Some((f, v))) = sr_off.next_field() {
+            if f == 20 {
+                off_ps = v.as_i32().unwrap_or(-1);
+            }
+        }
+        assert_eq!(off_ps, 1);
+
+        let mut tog_on = PbWriter::new();
+        tog_on.int32(2, 4);
+        tog_on.string(9, "17799530517622627164");
+        tog_on.int32(20, 0);
+        let mut nav_on = PbWriter::new();
+        nav_on.message(40, &tog_on);
+        let raw_on = wrap_inbound(MSG_TYPE_NAV, 11, &nav_on, 27);
+        let _ = handle_inbound_luba(&raw_on, TransportSource::CloudMqtt, &creds, true, &backend).await;
+        {
+            let guard = backend.lock().await;
+            let s0 = guard.garden().task_schedule.subtasks.get("subtask0").unwrap();
+            assert_eq!(s0["validFlag"].as_bool(), Some(true));
+            assert_eq!(s0["requestCoverageParam"]["planSwitch"].as_i64(), Some(0));
+            assert_eq!(s0["requestCoverageParam"]["knifeHeight"].as_i64(), Some(70));
+            assert!(libremotion_map::is_subtask_schedule_enabled(s0));
+        }
+
+        let mut tog_off = PbWriter::new();
+        tog_off.int32(2, 4);
+        tog_off.string(9, "17799530517622627164");
+        tog_off.int32(20, 1);
+        let mut nav_off = PbWriter::new();
+        nav_off.message(40, &tog_off);
+        let raw_off = wrap_inbound(MSG_TYPE_NAV, 11, &nav_off, 28);
+        let _ = handle_inbound_luba(&raw_off, TransportSource::CloudMqtt, &creds, true, &backend).await;
+        {
+            let guard = backend.lock().await;
+            let s0 = guard.garden().task_schedule.subtasks.get("subtask0").unwrap();
+            assert_eq!(s0["validFlag"].as_bool(), Some(true));
+            assert_eq!(s0["requestCoverageParam"]["planSwitch"].as_i64(), Some(1));
+            assert!(!libremotion_map::is_subtask_schedule_enabled(s0));
+        }
 
         // (11, 41) sub_cmd=2 quiet hours read query (default and field_7=99)
         let mut qh_req = PbWriter::new();

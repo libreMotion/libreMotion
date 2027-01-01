@@ -369,7 +369,7 @@ class LibreMotionMowerCard extends HTMLElement {
       if (k.startsWith("subtask") && v && typeof v === "object") {
         subs.push({
           key: k,
-          validFlag: Boolean(v.validFlag),
+          validFlag: Boolean(v.validFlag) && (typeof v.requestCoverageParam?.planSwitch === "number" ? v.requestCoverageParam.planSwitch === 0 : true),
           triggerTime: v.triggerTime || "08:00",
           weekArray: Array.isArray(v.weekArray) ? v.weekArray.map(Number) : [1, 3, 5],
           knifeHeight: Number(v.requestCoverageParam?.knifeHeight ?? 55),
@@ -1567,15 +1567,23 @@ class LibreMotionMowerCard extends HTMLElement {
     this.shadowRoot.getElementById("sched-save").onclick = async () => {
       const payload = {
         maxScheduleIndex: Math.max(0, this._schedulesDraft.length - 1),
-        scheduleOccupyArray: this._schedulesDraft.map((s) => s.validFlag),
+        scheduleOccupyArray: this._schedulesDraft.map(() => true),
         totalScheduleNum: this._schedulesDraft.length,
       };
       this._schedulesDraft.forEach((s, i) => {
+        const existing = this._full?.schedules?.[s.key] || {};
+        const existingRcp = existing.requestCoverageParam || {};
         payload[`subtask${i}`] = {
-          validFlag: s.validFlag,
+          ...existing,
+          validFlag: true,
           triggerTime: s.triggerTime,
           weekArray: s.weekArray,
-          requestCoverageParam: { knifeHeight: s.knifeHeight, speed: s.speed },
+          requestCoverageParam: {
+            ...existingRcp,
+            knifeHeight: s.knifeHeight,
+            speed: s.speed,
+            planSwitch: s.validFlag ? 0 : 1,
+          },
         };
       });
       const res = await this._callEsp("libremotion_save_schedules", { kind: "schedules", payload_json: JSON.stringify(payload) }, true);

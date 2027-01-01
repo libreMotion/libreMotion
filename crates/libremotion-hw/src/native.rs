@@ -1827,7 +1827,7 @@ impl HardwareBackend for NativeHardwareBackend {
         if st.error_code == 0 && st.error_message.is_empty() {
             if let Some(temp_c) = self.is_cold_charge_inhibit(st.battery_pct) {
                 st.error_message = format!(
-                    "BMS cold-pack charge inhibit ({:.1} C < 5.0 C); auto-retries every 5 min",
+                    "BMS cold-pack charge inhibit ({:.1} C <= 5.5 C); auto-retries every 5 min",
                     temp_c
                 );
             }

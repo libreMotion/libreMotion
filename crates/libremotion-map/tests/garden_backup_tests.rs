@@ -1,7 +1,8 @@
 use libremotion_map::{
-    atomic_write_json, build_bev_analysis, compile_proposed_map_diff, optimize_garden_boundaries,
-    plan_coverage, point_in_polygon, polygon_is_simple, render_map_png, AutoMapVlmDecision,
-    ElementsFile, GardenMap, PlanOptions, PointCloud, RenderOptions, RobotMarker,
+    atomic_write_json, build_bev_analysis, compile_proposed_map_diff, is_subtask_schedule_enabled,
+    optimize_garden_boundaries, plan_coverage, point_in_polygon, polygon_is_simple, render_map_png,
+    AutoMapVlmDecision, ElementsFile, GardenMap, PlanOptions, PointCloud, RenderOptions,
+    RobotMarker,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -32,6 +33,16 @@ fn parses_real_garden_backup_and_roundtrips_zones() {
     assert!(garden.total_lawn_area_m2() > 50.0);
     assert!(garden.charger_pose.charge_pos_0.qw > 0.9);
     assert!(garden.task_schedule.total_schedule_num >= 1);
+    let sub0 = garden
+        .task_schedule
+        .subtasks
+        .get("subtask0")
+        .expect("subtask0 present in garden backup");
+    // Real Nov 2 backup has validFlag=true and planSwitch=1 (deactivated in stock Mammotion).
+    assert!(!is_subtask_schedule_enabled(sub0));
+    let mut enabled_sub0 = sub0.clone();
+    enabled_sub0["requestCoverageParam"]["planSwitch"] = serde_json::json!(0);
+    assert!(is_subtask_schedule_enabled(&enabled_sub0));
     assert!(garden
         .user_system_param
         .params

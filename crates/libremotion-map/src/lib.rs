@@ -11,12 +11,12 @@ pub use automap::{
     ProposedMapDiff, VlmEdgeDecision, VlmObstacleDecision, ZoneOptimizationMetrics,
 };
 pub use garden::{
-    atomic_write_json, BackupBundle, ChargerPose, ChargerPoseFile, ConnectRoad, ConnectRoadFile,
-    CorridorFile, ElementEntry, ElementsFile, ElementsHashMapping, ExtendedMapMeta, GardenMap,
-    GpsAnchor, LocalizationFile, LocalizationPose, MapDataFile, MapDataTrajectory, MapError,
-    MaskInfo, NoMowerPeriodFile, RasterMap, TaskScheduleFile, UserParamEntry, UserSystemParamFile,
-    WorkReportSummary, DEFAULT_GPS_ANCHOR_HEADING_DEG, DEFAULT_GPS_ANCHOR_LAT,
-    DEFAULT_GPS_ANCHOR_LON,
+    atomic_write_json, is_subtask_schedule_enabled, BackupBundle, ChargerPose, ChargerPoseFile,
+    ConnectRoad, ConnectRoadFile, CorridorFile, ElementEntry, ElementsFile, ElementsHashMapping,
+    ExtendedMapMeta, GardenMap, GpsAnchor, LocalizationFile, LocalizationPose, MapDataFile,
+    MapDataTrajectory, MapError, MaskInfo, NoMowerPeriodFile, RasterMap, TaskScheduleFile,
+    UserParamEntry, UserSystemParamFile, WorkReportSummary, DEFAULT_GPS_ANCHOR_HEADING_DEG,
+    DEFAULT_GPS_ANCHOR_LAT, DEFAULT_GPS_ANCHOR_LON,
 };
 pub use geometry::{
     bbox, inset_polygon_per_edge, normalize_ccw, plan_corridor_path, plan_coverage,

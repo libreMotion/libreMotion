@@ -932,11 +932,7 @@ async fn maybe_trigger_scheduled_task(
             if !k.starts_with("subtask") {
                 return None;
             }
-            let valid = val
-                .get("validFlag")
-                .map(|v| v.as_bool().unwrap_or_else(|| v.as_i64().unwrap_or(0) != 0))
-                .unwrap_or(false);
-            if !valid {
+            if !libremotion_map::is_subtask_schedule_enabled(val) {
                 return None;
             }
             let trig = val.get("triggerTime").and_then(|v| v.as_str())?.trim();
@@ -954,11 +950,6 @@ async fn maybe_trigger_scheduled_task(
                 return None;
             }
             let cov = val.get("requestCoverageParam");
-            if let Some(ps) = cov.and_then(|c| c.get("planSwitch")).and_then(|x| x.as_i64()) {
-                if ps == 0 {
-                    return None;
-                }
-            }
             let kh = cov
                 .and_then(|c| c.get("knifeHeight"))
                 .and_then(|x| x.as_i64());

@@ -889,7 +889,8 @@
       const sub = document.createElement("div");
       sub.className = "sched-sub mono";
       const kh = (task.requestCoverageParam && task.requestCoverageParam.knifeHeight) || "--";
-      sub.textContent = `${task.triggerTime || "--:--"} | ${kh} mm | ${task.validFlag ? "ON" : "OFF"}`;
+      const enabled = Boolean(task.validFlag) && (!(task.requestCoverageParam && typeof task.requestCoverageParam.planSwitch === "number") || task.requestCoverageParam.planSwitch === 0);
+      sub.textContent = `${task.triggerTime || "--:--"} | ${kh} mm | ${enabled ? "ON" : "OFF"}`;
       info.appendChild(title);
       info.appendChild(sub);
 
@@ -898,9 +899,11 @@
       controls.style.gap = "4px";
       const tog = document.createElement("button");
       tog.className = "btn btn-sm";
-      tog.textContent = task.validFlag ? "Off" : "On";
+      tog.textContent = enabled ? "Off" : "On";
       tog.onclick = async () => {
-        task.validFlag = !task.validFlag;
+        task.validFlag = true;
+        task.requestCoverageParam = task.requestCoverageParam || {};
+        task.requestCoverageParam.planSwitch = enabled ? 1 : 0;
         await saveSchedules();
       };
       const del = document.createElement("button");
@@ -1512,6 +1515,7 @@
       requestCoverageParam: {
         knifeHeight: parseInt($("sched-height").value, 10) || 55,
         speed: parseFloat($("set-speed").value) || 0.4,
+        planSwitch: 0,
       },
     };
     ts.totalScheduleNum = nextIdx + 1;

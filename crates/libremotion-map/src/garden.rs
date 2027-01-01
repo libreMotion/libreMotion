@@ -474,6 +474,27 @@ pub struct TaskScheduleFile {
     pub subtasks: BTreeMap<String, Value>,
 }
 
+/// Stock Mammotion schedule active check (`agilex_navigation` `0x7879ec`, `0x808a38`, `0x5135d4`):
+/// `validFlag` marks an occupied slot (`true` even when deactivated in the Mammotion App),
+/// while `requestCoverageParam.planSwitch` controls the toggle (`0` = enabled, `!= 0` = deactivated).
+pub fn is_subtask_schedule_enabled(val: &Value) -> bool {
+    let slot_valid = val
+        .get("validFlag")
+        .map(|v| v.as_bool().unwrap_or_else(|| v.as_i64().unwrap_or(0) != 0))
+        .unwrap_or(false);
+    if !slot_valid {
+        return false;
+    }
+    match val
+        .get("requestCoverageParam")
+        .and_then(|c| c.get("planSwitch"))
+        .and_then(|x| x.as_i64().or_else(|| x.as_bool().map(|b| if b { 1 } else { 0 })))
+    {
+        Some(ps) => ps == 0,
+        None => true,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NoMowerPeriodFile {
     #[serde(rename = "totalNoTaskTimeNum", default)]
