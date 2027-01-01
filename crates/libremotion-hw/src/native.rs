@@ -23,7 +23,7 @@ use crate::mcu_uart::{
     DEV_INFO_IOT_DEVICE_SECRET, DEV_INFO_IOT_PRODUCT_KEY, DEV_INFO_IOT_PRODUCT_SECRET,
     MCU_PING_MAGIC_BYTE, MSG_TYPE_DEV_INFO_GET, MSG_TYPE_HEADLAMP_CTRL_MULTIMODE,
     MSG_TYPE_MCU_PING, MSG_TYPE_MCU_POWEROFF_INFORM, MSG_TYPE_MCU_RESET_NOTICE,
-    MSG_TYPE_MSGBUS_HEARTBEAT, SUB_CMD_HEARTBEAT_REQ, SUB_CMD_MCU_PING,
+    MSG_TYPE_MSGBUS_HEARTBEAT, SUB_CMD_HEARTBEAT_REQ, SUB_CMD_MCU_PING, DEFAULT_MCU_LOG_UART,
 };
 use crate::models::{default_mower_model, MowerModelProfile};
 use crate::sim::SimulationBackend;
@@ -57,6 +57,7 @@ pub const DEFAULT_FALLBACK_DEVNAME_PATH: &str = "/userdata/devname";
 pub struct NativeHardwareConfig {
     pub model: &'static MowerModelProfile,
     pub mcu_uart: PathBuf,
+    pub mcu_log_uart: PathBuf,
     pub mcu_baud: u32,
     pub lidar_primary: PathBuf,
     pub lidar_secondary: PathBuf,
@@ -75,6 +76,7 @@ impl Default for NativeHardwareConfig {
         Self {
             model: default_mower_model(),
             mcu_uart: PathBuf::from(DEFAULT_MCU_DATA_UART),
+            mcu_log_uart: PathBuf::from(DEFAULT_MCU_LOG_UART),
             mcu_baud: DEFAULT_MCU_BAUD,
             lidar_primary: PathBuf::from(DEFAULT_LIDAR_PORT_PRIMARY),
             lidar_secondary: PathBuf::from(DEFAULT_LIDAR_PORT_SECONDARY),
@@ -214,6 +216,88 @@ impl AutoHeadlampController {
     }
 }
 
+/// Parsed BMS summary from `/dev/ttyS3` `blms_handler` log lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BmsLogTelemetry {
+    pub vol_v: f32,
+    pub current_a: f32,
+    pub raw_soc_pct: f32,
+    pub temp_c: f32,
+}
+
+/// Parsed SC8815 summary from `/dev/ttyS3` `sc8815_charger_info_log` lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sc8815LogTelemetry {
+    pub input_v: f32,
+    pub input_a: f32,
+    pub output_v: f32,
+    pub output_a: f32,
+    pub st0: u8,
+    pub st1: u8,
+    pub adin_v: f32,
+}
+
+fn parse_kv_f32(s: &str, key: &str) -> Option<f32> {
+    let start = s.find(key)? + key.len();
+    let rest = &s[start..];
+    let end = rest.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(rest.len());
+    rest[..end].trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_kv_hex_u8(s: &str, key: &str) -> Option<u8> {
+    let start = s.find(key)? + key.len();
+    let rest = &s[start..];
+    let end = rest.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(rest.len());
+    let tok = rest[..end].trim().trim_start_matches("0x").trim_start_matches("0X");
+    u8::from_str_radix(tok, 16).ok()
+}
+
+pub fn parse_bms_log_line(line: &str) -> Option<BmsLogTelemetry> {
+    let idx = line.find("BATTERY vol:")?;
+    let body = &line[idx..];
+    let vol_v = parse_kv_f32(body, "vol:")?;
+    let current_a = parse_kv_f32(body, "cur:")?;
+    let raw_soc_pct = parse_kv_f32(body, "soc:")?;
+    let raw_t = parse_kv_f32(body, "temperature:")?;
+    // STM32H5/BMS logs divide degrees C by 100 (`0.03` = 3.0 C, `0.11` = 11.0 C).
+    let temp_c = if raw_t.abs() < 1.5 { raw_t * 100.0 } else { raw_t };
+    Some(BmsLogTelemetry {
+        vol_v,
+        current_a,
+        raw_soc_pct,
+        temp_c,
+    })
+}
+
+pub fn parse_sc8815_log_line(line: &str) -> Option<Sc8815LogTelemetry> {
+    if !line.contains("sc8815_charger_info_log") {
+        return None;
+    }
+    let idx = line.find("IV = ")?;
+    let body = &line[idx..];
+    Some(Sc8815LogTelemetry {
+        input_v: parse_kv_f32(body, "IV = ")?,
+        input_a: parse_kv_f32(body, "IC = ")?,
+        output_v: parse_kv_f32(body, "OV = ")?,
+        output_a: parse_kv_f32(body, "OC = ")?,
+        st0: parse_kv_hex_u8(body, "st0 = ")?,
+        st1: parse_kv_hex_u8(body, "st1 = ")?,
+        adin_v: parse_kv_f32(body, "adin = ")?,
+    })
+}
+
+pub fn parse_chg_event_line(line: &str) -> Option<String> {
+    let idx = line.find("CHG:[sc8815_charge_controller_on_off_switch")?;
+    let rest = &line[idx..];
+    let after = rest.find("] ")? + 2;
+    let msg = rest[after..].trim();
+    if msg.is_empty() {
+        None
+    } else {
+        Some(msg.to_string())
+    }
+}
+
 /// Pure-source hardware backend speaking directly to STM32H5 UART (`/dev/ttyS2`),
 /// RoboSense AiryLite AK1 (`/dev/ttyS1`, `/dev/ttyS7`), ICM-42688 (`/dev/imu_icm42688`),
 /// and Horizon X5 V4L2 (`/dev/vin0_cap`) with zero reliance on vendor binaries.
@@ -221,6 +305,7 @@ pub struct NativeHardwareBackend {
     model: &'static MowerModelProfile,
     shadow: SimulationBackend,
     mcu_port: Option<File>,
+    mcu_log_port: Option<File>,
     lidar_channels: Vec<LidarPortChannel>,
     imu_present: bool,
     imu_rx: Option<Receiver<ImuReading>>,
@@ -251,6 +336,12 @@ pub struct NativeHardwareBackend {
     last_maintain: Option<MaintainData>,
     last_sc8815_info: Option<Sc8815ChargerInfo>,
     last_charge_diag: Option<DrvChargeDiag>,
+    mcu_log_decoder: McuFrameDecoder,
+    mcu_log_line_buf: String,
+    mcu_log_frames_rx: u64,
+    last_bms_log: Option<BmsLogTelemetry>,
+    last_sc8815_log: Option<Sc8815LogTelemetry>,
+    last_chg_event: Option<String>,
     ekf: EkfPoseEstimator,
     shield: ObstacleShield,
     navigator: AutonomousNavigator,
@@ -313,6 +404,13 @@ impl NativeHardwareBackend {
             }
         } else {
             missing.push(format!("MCU UART {} absent", cfg.mcu_uart.display()));
+            None
+        };
+
+        // Optional mcu-log UART (`/dev/ttyS3`) carries BMS and SC8815 diagnostic log frames.
+        let mcu_log_port = if cfg.mcu_log_uart.exists() {
+            open_raw_uart(&cfg.mcu_log_uart, cfg.mcu_baud).ok()
+        } else {
             None
         };
 
@@ -384,6 +482,7 @@ impl NativeHardwareBackend {
             model: cfg.model,
             shadow: SimulationBackend::new(garden),
             mcu_port,
+            mcu_log_port,
             lidar_channels,
             imu_present,
             imu_rx,
@@ -414,6 +513,12 @@ impl NativeHardwareBackend {
             last_maintain: None,
             last_sc8815_info: None,
             last_charge_diag: None,
+            mcu_log_decoder: McuFrameDecoder::default(),
+            mcu_log_line_buf: String::new(),
+            mcu_log_frames_rx: 0,
+            last_bms_log: None,
+            last_sc8815_log: None,
+            last_chg_event: None,
             ekf: EkfPoseEstimator::new(init_pose),
             shield: ObstacleShield::new(cfg.model.to_obstacle_shield_config()),
             navigator: AutonomousNavigator::new(cfg.model.to_navigator_config()),
@@ -993,6 +1098,47 @@ impl NativeHardwareBackend {
         }
     }
 
+    fn process_mcu_log_bytes(&mut self, bytes: &[u8]) {
+        let frames = self.mcu_log_decoder.push(bytes);
+        self.mcu_log_frames_rx += frames.len() as u64;
+        for frame in frames {
+            // sub_cmd 0x02 carries RTK NMEA; other sub_cmds carry `mcu_system` log text.
+            if frame.sub_cmd == 2 {
+                continue;
+            }
+            let chunk = String::from_utf8_lossy(&frame.payload);
+            self.mcu_log_line_buf.push_str(&chunk);
+            while let Some(pos) = self.mcu_log_line_buf.find('\n') {
+                let line = self.mcu_log_line_buf[..pos].trim_end_matches('\r').to_string();
+                self.mcu_log_line_buf.drain(..=pos);
+                if let Some(bms) = parse_bms_log_line(&line) {
+                    self.last_bms_log = Some(bms);
+                } else if let Some(sc) = parse_sc8815_log_line(&line) {
+                    self.last_sc8815_log = Some(sc);
+                } else if let Some(ev) = parse_chg_event_line(&line) {
+                    self.last_chg_event = Some(ev);
+                }
+            }
+            if self.mcu_log_line_buf.len() > 2048 {
+                let keep = self.mcu_log_line_buf.len() - 1024;
+                self.mcu_log_line_buf.drain(..keep);
+            }
+        }
+    }
+
+    fn is_cold_charge_inhibit(&self, user_soc_pct: f32) -> Option<f32> {
+        if self.chassis_states_rx == 0
+            || self.last_chassis_state.charge_state != 5
+            || user_soc_pct >= 90.0
+        {
+            return None;
+        }
+        self.last_bms_log
+            .as_ref()
+            .filter(|b| b.temp_c <= 5.5 && b.current_a < 0.25)
+            .map(|b| b.temp_c)
+    }
+
     fn drain_imu(&mut self) {
         let stationary = self.is_stationary();
         let Some(ref rx) = self.imu_rx else {
@@ -1052,6 +1198,19 @@ impl NativeHardwareBackend {
         }
         for chunk in rx_chunks {
             self.process_mcu_bytes(&chunk, dt_secs);
+        }
+
+        let mut log_chunks: Vec<Vec<u8>> = Vec::new();
+        if let Some(ref mut port) = self.mcu_log_port {
+            for _ in 0..8 {
+                match port.read(&mut buf) {
+                    Ok(n) if n > 0 => log_chunks.push(buf[..n].to_vec()),
+                    _ => break,
+                }
+            }
+        }
+        for chunk in log_chunks {
+            self.process_mcu_log_bytes(&chunk);
         }
 
         let mut completed_scans = Vec::new();
@@ -1541,11 +1700,6 @@ impl HardwareBackend for NativeHardwareBackend {
                     .unwrap_or((self.last_chassis_state.rc_lin, self.last_chassis_state.rc_ang));
                 st.ground_speed_mps = (v_lin.abs() as f32 * 1000.0).round() / 1000.0;
             }
-            if let Some(ref info) = self.last_sc8815_info {
-                if info.output_v.is_finite() && info.output_v > 12.0 && info.output_v < 30.0 {
-                    st.battery_voltage = (info.output_v * 100.0).round() / 100.0;
-                }
-            }
             st.localization_confidence = (self.ekf.confidence() * 1000.0).round() / 1000.0;
             st.cross_track_error_m = (self.last_cte_m * 1000.0).round() / 1000.0;
             if self.last_nearest_obstacle_m.is_finite() {
@@ -1564,6 +1718,27 @@ impl HardwareBackend for NativeHardwareBackend {
         }
         if let Some(pct) = self.last_valid_battery_pct {
             st.battery_pct = pct;
+        }
+        if let Some(ref bms) = self.last_bms_log {
+            if bms.vol_v.is_finite() && bms.vol_v > 12.0 && bms.vol_v < 30.0 {
+                st.battery_voltage = (bms.vol_v * 100.0).round() / 100.0;
+            }
+        } else if let Some(ref sc) = self.last_sc8815_log {
+            if sc.output_v.is_finite() && sc.output_v > 12.0 && sc.output_v < 30.0 {
+                st.battery_voltage = (sc.output_v * 100.0).round() / 100.0;
+            }
+        } else if let Some(ref info) = self.last_sc8815_info {
+            if info.output_v.is_finite() && info.output_v > 12.0 && info.output_v < 30.0 {
+                st.battery_voltage = (info.output_v * 100.0).round() / 100.0;
+            }
+        }
+        if st.error_code == 0 && st.error_message.is_empty() {
+            if let Some(temp_c) = self.is_cold_charge_inhibit(st.battery_pct) {
+                st.error_message = format!(
+                    "BMS cold-pack charge inhibit ({:.1} C < 5.0 C); auto-retries every 5 min",
+                    temp_c
+                );
+            }
         }
         st.has_interrupted_task = st.has_interrupted_task || self.active_checkpoint.is_some();
         if let Some(ref reason) = self.mcu_poweroff_reason {
@@ -2238,6 +2413,29 @@ impl HardwareBackend for NativeHardwareBackend {
                     "lidar_imu_timelag_s": self.lidar_calib.as_ref().map(|l| l.lidar_t_imu_timelag),
                 }),
             );
+            let cold_charge_inhibit = self
+                .is_cold_charge_inhibit(self.last_valid_battery_pct.unwrap_or(100.0))
+                .is_some();
+            let bms_json = self.last_bms_log.as_ref().map(|bms| {
+                serde_json::json!({
+                    "vol_v": bms.vol_v,
+                    "current_a": bms.current_a,
+                    "raw_soc_pct": bms.raw_soc_pct,
+                    "temp_c": bms.temp_c,
+                    "cold_charge_inhibit": cold_charge_inhibit,
+                })
+            });
+            let sc8815_log_json = self.last_sc8815_log.as_ref().map(|sc| {
+                serde_json::json!({
+                    "input_v": sc.input_v,
+                    "input_a": sc.input_a,
+                    "output_v": sc.output_v,
+                    "output_a": sc.output_a,
+                    "st0": sc.st0,
+                    "st1": sc.st1,
+                    "adin_v": sc.adin_v,
+                })
+            });
             let sc8815_json = self.last_sc8815_info.as_ref().map(|info| {
                 serde_json::json!({
                     "input_v": info.input_v,
@@ -2274,6 +2472,7 @@ impl HardwareBackend for NativeHardwareBackend {
                 serde_json::json!({
                     "devices_ready": self.devices_ready(),
                     "mcu_frames_rx": self.mcu_frames_rx,
+                    "mcu_log_frames_rx": self.mcu_log_frames_rx,
                     "mcu_frames_tx": self.mcu_frames_tx,
                     "chassis_states_rx": self.chassis_states_rx,
                     "mcu_pongs_tx": self.mcu_pongs_tx,
@@ -2296,8 +2495,11 @@ impl HardwareBackend for NativeHardwareBackend {
                     "charge_state": self.last_chassis_state.charge_state,
                     "charge_mos_state": self.last_chassis_state.charge_mos_state,
                     "battery_heat_flag": self.last_chassis_state.battery_heat_flag,
+                    "bms": bms_json,
                     "charger": {
                         "sc8815": sc8815_json,
+                        "sc8815_log": sc8815_log_json,
+                        "last_event": self.last_chg_event,
                         "diag": charge_diag_json,
                     },
                     "ir_sensor_pair": self.last_chassis_state.sensor_pair,
@@ -2575,6 +2777,7 @@ mod tests {
         let garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
         let cfg = NativeHardwareConfig {
             mcu_uart: dir.join("missing_mcu"),
+            mcu_log_uart: dir.join("missing_mcu_log"),
             lidar_primary: dir.join("missing_l1"),
             lidar_secondary: dir.join("missing_l2"),
             imu_device: dir.join("missing_imu"),
@@ -2654,6 +2857,7 @@ mod tests {
         let garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
         let cfg = NativeHardwareConfig {
             mcu_uart: dir.join("missing_mcu"),
+            mcu_log_uart: dir.join("missing_mcu_log"),
             lidar_primary: dir.join("missing_l1"),
             lidar_secondary: dir.join("missing_l2"),
             imu_device: dir.join("missing_imu"),
@@ -2726,6 +2930,7 @@ mod tests {
         let garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
         let cfg = NativeHardwareConfig {
             mcu_uart: dir.join("missing_mcu"),
+            mcu_log_uart: dir.join("missing_mcu_log"),
             lidar_primary: dir.join("missing_l1"),
             lidar_secondary: dir.join("missing_l2"),
             imu_device: dir.join("missing_imu"),
@@ -2811,6 +3016,7 @@ mod tests {
         let garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
         let cfg = NativeHardwareConfig {
             mcu_uart: dir.join("missing_mcu"),
+            mcu_log_uart: dir.join("missing_mcu_log"),
             lidar_primary: dir.join("missing_l1"),
             lidar_secondary: dir.join("missing_l2"),
             imu_device: dir.join("missing_imu"),
@@ -2913,6 +3119,7 @@ mod tests {
         garden.zones.elements.push(zone);
         let cfg = NativeHardwareConfig {
             mcu_uart: dir.join("missing_mcu"),
+            mcu_log_uart: dir.join("missing_mcu_log"),
             lidar_primary: dir.join("missing_l1"),
             lidar_secondary: dir.join("missing_l2"),
             imu_device: dir.join("missing_imu"),
@@ -2954,6 +3161,84 @@ mod tests {
         be.last_chassis_state.charge_state = 2;
         assert!(be.last_chassis_state.is_on_dock_power());
         assert!(be.last_chassis_state.is_actively_charging());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_ttys3_bms_sc8815_and_cold_charge_inhibit() {
+        let dir = std::env::temp_dir().join(format!("lm-native-ttys3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let garden = GardenMap::empty_with_dirs(&dir, &dir, &dir);
+        let cfg = NativeHardwareConfig {
+            mcu_uart: dir.join("missing_mcu"),
+            mcu_log_uart: dir.join("missing_mcu_log"),
+            lidar_primary: dir.join("missing_l1"),
+            lidar_secondary: dir.join("missing_l2"),
+            imu_device: dir.join("missing_imu"),
+            mcu_uid_cache_path: dir.join("mcu-uid"),
+            devname_creds_path: dir.join("devname"),
+            ..NativeHardwareConfig::default()
+        };
+        let mut be = NativeHardwareBackend::new(garden, cfg);
+        be.chassis_states_rx = 1;
+        be.last_chassis_state.charge_state = 5;
+        be.last_valid_battery_pct = Some(28.0);
+
+        let nmea_frame = crate::mcu_uart::McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::SocProxyLog as u8,
+            msg_type: MSG_TYPE_MCU_PING,
+            sub_cmd: 0x02,
+            seq: 1,
+            payload: b"$GNGSA,A,3*00\r\n".to_vec(),
+        };
+        be.process_mcu_log_bytes(&nmea_frame.encode().unwrap());
+        assert_eq!(be.mcu_log_frames_rx, 1);
+        assert!(be.last_bms_log.is_none());
+
+        let log_lines = [
+            "[01-01 04:01:29:940][44199.902][low_freq_work]CHG:[sc8815_charger_info_log-597] IV = 25.60,IC = 0.03,OV = 20.90,OC = 0.08,st0 = 0x40,st1 = 0xc0,adin = 0.00,reg:0x0e = 0xc0\r\n",
+            "[01-01 04:01:35:039][44205.001][low_freq_work]CHG:[sc8815_charge_controller_on_off_switch-1185] charge stop reason: battery full charge\r\n",
+            "[01-01 04:01:39:637][44209.599][link_unpack_tas][INFO] I/BIF [44208.232 blms_handler] BATTERY vol:20.95,cur:-0.05,soc:22.97,temperature:0.03\r\n",
+        ];
+        for (idx, line) in log_lines.iter().enumerate() {
+            let f = crate::mcu_uart::McuFrame {
+                src: ModuleId::McMcu as u8,
+                dst: ModuleId::SocProxyLog as u8,
+                msg_type: MSG_TYPE_MCU_PING,
+                sub_cmd: 0x00,
+                seq: 2 + idx as u16,
+                payload: line.as_bytes().to_vec(),
+            };
+            be.process_mcu_log_bytes(&f.encode().unwrap());
+        }
+
+        let bms = be.last_bms_log.as_ref().expect("parsed BMS");
+        assert!((bms.vol_v - 20.95).abs() < 1e-4);
+        assert!((bms.current_a - (-0.05)).abs() < 1e-4);
+        assert!((bms.raw_soc_pct - 22.97).abs() < 1e-4);
+        assert!((bms.temp_c - 3.0).abs() < 1e-4);
+
+        let sc = be.last_sc8815_log.as_ref().expect("parsed SC8815");
+        assert!((sc.input_v - 25.60).abs() < 1e-4);
+        assert!((sc.output_v - 20.90).abs() < 1e-4);
+        assert!((sc.output_a - 0.08).abs() < 1e-4);
+        assert_eq!(sc.st0, 0x40);
+        assert_eq!(sc.st1, 0xC0);
+
+        assert_eq!(
+            be.last_chg_event.as_deref(),
+            Some("charge stop reason: battery full charge")
+        );
+        let loc = be.localization_summary();
+        assert_eq!(loc["hardware"]["mcu_log_frames_rx"].as_u64(), Some(4));
+        assert_eq!(loc["hardware"]["bms"]["cold_charge_inhibit"].as_bool(), Some(true));
+        let st = be.get_state();
+        assert!((st.battery_voltage - 20.95).abs() < 1e-2);
+        assert!(be.is_cold_charge_inhibit(st.battery_pct).is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

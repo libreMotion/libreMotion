@@ -289,12 +289,12 @@ All multi-byte fields are little-endian. `chassis_state` (`msg_type = 0xa9`, MCU
 | `0x2d` | `uint8_t` | `edge_work_cmd` | Verified (`setEdgeModuleWorkCmd`, `0` on YUKA mini 2) |
 | `0x2e..0x7f` | 82 bytes | Zeroed | Verified (`movi v0.4s, #0` at `0x65146c..0x651518`) |
 
-Additional MCU-to-SoC charging telemetry frames verified in STM32H5 (`1-MNGMcuH5.bin`):
+Additional MCU charging diagnostics and live `/dev/ttyS3` telemetry verified in STM32H5 (`1-MNGMcuH5.bin`):
 
-- `0x78` (`120`, 29 bytes, `0x0803eb90`): `stamp_ms` (`u32`), `input_v`, `input_a`, `output_v`, `adin_v`, `output_a` (`f32`), `status_regs` (`u16`), `charge_state` (`u8`), `fsm_state` (`u8`), `ic_enabled` (`u8`).
-- `0x7C` (`124`, 31 bytes, `0x08026be0`): `stop_reason` (`+1`), `charge_state` (`+3`), `bms_charge_state` (`+4`), `allow_flag` (`+5`), `smart_charge_switch` (`+6`), `soc_threshold` (`+7`), `force_charge_flag` (`+12`), `mos_state` (`+13`), `peak_valley_switch` (`+14`), `schedule_remain_s` (`+15..18`, `u32`), `soc_raw_bms` (`+20`), `soc_user` (`+21`), `input_v * 10` (`+27..28`, `u16`), `bms_current_raw` (`+29..30`, `i16`).
-
-`sc8815_get_charge_state` (`0x0803f370`) returns: `0` off dock, `1` starting, `2` charging (IC enabled), `3` battery heating, `4` peak-valley hold, `5` charge limit/hold on dock.
+- `chassis_state[0x40]` (`charge_mos_state` via `0x08026950` -> `[0x20006d38 + 60]`) is `0` when Charge-MOS turn-on is permitted (`0x0803e72c`) and `1` only during the 3-second cooldown timer (`0x08020dd8`).
+- `0x78` (`120`, 29 bytes, `0x0803eb90`) and `0x7C` (`124`, 31 bytes, `0x08026be0`) are internal STM32H5 `rp_data_set_binary` DATATRACE record IDs (`0x0803ca94`), not `/dev/ttyS2` `McuFrame` `msg_type`s.
+- `/dev/ttyS3` (`mcu-log`, `1152000` baud) carries CRC-16 `McuFrame` packets (`src=0x01, dst=0x0A, msg_type=0x2B`). `sub_cmd=0x02` streams RTK NMEA sentences; other `sub_cmd` values stream `mcu_system` text containing `blms_handler` (`BATTERY vol:...,cur:...,soc:...,temperature:...` every 30 s, where `temperature` is degrees C divided by 100) and `CHG:[sc8815_...]` state transitions and register logs.
+- `sc8815_get_charge_state` (`0x0803f370`) returns: `0` off dock, `1` starting, `2` charging (IC enabled), `3` battery heating, `4` peak-valley hold, `5` charge limit/hold on dock (including SC8815 `st0 = 0x40` EOC when the smart BMS blocks charging on a cold `BW_BATTERY_25P_6S2P` pack).
 
 ## 7. RoboSense AiryLite (`RSAIRYLITE` / AK1) UART Protocol
 
