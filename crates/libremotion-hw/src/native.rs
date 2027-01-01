@@ -1120,7 +1120,12 @@ impl NativeHardwareBackend {
                 }
             }
             if self.mcu_log_line_buf.len() > 2048 {
-                let keep = self.mcu_log_line_buf.len() - 1024;
+                let mut keep = self.mcu_log_line_buf.len() - 1024;
+                while keep < self.mcu_log_line_buf.len()
+                    && !self.mcu_log_line_buf.is_char_boundary(keep)
+                {
+                    keep += 1;
+                }
                 self.mcu_log_line_buf.drain(..keep);
             }
         }
@@ -3239,6 +3244,21 @@ mod tests {
         let st = be.get_state();
         assert!((st.battery_voltage - 20.95).abs() < 1e-2);
         assert!(be.is_cold_charge_inhibit(st.battery_pct).is_some());
+
+        // Regression: overflowing mcu_log_line_buf with multi-byte UTF-8 and raw 0xFF must not panic.
+        let mut binary_payload = vec![0xFFu8; 1500];
+        binary_payload.extend_from_slice("主控板→".as_bytes());
+        binary_payload.extend(std::iter::repeat_n(b'X', 1000));
+        let bin_frame = crate::mcu_uart::McuFrame {
+            src: ModuleId::McMcu as u8,
+            dst: ModuleId::SocProxyLog as u8,
+            msg_type: MSG_TYPE_MCU_PING,
+            sub_cmd: 0x01,
+            seq: 99,
+            payload: binary_payload,
+        };
+        be.process_mcu_log_bytes(&bin_frame.encode().unwrap());
+        assert!(be.mcu_log_line_buf.len() <= 1024);
 
         let _ = fs::remove_dir_all(&dir);
     }
