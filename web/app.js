@@ -49,7 +49,119 @@
     driveActivePointer: null,
     driveCamTimer: null,
     driveCamInFlight: false,
+    lidarCache: null,
+    rafPending: false,
+    lastDrawSig: null,
   };
+
+  // Pre-computed 256-entry color lookup tables for zero-allocation LiDAR rendering
+  const LIDAR_RGBA_BYTES = new Uint8Array(256 * 4);
+  const LIDAR_CSS_LUT = new Array(256);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let r, g, b, a;
+    if (t < 0.35) {
+      const u = t / 0.35;
+      r = Math.round(35 + u * 25);
+      g = Math.round(90 + u * 100);
+      b = Math.round(145 + u * 100);
+      a = 0.58;
+    } else if (t < 0.72) {
+      const u = (t - 0.35) / 0.37;
+      r = Math.round(60 + u * 115);
+      g = Math.round(190 + u * 35);
+      b = Math.round(245 - u * 130);
+      a = 0.65;
+    } else {
+      const u = (t - 0.72) / 0.28;
+      r = Math.round(175 + u * 70);
+      g = Math.round(225 - u * 90);
+      b = Math.round(115 - u * 55);
+      a = 0.72;
+    }
+    LIDAR_RGBA_BYTES[i * 4] = r;
+    LIDAR_RGBA_BYTES[i * 4 + 1] = g;
+    LIDAR_RGBA_BYTES[i * 4 + 2] = b;
+    LIDAR_RGBA_BYTES[i * 4 + 3] = Math.round(a * 255);
+    LIDAR_CSS_LUT[i] = `rgba(${r},${g},${b},${a})`;
+  }
+
+  function scheduleDraw() {
+    if (state.rafPending) return;
+    state.rafPending = true;
+    requestAnimationFrame(() => {
+      state.rafPending = false;
+      if (state.mode === "2d") draw2d();
+      else draw3d();
+    });
+  }
+
+  function heightLutIndex(z) {
+    const minZ = state.lidarBounds.minZ;
+    const span = Math.max(0.5, state.lidarBounds.maxZ - minZ);
+    const t = Math.max(0, Math.min(1, (z - minZ) / span));
+    return (t * 255) | 0;
+  }
+
+  function buildLidar2dCache(arr, bounds) {
+    if (!arr || arr.length < 3) return null;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < arr.length; i += 3) {
+      const x = arr[i], y = arr[i + 1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    if (!isFinite(minX)) return null;
+    minX -= 0.5;
+    maxX += 0.5;
+    minY -= 0.5;
+    maxY += 0.5;
+    const worldW = Math.max(1, maxX - minX);
+    const worldH = Math.max(1, maxY - minY);
+    const res = Math.max(0.03, Math.max(worldW, worldH) / 1600);
+    const cw = Math.max(1, Math.min(1600, Math.ceil(worldW / res)));
+    const ch = Math.max(1, Math.min(1600, Math.ceil(worldH / res)));
+    const off = document.createElement("canvas");
+    off.width = cw;
+    off.height = ch;
+    const octx = off.getContext("2d");
+    const img = octx.createImageData(cw, ch);
+    const data = img.data;
+    const minZ = bounds.minZ;
+    const span = Math.max(0.5, bounds.maxZ - minZ);
+    const invRes = 1 / res;
+
+    for (let i = 0; i < arr.length; i += 3) {
+      const px = ((arr[i] - minX) * invRes) | 0;
+      const py = ((maxY - arr[i + 1]) * invRes) | 0;
+      if (px < 0 || py < 0 || px >= cw || py >= ch) continue;
+      const t = Math.max(0, Math.min(1, (arr[i + 2] - minZ) / span));
+      const li = ((t * 255) | 0) * 4;
+      const cr = LIDAR_RGBA_BYTES[li];
+      const cg = LIDAR_RGBA_BYTES[li + 1];
+      const cb = LIDAR_RGBA_BYTES[li + 2];
+      const ca = LIDAR_RGBA_BYTES[li + 3];
+      for (let dy = 0; dy < 2; dy++) {
+        const yy = py + dy;
+        if (yy >= ch) continue;
+        for (let dx = 0; dx < 2; dx++) {
+          const xx = px + dx;
+          if (xx >= cw) continue;
+          const o = (yy * cw + xx) * 4;
+          if (ca >= data[o + 3]) {
+            data[o] = cr;
+            data[o + 1] = cg;
+            data[o + 2] = cb;
+            data[o + 3] = ca;
+          }
+        }
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    return { canvas: off, minX, maxY, widthM: cw * res, heightM: ch * res };
+  }
 
   const c2d = $("canvas-2d");
   const ctx2d = c2d.getContext("2d");
@@ -91,8 +203,7 @@
       fitView2d();
       return;
     }
-    if (state.mode === "2d") draw2d();
-    else draw3d();
+    scheduleDraw();
   }
 
   function canvasDpr() {
@@ -200,22 +311,11 @@
   }
 
   function heightRgb(z) {
-    const minZ = state.lidarBounds.minZ;
-    const maxZ = Math.max(minZ + 0.5, state.lidarBounds.maxZ);
-    const t = Math.max(0, Math.min(1, (z - minZ) / (maxZ - minZ)));
-    if (t < 0.35) {
-      const u = t / 0.35;
-      return `rgba(${Math.round(35 + u * 25)},${Math.round(90 + u * 100)},${Math.round(145 + u * 100)},0.58)`;
-    }
-    if (t < 0.72) {
-      const u = (t - 0.35) / 0.37;
-      return `rgba(${Math.round(60 + u * 115)},${Math.round(190 + u * 35)},${Math.round(245 - u * 130)},0.65)`;
-    }
-    const u = (t - 0.72) / 0.28;
-    return `rgba(${Math.round(175 + u * 70)},${Math.round(225 - u * 90)},${Math.round(115 - u * 55)},0.72)`;
+    return LIDAR_CSS_LUT[heightLutIndex(z)];
   }
 
   function draw2d() {
+    if (isMobileLayout() && state.mobileView !== "map") return;
     const dpr = canvasDpr();
     const w = c2d.width / dpr;
     const h = c2d.height / dpr;
@@ -262,15 +362,22 @@
         ctx2d.restore();
       }
 
-      // LiDAR point cloud
-      if (state.layers.lidar && state.lidarPoints) {
-        const pts = state.lidarPoints;
-        const stride = pts.length > 90000 ? 6 : 3;
-        for (let i = 0; i < pts.length; i += stride) {
-          const [sx, sy] = worldToScreen(pts[i], pts[i + 1]);
-          if (sx < -2 || sy < -2 || sx > w + 2 || sy > h + 2) continue;
-          ctx2d.fillStyle = heightRgb(pts[i + 2]);
-          ctx2d.fillRect(sx, sy, 1.8, 1.8);
+      // LiDAR point cloud (cached offscreen bitmap blit)
+      if (state.layers.lidar) {
+        if (state.lidarCache) {
+          const lc = state.lidarCache;
+          const [x0, y0] = worldToScreen(lc.minX, lc.maxY);
+          const [x1, y1] = worldToScreen(lc.minX + lc.widthM, lc.maxY - lc.heightM);
+          ctx2d.drawImage(lc.canvas, x0, y0, x1 - x0, y1 - y0);
+        } else if (state.lidarPoints) {
+          const pts = state.lidarPoints;
+          const stride = pts.length > 90000 ? 6 : 3;
+          for (let i = 0; i < pts.length; i += stride) {
+            const [sx, sy] = worldToScreen(pts[i], pts[i + 1]);
+            if (sx < -2 || sy < -2 || sx > w + 2 || sy > h + 2) continue;
+            ctx2d.fillStyle = LIDAR_CSS_LUT[heightLutIndex(pts[i + 2])];
+            ctx2d.fillRect(sx, sy, 1.8, 1.8);
+          }
         }
       }
 
@@ -651,13 +758,13 @@
     // 3D LiDAR point cloud
     if (state.lidarPoints) {
       const pts = state.lidarPoints;
-      const stride = pts.length > 150000 ? 6 : 3;
+      const stride = pts.length > 90000 ? 6 : 3;
       for (let i = 0; i < pts.length; i += stride) {
         const pr = project(pts[i], pts[i + 1], pts[i + 2]);
         if (!pr) continue;
         if (pr[0] < 0 || pr[1] < 0 || pr[0] > w || pr[1] > h) continue;
         const size = pr[2] < 20 ? 2.2 : 1.5;
-        ctx3d.fillStyle = heightRgb(pts[i + 2]);
+        ctx3d.fillStyle = LIDAR_CSS_LUT[heightLutIndex(pts[i + 2])];
         ctx3d.fillRect(pr[0], pr[1], size, size);
       }
     }
@@ -1137,8 +1244,28 @@
     }
 
     updateAlertBanner(st);
-    if (state.mode === "2d") draw2d();
-    else draw3d();
+    const trailLen = Array.isArray(st.completed_trail_sample) ? st.completed_trail_sample.length : 0;
+    const prev = state.lastDrawSig;
+    const bladeOn = st.blade_rpm > 100;
+    const needsDraw = !prev
+      || prev.mode !== st.mode
+      || prev.bladeOn !== bladeOn
+      || prev.trailLen !== trailLen
+      || prev.lidarPts !== st.lidar_map_points
+      || Math.hypot(st.pose.x - prev.x, st.pose.y - prev.y) > 0.004
+      || Math.abs(st.pose.yaw - prev.yaw) > 0.006;
+    if (needsDraw) {
+      state.lastDrawSig = {
+        mode: st.mode,
+        bladeOn,
+        trailLen,
+        lidarPts: st.lidar_map_points,
+        x: st.pose.x,
+        y: st.pose.y,
+        yaw: st.pose.yaw,
+      };
+      scheduleDraw();
+    }
   }
 
   async function refreshLocalizationStatus() {
@@ -1353,6 +1480,13 @@
         const d = await stRes.json();
         $("ha-port").textContent = String(d.esphome_port);
         $("ha-node").textContent = d.node_name;
+        const conn = $("conn-badge");
+        const pill = $("conn-pill");
+        if (conn) {
+          conn.textContent = "LIVE";
+          conn.style.color = "#6ee7b7";
+        }
+        if (pill) pill.classList.add("online");
         updateUIState(d.state);
         const s = d.state.settings;
         $("set-height").value = s.cutting_height_mm;
@@ -1402,7 +1536,11 @@
       toast("Failed loading mower state");
     }
 
-    // Load binary Float32Array LiDAR cloud
+    // Start live event stream immediately before slower PCD/AI/bridge fetches
+    connectEvents();
+    syncDriveCameraLoop();
+
+    // Load binary Float32Array LiDAR cloud and build cached offscreen bitmap
     try {
       const pcdRes = await fetch("/api/map/pcd?max_points=60000&format=bin");
       if (pcdRes.ok) {
@@ -1415,8 +1553,8 @@
           if (arr[i] > maxZ) maxZ = arr[i];
         }
         if (isFinite(minZ)) state.lidarBounds = { minZ, maxZ };
-        if (state.mode === "2d") draw2d();
-        else draw3d();
+        state.lidarCache = buildLidar2dCache(arr, state.lidarBounds);
+        scheduleDraw();
       }
     } catch (_) {}
 
@@ -1425,8 +1563,6 @@
     setInterval(refreshMammotionStatus, 4000);
     setInterval(refreshAiStatus, 5000);
     setInterval(refreshLocalizationStatus, 5000);
-    connectEvents();
-    syncDriveCameraLoop();
   }
 
   async function refreshMammotionStatus() {
@@ -1503,7 +1639,7 @@
       if ($("sw-ai-triage")) $("sw-ai-triage").checked = Boolean(d.triage_enabled);
       renderAiEvents(d.events || []);
       renderAiProposal(d.pending_automap || null);
-      if (state.mode === "2d") draw2d();
+      if (state.mode === "2d") scheduleDraw();
     } catch (_) {}
   }
 
@@ -1584,28 +1720,52 @@
   function connectEvents() {
     const conn = $("conn-badge");
     const pill = $("conn-pill");
+    let lastEventAt = Date.now();
+    let pollInFlight = false;
+    const markLive = () => {
+      if (conn) {
+        conn.textContent = "LIVE";
+        conn.style.color = "#6ee7b7";
+      }
+      if (pill) pill.classList.add("online");
+    };
+    const markReconnect = () => {
+      if (conn) {
+        conn.textContent = "RECONNECT";
+        conn.style.color = "#fde68a";
+      }
+      if (pill) pill.classList.remove("online");
+    };
+
     if (window.EventSource) {
       const es = new EventSource("/api/events");
       es.addEventListener("state", (ev) => {
-        conn.textContent = "LIVE";
-        conn.style.color = "#6ee7b7";
-        if (pill) pill.classList.add("online");
+        lastEventAt = Date.now();
+        markLive();
         try { updateUIState(JSON.parse(ev.data)); } catch (_) {}
       });
       es.onerror = () => {
-        conn.textContent = "RECONNECT";
-        conn.style.color = "#fde68a";
-        if (pill) pill.classList.remove("online");
+        if (Date.now() - lastEventAt > 3000) markReconnect();
       };
-    } else {
-      setInterval(async () => {
+    }
+
+    setInterval(async () => {
+      if (pollInFlight || Date.now() - lastEventAt <= 2500) return;
+      pollInFlight = true;
+      try {
         const r = await fetch("/api/state");
         if (r.ok) {
           const d = await r.json();
+          lastEventAt = Date.now();
+          markLive();
           updateUIState(d.state);
         }
-      }, 1000);
-    }
+      } catch (_) {
+        markReconnect();
+      } finally {
+        pollInFlight = false;
+      }
+    }, 2000);
   }
 
   // Resize tracking (desktop window resize + mobile orientation / view switches)
